@@ -181,6 +181,7 @@ type App struct {
 	diffState        *ui.Signal[*editor.DiffState]
 	codeDragOver     *ui.Signal[bool]
 	codeShowChat     *ui.Signal[bool]
+	codeLinkChat     *ui.Signal[bool]
 	codeChatSplitPos *ui.Signal[float32]
 
 	// Image Studio Workbench signals
@@ -367,6 +368,7 @@ func New(homeDir string) (*App, error) {
 		diffState:        ui.NewSignal[*editor.DiffState](nil),
 		codeDragOver:     ui.NewSignal(false),
 		codeShowChat:     ui.NewSignal(true),
+		codeLinkChat:     ui.NewSignal(true),
 		codeChatSplitPos: ui.NewSignal[float32](560),
 
 		imgCache:          map[string]ui.ImageSource{},

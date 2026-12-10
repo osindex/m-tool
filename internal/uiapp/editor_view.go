@@ -12,6 +12,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+
+	"mcore/internal/agent"
 )
 
 // FileNode represents a file or folder in the workspace tree.
@@ -116,26 +118,123 @@ func (a *App) toggleEditorSoftWrap() {
 	}
 }
 
-// syncOpenEditorIfModified reloads the currently open file when the AI agent edits it on disk,
-// keeping editorSaved at the pre-edit snapshot so「对比修改」immediately shows the AI diff.
-func (a *App) syncOpenEditorIfModified(changedAbsPath, beforeText, afterText string) {
+// buildActiveEditorContext returns live context (file path, unsaved buffer contents, and
+// current selection) for the file open in the Code Editor when editor↔chat linkage is active.
+func (a *App) buildActiveEditorContext() string {
+	if !a.codeLinkChat.Peek() {
+		return ""
+	}
+	// Auto-link whenever user is on the Code Editor view (or explicitly opened a file & kept linkage on).
+	if a.activeNav.Peek() != NavCode {
+		return ""
+	}
+	path := strings.TrimSpace(a.selectedFile.Peek())
+	st := a.editorState.Peek()
+	if path == "" || st == nil || st.Buffer == nil {
+		return ""
+	}
+
+	rel := path
+	if ws := a.activeWorkspaceDir(); ws != "" {
+		if r, err := filepath.Rel(ws, path); err == nil && !strings.HasPrefix(r, "..") {
+			rel = filepath.ToSlash(r)
+		}
+	}
+
+	var curBuf bytes.Buffer
+	_, _ = st.Buffer.WriteTo(&curBuf)
+	content := curBuf.String()
+	truncated := false
+	if len(content) > 48*1024 {
+		content = content[:48*1024]
+		truncated = true
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "【代码编辑器实时联动上下文】\n用户当前正在左侧代码编辑器中打开文件 `%s`（修改该文件时请直接调用 edit_file 或 write_file，编辑器会自动热更新并展示 Diff）。\n", rel)
+	if content != a.editorSaved {
+		b.WriteString("注意：编辑器中有尚未保存到磁盘的本地改动，下方内容为编辑器当前最新内容。\n")
+	}
+	if sel := strings.TrimSpace(st.SelectedText()); sel != "" {
+		if len(sel) > 8*1024 {
+			sel = sel[:8*1024]
+		}
+		fmt.Fprintf(&b, "<selected_code file=%q>\n%s\n</selected_code>\n", rel, sel)
+	}
+	fmt.Fprintf(&b, "<active_editor_file path=%q truncated=%v>\n%s\n</active_editor_file>", rel, truncated, content)
+	return b.String()
+}
+
+// syncEditorFromAIChange synchronizes the Code Editor & its Diff view whenever the AI agent
+// creates or modifies a file via write_file / edit_file.
+func (a *App) syncEditorFromAIChange(fc agent.FileChange) {
 	cur := strings.TrimSpace(a.selectedFile.Peek())
-	if cur == "" {
+	sameFile := cur != "" && strings.EqualFold(filepath.Clean(cur), filepath.Clean(fc.Path))
+	inCodeView := a.activeNav.Peek() == NavCode
+
+	if sameFile || inCodeView {
+		buf := editor.NewBuffer(fc.After)
+		if lang := editor.LanguageFor(filepath.Base(fc.Path)); lang != nil {
+			buf.SetLanguage(lang)
+		}
+		a.editorSaved = fc.Before
+		a.selectedFile.Set(fc.Path)
+		a.editorState.Set(&editor.State{
+			Buffer:     buf,
+			SoftWrap:   a.editorSoftWrap.Peek(),
+			WrapGuides: []int{100},
+		})
+
+		beforeBuf := editor.NewBuffer(fc.Before)
+		afterBuf := editor.NewBuffer(fc.After)
+		if lang := editor.LanguageFor(filepath.Base(fc.Path)); lang != nil {
+			beforeBuf.SetLanguage(lang)
+			afterBuf.SetLanguage(lang)
+		}
+		a.diffState.Set(&editor.DiffState{
+			Old:         beforeBuf,
+			New:         afterBuf,
+			Editable:    true,
+			Wrap:        a.editorSoftWrap.Peek(),
+			HunkActions: true,
+		})
+		if inCodeView {
+			a.toast("AI 已更新并同步到编辑器: " + fc.RelPath + "（可点「Diff」审查改动）")
+		}
+	}
+}
+
+func (a *App) openCodeDiffByRelPath(rel string) {
+	for _, fc := range a.chatChanges.Peek() {
+		if fc.RelPath == rel {
+			a.syncEditorFromAIChange(fc)
+			a.codeTab.Set(1)
+			return
+		}
+	}
+}
+
+func (a *App) quoteEditorSelectionToChat() {
+	st := a.editorState.Peek()
+	path := strings.TrimSpace(a.selectedFile.Peek())
+	if st == nil || path == "" {
+		a.toast("请先打开代码文件并选中一段代码")
 		return
 	}
-	if !strings.EqualFold(filepath.Clean(cur), filepath.Clean(changedAbsPath)) {
+	sel := strings.TrimSpace(st.SelectedText())
+	if sel == "" {
+		a.attachCurrentEditorFileToChat()
 		return
 	}
-	buf := editor.NewBuffer(afterText)
-	if lang := editor.LanguageFor(filepath.Base(cur)); lang != nil {
-		buf.SetLanguage(lang)
+	snippet := fmt.Sprintf("针对 `%s` 中选中的代码：\n```\n%s\n```\n", filepath.Base(path), sel)
+	cur := strings.TrimSpace(a.chatDraft.Peek())
+	if cur != "" {
+		a.chatDraft.Set(cur + "\n\n" + snippet)
+	} else {
+		a.chatDraft.Set(snippet)
 	}
-	a.editorSaved = beforeText
-	a.editorState.Set(&editor.State{
-		Buffer:     buf,
-		SoftWrap:   a.editorSoftWrap.Peek(),
-		WrapGuides: []int{100},
-	})
+	a.codeShowChat.Set(true)
+	a.toast("已将选中代码填入右侧对话框")
 }
 
 func (a *App) saveCurrentFile() {
@@ -440,12 +539,45 @@ func (a *App) codeInlineChatSidebar() {
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text("AI 编程助手").Style(s.FontSize(12), s.FontWeight(s.Semibold))
-				ui.Show(func() bool { return a.selectedFile.Get() != "" }, func() {
-					ui.Badge(func() string { return filepath.Base(a.selectedFile.Get()) }).Style(stBadgeAccent)
-				})
+				ui.Button(func() string {
+					if !a.codeLinkChat.Get() {
+						return "○ 未联动文件"
+					}
+					if p := a.selectedFile.Get(); p != "" {
+						return "● 已联动: " + filepath.Base(p)
+					}
+					return "● 自动联动文件"
+				}).
+					Tooltip("开启后，在右侧直接打字提问就会自动带上左侧当前打开文件（含未保存修改与选中代码），AI 改动后也会自动同步回左侧编辑器").
+					Style(
+						stPillBtn,
+						s.When(func() bool { return a.codeLinkChat.Get() && a.selectedFile.Get() != "" },
+							s.Background(s.Palette.Success),
+							s.BorderColor(s.Palette.Success),
+							s.TextColor(s.Palette.AccentText),
+							s.FontWeight(s.Semibold),
+						),
+						s.When(func() bool { return a.codeLinkChat.Get() && a.selectedFile.Get() == "" },
+							s.Background(s.Palette.Selection),
+							s.BorderColor(s.Palette.Accent),
+						),
+					).
+					OnClick(func() {
+						next := !a.codeLinkChat.Peek()
+						a.codeLinkChat.Set(next)
+						if next {
+							a.toast("已开启代码编辑器与右侧 AI 对话双向联动")
+						} else {
+							a.toast("已暂停自动注入当前打开文件")
+						}
+					})
 			})
 			ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
 				ui.Show(func() bool { return a.selectedFile.Get() != "" }, func() {
+					ui.Button("引用选中").
+						Tooltip("把左侧编辑器中当前选中的代码片段直接引用到对话框").
+						Style(stGhostBtn).
+						OnClick(a.quoteEditorSelectionToChat)
 					ui.Button("解释").
 						Tooltip("让 AI 解释当前打开文件的核心逻辑").
 						Style(stGhostBtn).

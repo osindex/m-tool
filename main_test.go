@@ -154,8 +154,8 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 	}
 	app.OpenFileInEditor(filepath.Join(ws, "demo.go"))
 	tt.Advance(20 * time.Millisecond)
-	if !tt.HasText("demo.go") {
-		t.Fatalf("expected demo.go path in code editor header, texts=%q", tt.Texts())
+	if !tt.HasText("demo.go") || !tt.HasText("● 已联动: demo.go") {
+		t.Fatalf("expected demo.go path & live editor-chat link badge, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("对比修改"); err != nil {
 		t.Fatalf("click 对比修改: %v", err)

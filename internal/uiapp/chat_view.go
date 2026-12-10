@@ -394,6 +394,9 @@ func (a *App) SendChatPrompt(prompt string, attachedPaths []string) {
 		sysPrompt = "你是 MCore 的专业 AI 编程与对话助手。你可以直接读取、搜索和编辑当前工作区的文件并运行命令验证。回答简洁清晰，修改代码前先确认上下文。"
 	}
 	fullSys := fmt.Sprintf("%s\n\n当前工作区目录: %s", sysPrompt, wsDir)
+	if editorCtx := a.buildActiveEditorContext(); editorCtx != "" {
+		fullSys += "\n\n" + editorCtx
+	}
 	reqMsgs := make([]agent.Message, 0, len(a.chatHistory)+1)
 	reqMsgs = append(reqMsgs, agent.Message{Role: "system", Content: fullSys})
 	reqMsgs = append(reqMsgs, a.chatHistory...)
@@ -540,7 +543,7 @@ func (a *App) SendChatPrompt(prompt string, attachedPaths []string) {
 						}
 						a.chatSplitDiff.Set(true)
 						a.reloadWorkspaceTree()
-						a.syncOpenEditorIfModified(fc.Path, fc.Before, fc.After)
+						a.syncEditorFromAIChange(fc)
 					}
 
 				case agent.EventTurnComplete:
@@ -833,7 +836,13 @@ func (a *App) chatColumnBody() {
 										ui.Show(func() bool { return item.ChangedRelPath.Get() != "" }, func() {
 											ui.Button("查看 Diff").
 												Style(stGhostBtn).
-												OnClick(func() { a.openChatDiffByRelPath(item.ChangedRelPath.Peek()) })
+												OnClick(func() {
+													if a.activeNav.Peek() == NavCode {
+														a.openCodeDiffByRelPath(item.ChangedRelPath.Peek())
+													} else {
+														a.openChatDiffByRelPath(item.ChangedRelPath.Peek())
+													}
+												})
 										})
 										ui.Text(func() string {
 											if !item.Done.Get() {
