@@ -89,6 +89,11 @@ func (a *App) sidebarView() {
 						return s.Of()
 					}))
 				})
+				ui.SidebarItem(NavChat, nil, "对话编辑").Children(func() {
+					ui.Show(a.chatStreaming, func() {
+						ui.Badge("生成中").Style(stBadgeAccent)
+					})
+				})
 				ui.SidebarItem(NavTerminal, nil, "终端").Children(func() {
 					ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
 						ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingCLICount()) }).Style(stBadgeWarning)

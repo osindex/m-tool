@@ -16,7 +16,9 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
 
+	"mcore/internal/agent"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
 	"mcore/internal/devtools"
@@ -27,9 +29,10 @@ import (
 	"mcore/internal/updater"
 )
 
-// Nav section IDs (7 focused modules, no login gate).
+// Nav section IDs (8 focused modules, no login gate).
 const (
 	NavProxy    = "proxy"
+	NavChat     = "chat"
 	NavTerminal = "terminal"
 	NavLanShare = "lanshare"
 	NavDevTools = "devtools"
@@ -140,6 +143,29 @@ type App struct {
 	lanProgress       *ui.Signal[string]
 	lanErr            *ui.Signal[string]
 	lanDragOver       *ui.Signal[bool]
+
+	// AI Chat & Workspace Code Editing Agent signals
+	chatMu              sync.Mutex
+	chatCancel          context.CancelFunc
+	chatHistory         []agent.Message
+	chatScroll          *ui.ScrollState
+	chatMDOpts          markdown.Options
+	chatSessions        *ui.Signal[[]agent.Session]
+	chatActiveID        *ui.Signal[string]
+	chatItems           *ui.Signal[[]*ChatItem]
+	chatDraft           *ui.Signal[string]
+	chatAttachedFiles   *ui.Signal[[]string]
+	chatDragOver        *ui.Signal[bool]
+	chatStreaming       *ui.Signal[bool]
+	chatStatusLine      *ui.Signal[string]
+	chatAutoApprove     *ui.Signal[bool]
+	chatPendingApproval *ui.Signal[*pendingChatApproval]
+	chatChanges         *ui.Signal[[]agent.FileChange]
+	chatSelectedChange  *ui.Signal[int]
+	chatDiffState       *ui.Signal[*editor.DiffState]
+	chatSplitDiff       *ui.Signal[bool]
+	chatDiffSplitPos    *ui.Signal[float32]
+	chatDiffNoteInput   *ui.Signal[string]
 
 	// Code Editor & Diff signals
 	codeTab       *ui.Signal[int]
@@ -305,6 +331,24 @@ func New(homeDir string) (*App, error) {
 		lanErr:            ui.NewSignal(""),
 		lanDragOver:       ui.NewSignal(false),
 
+		chatScroll:          ui.NewScrollState(),
+		chatSessions:        ui.NewSignalFunc([]agent.Session(nil), nil),
+		chatActiveID:        ui.NewSignal(""),
+		chatItems:           ui.NewSignalFunc([]*ChatItem(nil), nil),
+		chatDraft:           ui.NewSignal(""),
+		chatAttachedFiles:   ui.NewSignalFunc([]string(nil), slices.Equal),
+		chatDragOver:        ui.NewSignal(false),
+		chatStreaming:       ui.NewSignal(false),
+		chatStatusLine:      ui.NewSignal(""),
+		chatAutoApprove:     ui.NewSignal(true),
+		chatPendingApproval: ui.NewSignal[*pendingChatApproval](nil),
+		chatChanges:         ui.NewSignalFunc([]agent.FileChange(nil), nil),
+		chatSelectedChange:  ui.NewSignal(-1),
+		chatDiffState:       ui.NewSignal[*editor.DiffState](nil),
+		chatSplitDiff:       ui.NewSignal(false),
+		chatDiffSplitPos:    ui.NewSignal[float32](540),
+		chatDiffNoteInput:   ui.NewSignal(""),
+
 		codeTab:       ui.NewSignal(0),
 		fileTreeRoots: ui.NewSignalFunc([]*FileNode(nil), nil),
 		selectedFile:  ui.NewSignal(""),
@@ -383,6 +427,7 @@ func New(homeDir string) (*App, error) {
 		})
 	})
 
+	a.initChatSessions()
 	a.reloadProxyCatalog()
 	a.reloadWorkspaceTree()
 	a.refreshCLITools()
@@ -421,6 +466,7 @@ func (a *App) ProxyManager() *proxy.Manager { return a.proxyMgr }
 // Close cleanly stops any running proxy (restoring system proxy), LAN engine, terminal, tray icon, and studio tasks.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		a.StopChatRun()
 		a.cancelStudioGenerate()
 		a.stopLanShareEngine()
 		if a.proxyMgr != nil {
@@ -625,14 +671,15 @@ func (a *App) View() {
 		}
 	})
 
-	// Keyboard shortcuts to switch the 7 workspaces.
+	// Keyboard shortcuts to switch the 8 workspaces.
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activeNav.Set(NavProxy) })
-	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activeNav.Set(NavTerminal) })
-	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activeNav.Set(NavLanShare) })
-	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activeNav.Set(NavDevTools) })
-	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activeNav.Set(NavStudio) })
-	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activeNav.Set(NavCode) })
-	ui.Shortcut(ui.Cmd, ui.Key7, func() { a.activeNav.Set(NavSettings) })
+	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activeNav.Set(NavChat) })
+	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activeNav.Set(NavTerminal) })
+	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activeNav.Set(NavLanShare) })
+	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activeNav.Set(NavDevTools) })
+	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activeNav.Set(NavStudio) })
+	ui.Shortcut(ui.Cmd, ui.Key7, func() { a.activeNav.Set(NavCode) })
+	ui.Shortcut(ui.Cmd, ui.Key8, func() { a.activeNav.Set(NavSettings) })
 
 	ui.Box().Style(stFill).Children(func() {
 		ui.Split(a.sidebarWidth, a.sidebarView, a.mainAreaView).
@@ -665,6 +712,8 @@ func (a *App) mainAreaView() {
 			}).Children(func() {
 				ui.DynamicOn(a.activeNav.Get, func(nav string) {
 					switch nav {
+					case NavChat:
+						a.chatView()
 					case NavLanShare:
 						a.lanShareView()
 					case NavDevTools:

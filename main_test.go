@@ -112,11 +112,12 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 		t.Fatalf("expected filtered node 东京测试01 in proxy list, texts=%q", tt.Texts())
 	}
 
-	// Switch across all 7 modules cleanly.
+	// Switch across all 8 modules cleanly.
 	for _, tc := range []struct {
 		nav    string
 		expect string
 	}{
+		{"对话编辑", "MCore 大模型对话编辑"},
 		{"终端", "启动终端"},
 		{"局域网", "局域网传输与聊天"},
 		{"开发工具", "开发工具与镜像加速"},

@@ -31,6 +31,27 @@ var (
 		s.BorderColor(s.Palette.Border),
 	)
 
+	stAsstBlock = s.Of(
+		s.Width(s.Fill),
+		s.Gap(8),
+		s.Padding(4, 0),
+	)
+
+	stComposerCard = s.Of(
+		s.Width(s.Fill),
+		s.Padding(10, 12),
+		s.Gap(8),
+		s.Radius(12),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+	)
+
+	stMonoSmall = s.Of(
+		s.FontSize(11),
+		s.TextColor(s.Palette.TextMuted),
+	)
+
 	stGhostBtn = s.Of(
 		s.Padding(4, 9),
 		s.Radius(6),
