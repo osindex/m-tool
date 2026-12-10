@@ -43,7 +43,13 @@ func (a *App) sidebarView() {
 				ui.Icon(mcoreLogo).Label("MCore").Style(s.Height(22), s.Width(22), s.TextColor(s.Palette.Accent))
 				ui.Text("MCore").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 			})
-			ui.Badge("v0.1").Style(s.FontSize(10))
+			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Badge("v0.1").Style(s.FontSize(10))
+				ui.Button("托盘").
+					Tooltip("隐藏到右下角系统托盘并在后台继续运行").
+					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
+					OnClick(a.HideToTray)
+			})
 		})
 
 		// Primary 5-module navigation.

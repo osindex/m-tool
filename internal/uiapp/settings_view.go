@@ -105,6 +105,8 @@ func (a *App) saveSettings() {
 	a.cfg.ProxyDirs = append([]string(nil), a.setProxyDirs.Peek()...)
 	a.cfg.WorkspaceDir = strings.TrimSpace(a.setWorkspace.Peek())
 	a.cfg.Theme = a.setTheme.Peek()
+	a.cfg.MinimizeToTray = config.BoolPtr(a.setMinimizeToTray.Peek())
+	a.cfg.CloseToTray = config.BoolPtr(a.setCloseToTray.Peek())
 	a.cfg.UpdateSource = strings.TrimSpace(a.setUpdateSource.Peek())
 	snap := a.cfg
 	a.cfgMu.Unlock()
@@ -438,6 +440,20 @@ func (a *App) settingsView() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Text("界面主题").Style(s.FontSize(13))
 						ui.Select(a.setTheme, []string{"system", "light", "dark"}).Label("界面主题")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("最小化时托管到右下角托盘").Style(s.FontSize(13))
+							ui.Text("点击最小化按钮时自动隐藏到系统托盘，单击托盘图标可快速恢复窗口").Style(stMuted)
+						})
+						ui.Switch(a.setMinimizeToTray, "").Label("最小化到托盘")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("关闭窗口时隐藏到右下角托盘").Style(s.FontSize(13))
+							ui.Text("点击右上角关闭时不中断代理与局域网服务，右键托盘菜单可彻底退出").Style(stMuted)
+						})
+						ui.Switch(a.setCloseToTray, "").Label("关闭时隐藏到托盘")
 					})
 				})
 

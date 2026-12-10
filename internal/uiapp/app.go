@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
@@ -63,6 +64,12 @@ type App struct {
 
 	proxyMgr *proxy.Manager
 	uiCtx    *ui.Context
+
+	// System Tray & Close/Minimize lifecycle
+	trayMu   sync.Mutex
+	tray     *mygo.Tray
+	quitting atomic.Bool
+	closeOnce sync.Once
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
@@ -191,9 +198,11 @@ type App struct {
 	setPACListen     *ui.Signal[string]
 	setRemoteDNS     *ui.Signal[string]
 	setProxyDirs     *ui.Signal[[]string]
-	setWorkspace     *ui.Signal[string]
-	setTheme         *ui.Signal[string]
-	setUpdateSource  *ui.Signal[string]
+	setWorkspace      *ui.Signal[string]
+	setTheme          *ui.Signal[string]
+	setMinimizeToTray *ui.Signal[bool]
+	setCloseToTray    *ui.Signal[bool]
+	setUpdateSource   *ui.Signal[string]
 
 	// One-Click Auto-Update signals (GitHub Releases: osindex/m-tool)
 	availableRelease   *ui.Signal[*updater.ReleaseInfo]
@@ -340,9 +349,11 @@ func New(homeDir string) (*App, error) {
 		setPACListen:    ui.NewSignal(cfg.PACListen),
 		setRemoteDNS:    ui.NewSignal(cfg.RemoteDNS),
 		setProxyDirs:     ui.NewSignalFunc(append([]string(nil), cfg.ProxyDirs...), slices.Equal),
-		setWorkspace:     ui.NewSignal(cfg.WorkspaceDir),
-		setTheme:         ui.NewSignal(cfg.Theme),
-		setUpdateSource:  ui.NewSignal(cfg.UpdateSource),
+		setWorkspace:      ui.NewSignal(cfg.WorkspaceDir),
+		setTheme:          ui.NewSignal(cfg.Theme),
+		setMinimizeToTray: ui.NewSignal(config.BoolOr(cfg.MinimizeToTray, true)),
+		setCloseToTray:    ui.NewSignal(config.BoolOr(cfg.CloseToTray, true)),
+		setUpdateSource:   ui.NewSignal(cfg.UpdateSource),
 		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
 		updateChecking:   ui.NewSignal(false),
 		updateInstalling: ui.NewSignal(false),
@@ -353,6 +364,7 @@ func New(homeDir string) (*App, error) {
 	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
 		a.post(func() {
 			a.proxySnap.Set(snap)
+			a.RefreshTray()
 		})
 	}, func(line string) {
 		a.post(func() {
@@ -392,19 +404,22 @@ func (a *App) InitialTheme() string { return a.cfg.Theme }
 // ProxyManager exposes the proxy manager for tests and integrations.
 func (a *App) ProxyManager() *proxy.Manager { return a.proxyMgr }
 
-// Close cleanly stops any running proxy (restoring system proxy), LAN engine, terminal, and studio tasks.
+// Close cleanly stops any running proxy (restoring system proxy), LAN engine, terminal, tray icon, and studio tasks.
 func (a *App) Close() {
-	a.cancelStudioGenerate()
-	a.stopLanShareEngine()
-	if a.proxyMgr != nil {
-		a.proxyMgr.Close()
-	}
-	a.termMu.Lock()
-	if a.term != nil {
-		_ = a.term.Close()
-		a.term = nil
-	}
-	a.termMu.Unlock()
+	a.closeOnce.Do(func() {
+		a.cancelStudioGenerate()
+		a.stopLanShareEngine()
+		if a.proxyMgr != nil {
+			a.proxyMgr.Close()
+		}
+		a.termMu.Lock()
+		if a.term != nil {
+			_ = a.term.Close()
+			a.term = nil
+		}
+		a.termMu.Unlock()
+		a.destroyTray()
+	})
 }
 
 func (a *App) post(fn func()) {
@@ -516,7 +531,7 @@ func (a *App) View() {
 		return s.Background(s.Palette.Background)
 	}))
 
-	// Persist proxy mode changes.
+	// Persist proxy mode changes and sync tray menu.
 	ui.Watch(a.proxyMode.Get, func(mode, prev string) {
 		if mode == "" || mode == prev {
 			return
@@ -525,6 +540,7 @@ func (a *App) View() {
 		a.cfg.ProxyMode = mode
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
+		a.RefreshTray()
 	})
 
 	// Persist drag-drop auto-start toggle.
@@ -549,13 +565,34 @@ func (a *App) View() {
 		a.cfgMu.Unlock()
 	})
 
-	// Persist selected node ID.
+	// Persist selected node ID and sync tray menu.
 	ui.Watch(a.selectedNodeID.Get, func(id, prev string) {
 		if id == "" || id == prev {
 			return
 		}
 		a.cfgMu.Lock()
 		a.cfg.LastNodeID = id
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+		a.RefreshTray()
+	})
+
+	// Persist tray behavior toggles immediately.
+	ui.Watch(a.setMinimizeToTray.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.MinimizeToTray = config.BoolPtr(on)
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+	ui.Watch(a.setCloseToTray.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.CloseToTray = config.BoolPtr(on)
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})

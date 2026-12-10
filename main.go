@@ -27,6 +27,13 @@ func main() {
 		mygo.Theme.SetSource(mygo.ThemeSystem)
 	}
 
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		app.MarkQuitting()
+	})
+	mygo.App.OnQuit(func() {
+		app.Close()
+	})
+
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:          "MCore",
@@ -42,10 +49,27 @@ func main() {
 			Content:        ui.View(app.View),
 		})
 		app.Window = win
-		app.StartBackgroundTasks()
+
+		if err := app.InitTray(); err != nil {
+			log.Printf("初始化系统托盘失败（将按普通窗口运行）: %v", err)
+		}
+
+		win.OnMinimize(func() {
+			if app.ShouldHideOnMinimize() {
+				app.HideToTray()
+			}
+		})
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if app.ShouldInterceptClose() {
+				e.PreventDefault()
+				app.HideToTray()
+			}
+		})
 		win.OnClosed(func() {
 			app.Close()
 		})
+
+		app.StartBackgroundTasks()
 	})
 
 	if err := mygo.App.Run(); err != nil {

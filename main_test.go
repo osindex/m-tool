@@ -180,6 +180,9 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 	if !tt.HasText("AI 终端与浏览器工具一键安装与配置（codex / agy / claude / ego-lite）") {
 		t.Fatalf("expected AI CLI & Ego Lite installer section in settings")
 	}
+	if !tt.HasText("最小化时托管到右下角托盘") || !tt.HasText("关闭窗口时隐藏到右下角托盘") {
+		t.Fatalf("expected system tray toggles in settings")
+	}
 
 	// Test Terminal Direct vs Proxy mode switcher visibility & switching.
 	if err := tt.Click("终端"); err != nil {

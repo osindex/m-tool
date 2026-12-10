@@ -51,9 +51,22 @@ type Config struct {
 	// Update source (GitHub "owner/repo" or custom manifest URL).
 	UpdateSource string `json:"update_source,omitempty"`
 
-	// Workspace & UI appearance.
-	WorkspaceDir string `json:"workspace_dir"`
-	Theme        string `json:"theme"` // system | light | dark
+	// Workspace, Tray & UI appearance.
+	WorkspaceDir   string `json:"workspace_dir"`
+	Theme          string `json:"theme"` // system | light | dark
+	MinimizeToTray *bool  `json:"minimize_to_tray,omitempty"`
+	CloseToTray    *bool  `json:"close_to_tray,omitempty"`
+}
+
+// BoolPtr returns a pointer to v.
+func BoolPtr(v bool) *bool { return &v }
+
+// BoolOr dereferences p, returning def when p is nil.
+func BoolOr(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
 }
 
 // DefaultHomeDir returns the data directory:
@@ -121,6 +134,8 @@ func DefaultConfig() Config {
 		UpdateSource:     "osindex/m-tool",
 		WorkspaceDir:     cwd,
 		Theme:            "system",
+		MinimizeToTray:   BoolPtr(true),
+		CloseToTray:      BoolPtr(true),
 	}
 }
 
@@ -174,6 +189,12 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.Theme == "" {
 		cfg.Theme = def.Theme
+	}
+	if cfg.MinimizeToTray == nil {
+		cfg.MinimizeToTray = BoolPtr(true)
+	}
+	if cfg.CloseToTray == nil {
+		cfg.CloseToTray = BoolPtr(true)
 	}
 	return cfg, nil
 }
