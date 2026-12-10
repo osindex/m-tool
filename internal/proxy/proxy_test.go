@@ -401,3 +401,27 @@ func TestExternalPluginHostLifecycle(t *testing.T) {
 		t.Fatalf("expected plugin gateway stopped")
 	}
 }
+
+func TestStandardParserRejectsVLESSRealityForPluginDelegation(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. VLESS+REALITY+Vision URI must NOT be swallowed by built-in parser so mihomo plugin handles it.
+	uriFile := filepath.Join(dir, "reality.txt")
+	uri := "vless://11111111-2222-4333-8444-555555555555@198.51.100.10:24444?encryption=none&type=tcp&security=reality&sni=www.microsoft.com&fp=chrome&pbk=test-pbk&sid=01020304&flow=xtls-rprx-vision#Reality-Node\n"
+	if err := os.WriteFile(uriFile, []byte(uri), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadStandardFile(uriFile); err == nil {
+		t.Fatalf("expected built-in standard parser to reject VLESS REALITY URI for plugin delegation")
+	}
+
+	// 2. Clash/Mihomo JSON with reality-opts + flow must also be delegated to external plugins.
+	jsonFile := filepath.Join(dir, "magpie.json")
+	rawJSON := `{"proxies":[{"name":"Reality-JSON","type":"vless","server":"198.51.100.10","port":24444,"uuid":"11111111-2222-4333-8444-555555555555","network":"tcp","tls":true,"flow":"xtls-rprx-vision","reality-opts":{"public-key":"test-pbk","short-id":"01020304"}}]}`
+	if err := os.WriteFile(jsonFile, []byte(rawJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadStandardFile(jsonFile); err == nil {
+		t.Fatalf("expected built-in standard parser to reject Clash JSON VLESS REALITY node for plugin delegation")
+	}
+}

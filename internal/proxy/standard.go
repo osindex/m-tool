@@ -216,6 +216,9 @@ func parseVLESSURI(raw string) (Node, error) {
 	if sec != "none" && sec != "tls" {
 		return Node{}, fmt.Errorf("内置 VLESS 仅支持标准 tcp/ws + none/tls（当前 security=%q，复杂传输请用外部插件）", sec)
 	}
+	if strings.TrimSpace(q.Get("pbk")) != "" || strings.TrimSpace(q.Get("flow")) != "" {
+		return Node{}, fmt.Errorf("内置 VLESS 暂不支持 REALITY/XTLS-Vision（请通过 mihomo 等外部插件运行）")
+	}
 	netType := strings.ToLower(strings.TrimSpace(q.Get("type")))
 	if netType == "" {
 		netType = "tcp"
@@ -442,9 +445,12 @@ type jsonNodeItem struct {
 	ServerName    string `json:"servername"`
 	SkipCert      bool   `json:"skip-cert-verify"`
 	AllowInsecure bool   `json:"allow_insecure"`
-	Network       string `json:"network"`
-	WSPath        string `json:"ws_path"`
-	WSHost        string `json:"ws_host"`
+	Network       string          `json:"network"`
+	WSPath        string          `json:"ws_path"`
+	WSHost        string          `json:"ws_host"`
+	Flow          string          `json:"flow"`
+	RealityOpts   json.RawMessage `json:"reality-opts"`
+	HasReality    bool            `json:"-"`
 }
 
 func parseStandardJSON(raw []byte) ([]Node, error) {
@@ -538,6 +544,10 @@ func validateStandardItems(items []jsonNodeItem) ([]Node, error) {
 		netType := strings.ToLower(strings.TrimSpace(it.Network))
 		if proto == "vless" {
 			if _, uerr := ParseUUIDBytes(it.UUID); uerr != nil {
+				continue
+			}
+			// Delegate REALITY / XTLS-Vision nodes to external plugins (e.g. mihomo).
+			if strings.TrimSpace(it.Flow) != "" || it.HasReality || len(bytes.TrimSpace(it.RealityOpts)) > 2 {
 				continue
 			}
 			if sec == "" {
@@ -740,6 +750,10 @@ func applyYAMLKV(it *jsonNodeItem, kv string) {
 		it.Network = val
 	case "path":
 		it.WSPath = val
+	case "flow":
+		it.Flow = val
+	case "reality-opts", "public-key":
+		it.HasReality = true
 	}
 }
 
