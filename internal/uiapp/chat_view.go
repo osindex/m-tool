@@ -57,10 +57,10 @@ func (a *App) activeChatSessionTitle() string {
 	id := a.chatActiveID.Get()
 	for _, sess := range a.chatSessions.Get() {
 		if sess.ID == id && strings.TrimSpace(sess.Title) != "" {
-			return "对话编辑 · " + sess.Title
+			return "对话 · " + sess.Title
 		}
 	}
-	return "大模型对话编辑"
+	return "对话"
 }
 
 func (a *App) newChatSession() {
@@ -540,6 +540,7 @@ func (a *App) SendChatPrompt(prompt string, attachedPaths []string) {
 						}
 						a.chatSplitDiff.Set(true)
 						a.reloadWorkspaceTree()
+						a.syncOpenEditorIfModified(fc.Path, fc.Before, fc.After)
 					}
 
 				case agent.EventTurnComplete:
@@ -625,6 +626,7 @@ func (a *App) openChatDiffIndex(idx int) {
 	a.chatDiffState.Set(&editor.DiffState{
 		Old:         before,
 		New:         after,
+		Wrap:        a.editorSoftWrap.Peek(),
 		HunkActions: true,
 	})
 }
@@ -774,7 +776,7 @@ func (a *App) chatColumnBody() {
 						ui.Column().Style(s.Width(s.Fill), s.Padding(64, 0, 20, 0), s.Align(s.Center), s.Gap(16)).Children(func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
 								ui.Icon(mcoreLogo).Label("MCore").Style(s.Height(28), s.Width(28), s.TextColor(s.Palette.Accent))
-								ui.Text("MCore 大模型对话编辑").Style(s.FontSize(18), s.FontWeight(s.Bold))
+								ui.Text("MCore 大模型对话").Style(s.FontSize(18), s.FontWeight(s.Bold))
 							})
 							ui.Text("免登录直连你的 OpenAI / DeepSeek / Ollama 网关，支持直接读写工作区代码、运行命令并分屏审查 Diff").Style(stMuted)
 							ui.Row().Style(s.Gap(8), s.Wrap(true), s.Justify(s.Center)).Children(func() {

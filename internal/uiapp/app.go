@@ -75,6 +75,7 @@ type App struct {
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
+	navOrder     *ui.Signal[[]string]
 	sidebarWidth *ui.Signal[float32]
 
 	// Proxy Workbench signals
@@ -170,14 +171,17 @@ type App struct {
 	chatDiffNoteInput   *ui.Signal[string]
 
 	// Code Editor & Diff signals
-	codeTab       *ui.Signal[int]
-	fileTreeRoots *ui.Signal[[]*FileNode]
-	selectedFile  *ui.Signal[string]
-	expandedDirs  *ui.Set[string]
-	editorState   *ui.Signal[*editor.State]
-	editorSaved   string
-	diffState     *ui.Signal[*editor.DiffState]
-	codeDragOver  *ui.Signal[bool]
+	codeTab          *ui.Signal[int]
+	fileTreeRoots    *ui.Signal[[]*FileNode]
+	selectedFile     *ui.Signal[string]
+	expandedDirs     *ui.Set[string]
+	editorState      *ui.Signal[*editor.State]
+	editorSaved      string
+	editorSoftWrap   *ui.Signal[bool]
+	diffState        *ui.Signal[*editor.DiffState]
+	codeDragOver     *ui.Signal[bool]
+	codeShowChat     *ui.Signal[bool]
+	codeChatSplitPos *ui.Signal[float32]
 
 	// Image Studio Workbench signals
 	imgCacheMu        sync.Mutex
@@ -280,6 +284,7 @@ func New(homeDir string) (*App, error) {
 		cfg:     cfg,
 
 		activeNav:    ui.NewSignal(NavProxy),
+		navOrder:     ui.NewSignalFunc(normalizeNavOrder(cfg.NavOrder), slices.Equal),
 		sidebarWidth: ui.NewSignal[float32](228),
 
 		proxyCatalog:      ui.NewSignalFunc(proxy.Catalog{}, nil),
@@ -353,13 +358,16 @@ func New(homeDir string) (*App, error) {
 		chatDiffSplitPos:    ui.NewSignal[float32](540),
 		chatDiffNoteInput:   ui.NewSignal(""),
 
-		codeTab:       ui.NewSignal(0),
-		fileTreeRoots: ui.NewSignalFunc([]*FileNode(nil), nil),
-		selectedFile:  ui.NewSignal(""),
-		expandedDirs:  ui.NewSet[string](),
-		editorState:   ui.NewSignal[*editor.State](nil),
-		diffState:     ui.NewSignal[*editor.DiffState](nil),
-		codeDragOver:  ui.NewSignal(false),
+		codeTab:          ui.NewSignal(0),
+		fileTreeRoots:    ui.NewSignalFunc([]*FileNode(nil), nil),
+		selectedFile:     ui.NewSignal(""),
+		expandedDirs:     ui.NewSet[string](),
+		editorState:      ui.NewSignal[*editor.State](nil),
+		editorSoftWrap:   ui.NewSignal(true),
+		diffState:        ui.NewSignal[*editor.DiffState](nil),
+		codeDragOver:     ui.NewSignal(false),
+		codeShowChat:     ui.NewSignal(true),
+		codeChatSplitPos: ui.NewSignal[float32](560),
 
 		imgCache:          map[string]ui.ImageSource{},
 		chatModels:        ui.NewSignalFunc(initChatModels, slices.Equal),
@@ -686,14 +694,14 @@ func (a *App) View() {
 		}
 	})
 
-	// Keyboard shortcuts to switch the 8 workspaces.
-	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activeNav.Set(NavProxy) })
-	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activeNav.Set(NavChat) })
-	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activeNav.Set(NavTerminal) })
-	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activeNav.Set(NavLanShare) })
-	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activeNav.Set(NavDevTools) })
-	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activeNav.Set(NavStudio) })
-	ui.Shortcut(ui.Cmd, ui.Key7, func() { a.activeNav.Set(NavCode) })
+	// Keyboard shortcuts to switch the 8 workspaces (following user's nav order).
+	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activateNavAt(0) })
+	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activateNavAt(1) })
+	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activateNavAt(2) })
+	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activateNavAt(3) })
+	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activateNavAt(4) })
+	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activateNavAt(5) })
+	ui.Shortcut(ui.Cmd, ui.Key7, func() { a.activateNavAt(6) })
 	ui.Shortcut(ui.Cmd, ui.Key8, func() { a.activeNav.Set(NavSettings) })
 
 	ui.Box().Style(stFill).Children(func() {

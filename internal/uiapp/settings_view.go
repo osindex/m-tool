@@ -441,15 +441,49 @@ func (a *App) settingsView() {
 					})
 				})
 
-				// Card 3: Workspace & System Tray
+				// Card 3: Workspace, Sidebar Menu Order & System Tray
 				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
-					ui.Text("工作区与系统托盘").Style(stSectionH)
+					ui.Text("工作区、菜单顺序与系统托盘").Style(stSectionH)
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 							ui.Text("工作区目录（代码编辑器与终端默认目录）").Style(stMuted)
 							ui.TextInput(a.setWorkspace).Label("工作区目录").Style(s.Width(s.Fill))
 						})
 						ui.Button("选择目录").OnClick(a.pickWorkspaceDir)
+					})
+
+					// Customizable sidebar navigation order
+					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+							ui.Text("自定义左侧菜单顺序（点击 ↑ / ↓ 实时调整并保存）").Style(stMuted)
+							ui.Button("恢复默认顺序").Style(stGhostBtn).OnClick(a.ResetNavOrder)
+						})
+						ui.DynamicOn(func() string {
+							return strings.Join(a.navOrder.Get(), "|")
+						}, func(_ string) {
+							order := a.navOrder.Peek()
+							ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+								for i, item := range order {
+									idx := i
+									id := item
+									ui.Row().Style(stToolRow, s.Padding(5, 10), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text(fmt.Sprintf("%d. %s", idx+1, navDisplayLabel(id))).Style(s.FontSize(12), s.FontWeight(s.Medium))
+										ui.Row().Style(s.Gap(4)).Children(func() {
+											ui.Button("↑").
+												Tooltip("上移一项").
+												Style(stRowBtn).
+												Disabled(idx == 0).
+												OnClick(func() { a.MoveNavItem(id, -1) })
+											ui.Button("↓").
+												Tooltip("下移一项").
+												Style(stRowBtn).
+												Disabled(idx == len(order)-1).
+												OnClick(func() { a.MoveNavItem(id, 1) })
+										})
+									})
+								}
+							})
+						})
 					})
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {

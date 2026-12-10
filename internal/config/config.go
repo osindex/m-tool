@@ -64,9 +64,10 @@ type Config struct {
 	// Update source (GitHub "owner/repo" or custom manifest URL).
 	UpdateSource string `json:"update_source,omitempty"`
 
-	// Workspace, Tray & Theme customization.
-	WorkspaceDir   string  `json:"workspace_dir"`
-	Theme          string  `json:"theme"` // system | light | dark
+	// Workspace, Navigation Order, Tray & Theme customization.
+	WorkspaceDir   string   `json:"workspace_dir"`
+	NavOrder       []string `json:"nav_order,omitempty"`
+	Theme          string   `json:"theme"` // system | light | dark
 	ThemePreset    string  `json:"theme_preset,omitempty"`
 	CustomAccent   string  `json:"custom_accent,omitempty"`
 	CustomBg       string  `json:"custom_bg,omitempty"`

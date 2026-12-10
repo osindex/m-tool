@@ -2,13 +2,103 @@ package uiapp
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/config"
 	"mcore/internal/proxy"
 )
+
+// DefaultNavOrder defines the default primary sidebar ordering ("对话" placed right after "终端").
+var DefaultNavOrder = []string{
+	NavProxy,
+	NavTerminal,
+	NavChat,
+	NavLanShare,
+	NavDevTools,
+	NavStudio,
+	NavCode,
+}
+
+func navDisplayLabel(id string) string {
+	switch id {
+	case NavProxy:
+		return "代理"
+	case NavTerminal:
+		return "终端"
+	case NavChat:
+		return "对话"
+	case NavLanShare:
+		return "局域网"
+	case NavDevTools:
+		return "开发工具"
+	case NavStudio:
+		return "图片编辑"
+	case NavCode:
+		return "代码编辑"
+	default:
+		return id
+	}
+}
+
+func normalizeNavOrder(saved []string) []string {
+	out := make([]string, 0, len(DefaultNavOrder))
+	seen := map[string]bool{}
+	for _, id := range saved {
+		if slices.Contains(DefaultNavOrder, id) && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, id := range DefaultNavOrder {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (a *App) activateNavAt(idx int) {
+	order := a.navOrder.Peek()
+	if idx >= 0 && idx < len(order) {
+		a.activeNav.Set(order[idx])
+	}
+}
+
+// MoveNavItem moves a primary sidebar menu item up (delta=-1) or down (delta=+1) and persists it.
+func (a *App) MoveNavItem(id string, delta int) {
+	cur := append([]string(nil), a.navOrder.Peek()...)
+	idx := slices.Index(cur, id)
+	if idx < 0 {
+		return
+	}
+	target := idx + delta
+	if target < 0 || target >= len(cur) {
+		return
+	}
+	cur[idx], cur[target] = cur[target], cur[idx]
+	a.navOrder.Set(cur)
+	a.cfgMu.Lock()
+	a.cfg.NavOrder = append([]string(nil), cur...)
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+}
+
+// ResetNavOrder restores the default sidebar navigation order.
+func (a *App) ResetNavOrder() {
+	def := append([]string(nil), DefaultNavOrder...)
+	a.navOrder.Set(def)
+	a.cfgMu.Lock()
+	a.cfg.NavOrder = def
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+	a.toast("已恢复默认菜单顺序")
+}
 
 func (a *App) sidebarView() {
 	c := ui.Current()
@@ -65,57 +155,72 @@ func (a *App) sidebarView() {
 			})
 		})
 
-		// Primary 5-module navigation.
+		// Primary navigation (follows user-customizable order; default puts "对话" right after "终端").
 		ui.Sidebar(a.activeNav, func() {
 			ui.SidebarSection("工具台", nil, func() {
-				ui.SidebarItem(NavProxy, nil, "代理").Children(func() {
-					ui.Badge(func() string {
-						snap := a.proxySnap.Get()
-						if snap.Running {
-							return "代理中"
+				ui.DynamicOn(func() string {
+					return strings.Join(a.navOrder.Get(), "|")
+				}, func(_ string) {
+					for _, navID := range a.navOrder.Peek() {
+						switch navID {
+						case NavProxy:
+							ui.SidebarItem(NavProxy, nil, navDisplayLabel(NavProxy)).Children(func() {
+								ui.Badge(func() string {
+									snap := a.proxySnap.Get()
+									if snap.Running {
+										return "代理中"
+									}
+									if snap.Connecting {
+										return "连接中"
+									}
+									return "直连"
+								}).Style(s.Dynamic(func() s.Attr {
+									snap := a.proxySnap.Get()
+									if snap.Running {
+										return stBadgeSuccess
+									}
+									if snap.Connecting {
+										return stBadgeWarning
+									}
+									return s.Of()
+								}))
+							})
+						case NavTerminal:
+							ui.SidebarItem(NavTerminal, nil, navDisplayLabel(NavTerminal)).Children(func() {
+								ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
+									ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingCLICount()) }).Style(stBadgeWarning)
+								})
+							})
+						case NavChat:
+							ui.SidebarItem(NavChat, nil, navDisplayLabel(NavChat)).Children(func() {
+								ui.Show(a.chatStreaming, func() {
+									ui.Badge("生成中").Style(stBadgeAccent)
+								})
+							})
+						case NavLanShare:
+							ui.SidebarItem(NavLanShare, nil, navDisplayLabel(NavLanShare)).Children(func() {
+								ui.Show(func() bool {
+									return a.lanUnreadCount.Get() > 0 || len(a.lanOffers.Get()) > 0
+								}, func() {
+									ui.Badge(func() string {
+										n := a.lanUnreadCount.Get() + len(a.lanOffers.Get())
+										return fmt.Sprintf("%d", n)
+									}).Style(stBadgeAccent)
+								})
+							})
+						case NavDevTools:
+							ui.SidebarItem(NavDevTools, nil, navDisplayLabel(NavDevTools)).Children(func() {
+								ui.Show(func() bool { return a.missingDevToolCount() > 0 }, func() {
+									ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingDevToolCount()) }).Style(stBadgeWarning)
+								})
+							})
+						case NavStudio:
+							ui.SidebarItem(NavStudio, nil, navDisplayLabel(NavStudio))
+						case NavCode:
+							ui.SidebarItem(NavCode, nil, navDisplayLabel(NavCode))
 						}
-						if snap.Connecting {
-							return "连接中"
-						}
-						return "直连"
-					}).Style(s.Dynamic(func() s.Attr {
-						snap := a.proxySnap.Get()
-						if snap.Running {
-							return stBadgeSuccess
-						}
-						if snap.Connecting {
-							return stBadgeWarning
-						}
-						return s.Of()
-					}))
+					}
 				})
-				ui.SidebarItem(NavChat, nil, "对话编辑").Children(func() {
-					ui.Show(a.chatStreaming, func() {
-						ui.Badge("生成中").Style(stBadgeAccent)
-					})
-				})
-				ui.SidebarItem(NavTerminal, nil, "终端").Children(func() {
-					ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
-						ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingCLICount()) }).Style(stBadgeWarning)
-					})
-				})
-				ui.SidebarItem(NavLanShare, nil, "局域网").Children(func() {
-					ui.Show(func() bool {
-						return a.lanUnreadCount.Get() > 0 || len(a.lanOffers.Get()) > 0
-					}, func() {
-						ui.Badge(func() string {
-							n := a.lanUnreadCount.Get() + len(a.lanOffers.Get())
-							return fmt.Sprintf("%d", n)
-						}).Style(stBadgeAccent)
-					})
-				})
-				ui.SidebarItem(NavDevTools, nil, "开发工具").Children(func() {
-					ui.Show(func() bool { return a.missingDevToolCount() > 0 }, func() {
-						ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingDevToolCount()) }).Style(stBadgeWarning)
-					})
-				})
-				ui.SidebarItem(NavStudio, nil, "图片编辑")
-				ui.SidebarItem(NavCode, nil, "代码编辑")
 			})
 			ui.SidebarSection("配置", nil, func() {
 				ui.SidebarItem(NavSettings, nil, "大模型与主题设置")

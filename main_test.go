@@ -112,17 +112,17 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 		t.Fatalf("expected filtered node 东京测试01 in proxy list, texts=%q", tt.Texts())
 	}
 
-	// Switch across all 8 modules cleanly.
+	// Switch across all 8 modules cleanly ("对话" sits right after "终端").
 	for _, tc := range []struct {
 		nav    string
 		expect string
 	}{
-		{"对话编辑", "MCore 大模型对话编辑"},
 		{"终端", "启动终端"},
+		{"对话", "MCore 大模型对话"},
 		{"局域网", "局域网传输与聊天"},
 		{"开发工具", "开发工具与镜像加速"},
 		{"图片编辑", "画面描述 / 改图指令"},
-		{"代码编辑", "双击左侧文件打开"},
+		{"代码编辑", "自动换行: 开"},
 		{"大模型与主题设置", "大模型设置（OpenAI 兼容接口）"},
 		{"代理", "代理工作台"},
 	} {
@@ -145,9 +145,12 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 		t.Fatalf("expected mirror acceleration controls, texts=%q", tt.Texts())
 	}
 
-	// Test Code Editor file opening & Diff tab.
+	// Test Code Editor file opening, soft-wrap, inline AI chat & Diff tab.
 	if err := tt.Click("代码编辑"); err != nil {
 		t.Fatalf("click 代码编辑: %v", err)
+	}
+	if !tt.HasText("AI 编程助手") {
+		t.Fatalf("expected inline AI chat sidebar in code editor, texts=%q", tt.Texts())
 	}
 	app.OpenFileInEditor(filepath.Join(ws, "demo.go"))
 	tt.Advance(20 * time.Millisecond)
@@ -160,6 +163,14 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 	if !tt.HasText("变更统计") {
 		t.Fatalf("expected diff stats after clicking 对比修改, texts=%q", tt.Texts())
 	}
+
+	// Test custom sidebar menu ordering persistence.
+	app.MoveNavItem(uiapp.NavChat, -1)
+	if ordCfg, err := config.Load(home); err != nil || len(ordCfg.NavOrder) < 2 || ordCfg.NavOrder[1] != uiapp.NavChat {
+		t.Fatalf("expected moved nav order persisted with chat at index 1, got %+v err=%v", ordCfg.NavOrder, err)
+	}
+	app.ResetNavOrder()
+	tt.Advance(20 * time.Millisecond)
 
 	// Test LLM Settings preset switch & Dark/Custom Theme customization.
 	if err := tt.Click("大模型与主题设置"); err != nil {
