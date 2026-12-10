@@ -211,17 +211,19 @@ func (a *App) LaunchEgoLite() {
 	}
 }
 
-// LaunchCLIToolInTerminal opens the Terminal tab and executes the requested CLI command.
+// LaunchCLIToolInTerminal opens the Terminal tab and executes the requested CLI command
+// inside the active terminal session (creating one in the current workspace if needed).
 func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 	if id == clitools.ToolEgo && clitools.FindEgoBrowserApp(a.cliUserHome) != "" {
 		a.LaunchEgoLite()
 		return
 	}
 	a.activeNav.Set(NavTerminal)
-	a.ensureTerminal()
-	a.termMu.Lock()
-	t := a.term
-	a.termMu.Unlock()
+	tab := a.ensureActiveTerminal()
+	if tab == nil {
+		return
+	}
+	t := tab.Term.Peek()
 	if t == nil {
 		return
 	}
@@ -235,5 +237,5 @@ func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 		}
 	}
 	t.Send([]byte(cmd + "\r"))
-	a.toast("已在终端启动 " + string(id))
+	a.toast("已在终端 [" + tab.Title.Peek() + "] 启动 " + string(id))
 }

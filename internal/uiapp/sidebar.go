@@ -3,6 +3,7 @@ package uiapp
 import (
 	"fmt"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -259,21 +260,37 @@ func (a *App) sidebarView() {
 			})
 		})
 
-		// Workspace directory footer.
+		// Global Workspace directory footer (switchable from ANY module).
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(8, 12),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(6),
+			s.Background(s.Palette.Background),
 			s.BorderWidth(1, 0, 0, 0),
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
 			ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
-				ui.Text("工作区").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
-				ui.Text(a.workspaceLabel).Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoWrap(true))
+				ui.Text("当前工作区（全局）").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+				ui.Text(a.workspaceLabel).
+					Tooltip(func() string { return a.setWorkspace.Get() }).
+					Style(s.FontSize(12), s.FontWeight(s.Semibold), s.NoWrap(true))
 			})
-			ui.Button("切换").Style(s.Padding(3, 8), s.Radius(6), s.FontSize(11)).OnClick(a.pickWorkspaceDir)
+			ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+				ui.Button("打开").
+					Tooltip("在文件管理器中打开当前工作区目录").
+					Style(stGhostBtn).
+					OnClick(func() {
+						if ws := a.activeWorkspaceDir(); ws != "" {
+							_ = mygo.Shell.OpenPath(ws)
+						}
+					})
+				ui.Button("切换").
+					Tooltip("切换全局工作区目录（终端、代码编辑器、代理发现同步生效）").
+					Style(stRowBtn).
+					OnClick(a.pickWorkspaceDir)
+			})
 		})
 	})
 }

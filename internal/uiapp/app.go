@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -90,13 +89,12 @@ type App struct {
 	proxyShowPorts    *ui.Signal[bool]
 	proxyBusy         *ui.Signal[bool]
 
-	// Terminal signals
+	// Multi-Terminal signals (multiple tabs with independent workspace dirs & direct/proxy state)
 	termMu       sync.Mutex
-	term         *terminal.Terminal
-	termSig      *ui.Signal[*terminal.Terminal]
-	termErr      *ui.Signal[string]
-	termUseProxy *ui.Signal[bool]
-	termHasProxy *ui.Signal[bool]
+	termCounter  int
+	termTabs     *ui.Signal[[]*TerminalTab]
+	activeTermID *ui.Signal[string]
+	termUseProxy *ui.Signal[bool] // default proxy mode for newly created terminal tabs
 
 	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
 	cliStatuses   *ui.Signal[[]clitools.ToolStatus]
@@ -269,10 +267,9 @@ func New(homeDir string) (*App, error) {
 		proxyShowPorts:    ui.NewSignal(false),
 		proxyBusy:         ui.NewSignal(false),
 
-		termSig:       ui.NewSignal[*terminal.Terminal](nil),
-		termErr:       ui.NewSignal(""),
-		termUseProxy:  ui.NewSignal(cfg.TerminalUseProxy),
-		termHasProxy:  ui.NewSignal(false),
+		termTabs:          ui.NewSignalFunc([]*TerminalTab(nil), nil),
+		activeTermID:      ui.NewSignal(""),
+		termUseProxy:      ui.NewSignal(cfg.TerminalUseProxy),
 		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
 		cliInstalling:     ui.NewSignal(""),
 		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
@@ -427,12 +424,7 @@ func (a *App) Close() {
 		if a.proxyMgr != nil {
 			a.proxyMgr.Close()
 		}
-		a.termMu.Lock()
-		if a.term != nil {
-			_ = a.term.Close()
-			a.term = nil
-		}
-		a.termMu.Unlock()
+		a.closeAllTerminals()
 		a.destroyTray()
 	})
 }

@@ -504,11 +504,11 @@ func (a *App) proxyView() {
 
 						ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 							ui.Button("复制代理变量").
-								Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12)).
+								Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12), s.TextColor(s.Palette.Text)).
 								OnClick(a.copyProxyEnvSnippet)
 
 							ui.Button("测速当前").
-								Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12)).
+								Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12), s.TextColor(s.Palette.Text)).
 								Disabled(func() bool {
 									_, ok := a.selectedEntry()
 									return !ok
@@ -717,7 +717,7 @@ func (a *App) proxyView() {
 						ui.Button("清空").Style(stGhostBtn).OnClick(func() { a.proxySearch.Set("") })
 					})
 					ui.Button("批量测速(前10)").
-						Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12)).
+						Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12), s.TextColor(s.Palette.Text)).
 						OnClick(func() { a.probeBatchVisible(filteredNodes.Peek()) })
 					ui.Button(func() string {
 						n := len(a.proxyLogs.Get())
@@ -804,7 +804,8 @@ func (a *App) proxyView() {
 											}))
 
 											ui.Button("测速").
-												Style(stGhostBtn).
+												Tooltip("测试该节点真实连通延迟").
+												Style(stRowBtn).
 												OnClick(func() { a.probeEntry(ent) })
 
 											ui.Button(func() string {
@@ -814,7 +815,16 @@ func (a *App) proxyView() {
 												}
 												return "连接"
 											}).
-												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+												Style(
+													stRowBtn,
+													s.When(func() bool {
+														snap := a.proxySnap.Get()
+														return snap.Running && snap.ActiveEntry != nil && snap.ActiveEntry.ID == ent.ID
+													},
+														s.BorderColor(s.Palette.Danger),
+														s.TextColor(s.Palette.Danger),
+													),
+												).
 												Disabled(a.proxyBusy).
 												OnClick(func() {
 													snap := a.proxySnap.Peek()
@@ -828,6 +838,8 @@ func (a *App) proxyView() {
 									})
 								},
 							).Select(a.selectedNodeID).
+								SelectionColor(s.Palette.Selection).
+								SelectionTextColor(s.Palette.Text).
 								RowHeight(54).
 								RowLabel(func(e proxy.Entry) string { return e.Node.Name }).
 								OnActivate(func(e proxy.Entry) {

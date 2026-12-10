@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -14,8 +15,20 @@ import (
 	"mcore/internal/clitools"
 )
 
-func (a *App) buildTerminalEnv() (env []string, proxyActive bool) {
-	if a.termUseProxy.Peek() && a.proxyMgr != nil {
+// TerminalTab represents one independent embedded PTY terminal session bound to its own
+// workspace directory and Direct/Proxy network mode.
+type TerminalTab struct {
+	ID       string
+	Title    *ui.Signal[string]
+	Dir      *ui.Signal[string]
+	UseProxy *ui.Signal[bool]
+	HasProxy *ui.Signal[bool]
+	Term     *ui.Signal[*terminal.Terminal]
+	Err      *ui.Signal[string]
+}
+
+func (a *App) buildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
+	if useProxy && a.proxyMgr != nil {
 		if pEnv := a.proxyMgr.EnvVars(); len(pEnv) > 0 {
 			env = append(env, pEnv...)
 			proxyActive = true
@@ -70,51 +83,278 @@ func (a *App) buildTerminalEnv() (env []string, proxyActive bool) {
 	return env, proxyActive
 }
 
-func (a *App) ensureTerminal() {
-	a.termMu.Lock()
-	defer a.termMu.Unlock()
-	if a.term != nil {
-		return
+func (a *App) activeTerminalTab() *TerminalTab {
+	id := a.activeTermID.Get()
+	for _, tab := range a.termTabs.Get() {
+		if tab.ID == id {
+			return tab
+		}
 	}
-	env, injected := a.buildTerminalEnv()
-	t, err := terminal.New(terminal.Options{
-		Dir: a.activeWorkspaceDir(),
-		Env: env,
-	})
-	if err != nil {
-		a.termErr.Set(err.Error())
-		return
+	tabs := a.termTabs.Get()
+	if len(tabs) > 0 {
+		return tabs[0]
 	}
-	a.term = t
-	a.syncTerminalTheme(t)
-	a.termErr.Set("")
-	a.termHasProxy.Set(injected)
-	a.termSig.Set(t)
+	return nil
 }
 
-func (a *App) restartTerminal() {
-	a.termMu.Lock()
-	if a.term != nil {
-		_ = a.term.Close()
-		a.term = nil
+func (a *App) peekActiveTerminalTab() *TerminalTab {
+	id := a.activeTermID.Peek()
+	tabs := a.termTabs.Peek()
+	for _, tab := range tabs {
+		if tab.ID == id {
+			return tab
+		}
 	}
-	a.termMu.Unlock()
-	a.termSig.Set(nil)
-	a.ensureTerminal()
+	if len(tabs) > 0 {
+		return tabs[0]
+	}
+	return nil
 }
 
-// applyEnvInCurrentTerminal injects shell commands to update proxy env vars in-place
-// without terminating the active terminal session or losing working directory/history.
-func (a *App) applyEnvInCurrentTerminal() {
-	a.termMu.Lock()
-	t := a.term
-	a.termMu.Unlock()
-	if t == nil {
-		a.ensureTerminal()
-		return
+func (a *App) makeTerminalTitle(dir string) string {
+	base := strings.TrimSpace(filepath.Base(strings.TrimSpace(dir)))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "终端"
+	}
+	existing := a.termTabs.Peek()
+	count := 0
+	for _, t := range existing {
+		if t.Title.Peek() == base || strings.HasPrefix(t.Title.Peek(), base+" #") {
+			count++
+		}
+	}
+	if count == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s #%d", base, count+1)
+}
+
+// CreateTerminalTab spawns a new independent terminal tab in dir (defaults to global workspace).
+func (a *App) CreateTerminalTab(dir string) *TerminalTab {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = a.activeWorkspaceDir()
+	}
+	if dir != "" {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			dir = a.activeWorkspaceDir()
+		}
 	}
 
 	useProxy := a.termUseProxy.Peek()
+	env, injected := a.buildTerminalEnv(useProxy)
+
+	a.termMu.Lock()
+	a.termCounter++
+	id := fmt.Sprintf("term-%d", a.termCounter)
+	a.termMu.Unlock()
+
+	title := a.makeTerminalTitle(dir)
+	tab := &TerminalTab{
+		ID:       id,
+		Title:    ui.NewSignal(title),
+		Dir:      ui.NewSignal(dir),
+		UseProxy: ui.NewSignal(useProxy),
+		HasProxy: ui.NewSignal(injected),
+		Term:     ui.NewSignal[*terminal.Terminal](nil),
+		Err:      ui.NewSignal(""),
+	}
+
+	t, err := terminal.New(terminal.Options{
+		Dir: dir,
+		Env: env,
+	})
+	if err != nil {
+		tab.Err.Set(err.Error())
+	} else {
+		a.syncTerminalTheme(t)
+		tab.Term.Set(t)
+	}
+
+	a.termTabs.Update(func(cur []*TerminalTab) []*TerminalTab {
+		return append(append([]*TerminalTab(nil), cur...), tab)
+	})
+	a.activeTermID.Set(tab.ID)
+	return tab
+}
+
+// TerminalTabCount returns the number of currently open terminal tabs (exported for tests).
+func (a *App) TerminalTabCount() int {
+	return len(a.termTabs.Peek())
+}
+
+// ensureActiveTerminal returns the currently active tab, creating one if none exist yet.
+func (a *App) ensureActiveTerminal() *TerminalTab {
+	if tab := a.peekActiveTerminalTab(); tab != nil {
+		return tab
+	}
+	return a.CreateTerminalTab(a.activeWorkspaceDir())
+}
+
+func (a *App) pickDirAndCreateTerminalTab() {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.Window,
+			Title:       "选择新终端的工作区目录",
+			DefaultPath: a.activeWorkspaceDir(),
+			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		chosen := strings.TrimSpace(paths[0])
+		if info, serr := os.Stat(chosen); serr != nil || !info.IsDir() {
+			return
+		}
+		a.post(func() {
+			tab := a.CreateTerminalTab(chosen)
+			a.toast("已在新目录启动终端: " + tab.Title.Peek())
+		})
+	}()
+}
+
+func (a *App) pickDirForActiveTab() {
+	tab := a.peekActiveTerminalTab()
+	if tab == nil {
+		a.pickDirAndCreateTerminalTab()
+		return
+	}
+	startDir := tab.Dir.Peek()
+	if startDir == "" {
+		startDir = a.activeWorkspaceDir()
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.Window,
+			Title:       "切换当前终端工作目录",
+			DefaultPath: startDir,
+			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		chosen := strings.TrimSpace(paths[0])
+		if info, serr := os.Stat(chosen); serr != nil || !info.IsDir() {
+			return
+		}
+		a.post(func() {
+			a.cdTabToDir(tab, chosen)
+		})
+	}()
+}
+
+func (a *App) cdTabToDir(tab *TerminalTab, dir string) {
+	if tab == nil || strings.TrimSpace(dir) == "" {
+		return
+	}
+	tab.Dir.Set(dir)
+	if base := filepath.Base(dir); base != "" && base != "." {
+		tab.Title.Set(base)
+	}
+	if t := tab.Term.Peek(); t != nil {
+		if runtime.GOOS == "windows" {
+			t.Send([]byte(fmt.Sprintf("Set-Location -LiteralPath \"%s\"\r", dir)))
+		} else {
+			t.Send([]byte(fmt.Sprintf("cd %q\r", dir)))
+		}
+	}
+	a.toast("当前终端已切换到目录: " + filepath.Base(dir))
+}
+
+func (a *App) closeTerminalTab(id string) {
+	tabs := a.termTabs.Peek()
+	idx := -1
+	var target *TerminalTab
+	for i, tab := range tabs {
+		if tab.ID == id {
+			idx = i
+			target = tab
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	if t := target.Term.Peek(); t != nil {
+		_ = t.Close()
+		target.Term.Set(nil)
+	}
+
+	next := make([]*TerminalTab, 0, len(tabs)-1)
+	next = append(next, tabs[:idx]...)
+	next = append(next, tabs[idx+1:]...)
+	a.termTabs.Set(next)
+
+	if a.activeTermID.Peek() == id {
+		if len(next) == 0 {
+			a.activeTermID.Set("")
+		} else {
+			newIdx := idx
+			if newIdx >= len(next) {
+				newIdx = len(next) - 1
+			}
+			a.activeTermID.Set(next[newIdx].ID)
+		}
+	}
+}
+
+func (a *App) closeAllTerminals() {
+	for _, tab := range a.termTabs.Peek() {
+		if t := tab.Term.Peek(); t != nil {
+			_ = t.Close()
+			tab.Term.Set(nil)
+		}
+	}
+	a.termTabs.Set(nil)
+	a.activeTermID.Set("")
+}
+
+func (a *App) restartActiveTerminal() {
+	tab := a.peekActiveTerminalTab()
+	if tab == nil {
+		a.CreateTerminalTab(a.activeWorkspaceDir())
+		return
+	}
+	if old := tab.Term.Peek(); old != nil {
+		_ = old.Close()
+		tab.Term.Set(nil)
+	}
+	useProxy := tab.UseProxy.Peek()
+	env, injected := a.buildTerminalEnv(useProxy)
+	dir := tab.Dir.Peek()
+	if dir == "" {
+		dir = a.activeWorkspaceDir()
+	}
+	t, err := terminal.New(terminal.Options{
+		Dir: dir,
+		Env: env,
+	})
+	if err != nil {
+		tab.Err.Set(err.Error())
+		return
+	}
+	a.syncTerminalTheme(t)
+	tab.Err.Set("")
+	tab.HasProxy.Set(injected)
+	tab.Term.Set(t)
+	a.toast("已重启终端: " + tab.Title.Peek())
+}
+
+// applyEnvInCurrentTerminal injects shell commands to update proxy env vars in-place
+// inside the active terminal tab without killing it or losing directory/history.
+func (a *App) applyEnvInCurrentTerminal() {
+	tab := a.peekActiveTerminalTab()
+	if tab == nil {
+		a.ensureActiveTerminal()
+		return
+	}
+	t := tab.Term.Peek()
+	if t == nil {
+		a.restartActiveTerminal()
+		return
+	}
+
+	useProxy := tab.UseProxy.Peek()
 	snap := a.proxySnap.Peek()
 	wantProxy := useProxy && snap.Running && snap.HTTPAddr != ""
 
@@ -128,8 +368,8 @@ func (a *App) applyEnvInCurrentTerminal() {
 			cmd = fmt.Sprintf(`export HTTP_PROXY="%s" HTTPS_PROXY="%s" ALL_PROXY="%s" http_proxy="%s" https_proxy="%s" all_proxy="%s" NO_PROXY="localhost,127.0.0.1,::1"`, httpURL, httpURL, socksURL, httpURL, httpURL, socksURL)
 		}
 		t.Send([]byte(cmd + "\r"))
-		a.termHasProxy.Set(true)
-		a.toast("已原地注入代理环境变量（当前会话未退出）")
+		tab.HasProxy.Set(true)
+		a.toast("已在当前终端原地注入代理变量（会话未退出）")
 		return
 	}
 
@@ -139,19 +379,23 @@ func (a *App) applyEnvInCurrentTerminal() {
 		cmd = `unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy`
 	}
 	t.Send([]byte(cmd + "\r"))
-	a.termHasProxy.Set(false)
-	a.toast("已原地清除代理环境变量，切换为直连（当前会话未退出）")
+	tab.HasProxy.Set(false)
+	a.toast("已在当前终端原地清除代理变量（会话未退出）")
 }
 
 func (a *App) setTerminalProxyMode(useProxy bool) {
 	a.termUseProxy.Set(useProxy)
-	hasRunningTerm := a.termSig.Peek() != nil
+	tab := a.peekActiveTerminalTab()
+	if tab != nil {
+		tab.UseProxy.Set(useProxy)
+	}
+	hasRunningTerm := tab != nil && tab.Term.Peek() != nil
 	if useProxy {
 		if a.proxySnap.Peek().Running {
 			if hasRunningTerm {
-				a.toast("已切换为代理模式（保留当前终端不退出，可点「原地生效」写入变量）")
+				a.toast("当前终端已切到代理模式（会话保留不退出，可点「原地生效」写入变量）")
 			} else {
-				a.toast("已切换为代理模式，启动终端时自动注入代理")
+				a.toast("已切换为代理模式，新建终端将自动注入代理")
 			}
 		} else {
 			a.toast("已选择代理模式（请先启动本地代理，当前终端保持不退出）")
@@ -159,22 +403,29 @@ func (a *App) setTerminalProxyMode(useProxy bool) {
 		return
 	}
 	if hasRunningTerm {
-		a.toast("已切换为直连模式（保留当前终端不退出，可点「原地生效」清除变量）")
+		a.toast("当前终端已切到直连模式（会话保留不退出，可点「原地生效」清除变量）")
 	} else {
 		a.toast("已切换为直连环境")
 	}
 }
 
+func (a *App) activeTermUsesProxy() bool {
+	if tab := a.activeTerminalTab(); tab != nil {
+		return tab.UseProxy.Get()
+	}
+	return a.termUseProxy.Get()
+}
+
 func (a *App) terminalView() {
 	ui.Column().Style(stPane).Children(func() {
 		a.topBar("终端", func() {
-			// Explicit Direct vs Proxy Terminal Mode Switcher.
+			// Per-Tab Direct vs Proxy Terminal Mode Switcher (never restarts active session).
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 				ui.Button("○ 直连环境").
-					Tooltip("清除代理环境变量，终端内所有命令直连网络").
+					Tooltip("为当前终端选择直连模式（保留会话不退出）").
 					Style(
 						stPillBtn,
-						s.When(func() bool { return !a.termUseProxy.Get() },
+						s.When(func() bool { return !a.activeTermUsesProxy() },
 							s.Background(s.Palette.Selection),
 							s.BorderColor(s.Palette.BorderStrong),
 							s.FontWeight(s.Semibold),
@@ -183,16 +434,16 @@ func (a *App) terminalView() {
 					OnClick(func() { a.setTerminalProxyMode(false) })
 
 				ui.Button("● 代理模式").
-					Tooltip("自动向终端注入 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY").
+					Tooltip("为当前终端启用 MCore 代理（保留会话不退出）").
 					Style(
 						stPillBtn,
-						s.When(func() bool { return a.termUseProxy.Get() && a.proxySnap.Get().Running },
+						s.When(func() bool { return a.activeTermUsesProxy() && a.proxySnap.Get().Running },
 							s.Background(s.Palette.Success),
 							s.BorderColor(s.Palette.Success),
 							s.TextColor(s.Palette.AccentText),
 							s.FontWeight(s.Semibold),
 						),
-						s.When(func() bool { return a.termUseProxy.Get() && !a.proxySnap.Get().Running },
+						s.When(func() bool { return a.activeTermUsesProxy() && !a.proxySnap.Get().Running },
 							s.Background(s.Palette.Warning),
 							s.BorderColor(s.Palette.Warning),
 							s.TextColor(s.Palette.InverseText),
@@ -202,13 +453,121 @@ func (a *App) terminalView() {
 					OnClick(func() { a.setTerminalProxyMode(true) })
 			})
 
-			ui.Text(a.workspaceLabel).Style(stMuted)
-			ui.Button("重启终端").Style(s.Padding(4, 10), s.Radius(7), s.FontSize(12)).OnClick(a.restartTerminal)
+			ui.Button(func() string {
+				if tab := a.activeTerminalTab(); tab != nil {
+					if d := strings.TrimSpace(tab.Dir.Get()); d != "" {
+						return "📁 " + filepath.Base(d) + " · 换目录"
+					}
+				}
+				return "📁 " + a.workspaceLabel() + " · 切换"
+			}).
+				Tooltip("切换当前终端所在工作区目录（不影响其他终端标签页）").
+				Style(stRowBtn).
+				OnClick(a.pickDirForActiveTab)
+
+			ui.Button("+ 选目录新开").
+				Tooltip("选择任意项目目录并新建一个独立终端标签页").
+				Style(stRowBtn).
+				OnClick(a.pickDirAndCreateTerminalTab)
+
+			ui.Button("重启当前").
+				Tooltip("仅重启当前选中的终端标签页").
+				Style(stRowBtn).
+				OnClick(a.restartActiveTerminal)
 		})
 
-		// High-Visibility Direct / Proxy Environment Status Strip.
+		// Multi-Terminal Tab Strip (each tab owns an independent workspace dir & proxy state).
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(6, 14),
+			s.Align(s.Center),
+			s.Gap(6),
+			s.Wrap(true),
+			s.Background(s.Palette.Background),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			ui.For(a.termTabs, func(tab *TerminalTab) string { return tab.ID }, func(tab *TerminalTab) {
+				t := tab
+				ui.Row().Style(
+					s.Align(s.Center),
+					s.Gap(4),
+					s.Padding(3, 6, 3, 9),
+					s.Radius(8),
+					s.BorderWidth(1),
+					s.Dynamic(func() s.Attr {
+						if a.activeTermID.Get() == t.ID {
+							return s.Of(
+								s.Background(s.Palette.Selection),
+								s.BorderColor(s.Palette.Accent),
+							)
+						}
+						return s.Of(
+							s.Background(s.Palette.Surface),
+							s.BorderColor(s.Palette.Border),
+						)
+					}),
+				).Children(func() {
+					ui.Button(func() string {
+						dot := "○"
+						if t.UseProxy.Get() {
+							if a.proxySnap.Get().Running && t.HasProxy.Get() {
+								dot = "●"
+							} else {
+								dot = "◐"
+							}
+						}
+						return dot + " " + t.Title.Get()
+					}).
+						Tooltip(func() string {
+							mode := "直连"
+							if t.UseProxy.Get() {
+								mode = "代理"
+							}
+							return fmt.Sprintf("目录: %s  |  模式: %s", t.Dir.Get(), mode)
+						}).
+						Style(
+							s.Padding(1, 4),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.FontSize(12),
+							s.TextColor(s.Palette.Text),
+							s.When(func() bool { return a.activeTermID.Get() == t.ID }, s.FontWeight(s.Semibold)),
+						).
+						OnClick(func() { a.activeTermID.Set(t.ID) })
+
+					ui.Button("×").
+						Tooltip("关闭此终端标签页").
+						Style(
+							s.Padding(0, 4),
+							s.Radius(4),
+							s.FontSize(11),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.TextColor(s.Palette.TextMuted),
+							s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Danger)),
+						).
+						OnClick(func() { a.closeTerminalTab(t.ID) })
+				})
+			})
+
+			ui.Button("+ 新建终端").
+				Tooltip("在当前全局工作区新建一个终端标签页").
+				Style(stRowBtn).
+				OnClick(func() {
+					a.CreateTerminalTab(a.activeWorkspaceDir())
+				})
+
+			ui.Show(func() bool { return len(a.termTabs.Get()) > 0 }, func() {
+				ui.Text(func() string {
+					return fmt.Sprintf("共 %d 个终端会话（支持多工作区并行）", len(a.termTabs.Get()))
+				}).Style(stMuted)
+			})
+		})
+
+		// High-Visibility Direct / Proxy Environment Status Strip for the Active Tab.
 		ui.Row().Style(s.Dynamic(func() s.Attr {
-			useProxy := a.termUseProxy.Get()
+			useProxy := a.activeTermUsesProxy()
 			running := a.proxySnap.Get().Running
 			borderCol := s.Palette.BorderStrong
 			if useProxy && running {
@@ -218,7 +577,7 @@ func (a *App) terminalView() {
 			}
 			return s.Of(
 				s.Width(s.Fill),
-				s.Padding(8, 16),
+				s.Padding(7, 16),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
 				s.Gap(10),
@@ -229,7 +588,7 @@ func (a *App) terminalView() {
 		})).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
 				ui.Badge(func() string {
-					if !a.termUseProxy.Get() {
+					if !a.activeTermUsesProxy() {
 						return "○ 直连终端"
 					}
 					if a.proxySnap.Get().Running {
@@ -237,7 +596,7 @@ func (a *App) terminalView() {
 					}
 					return "⚠ 代理未启动"
 				}).Style(s.Dynamic(func() s.Attr {
-					if !a.termUseProxy.Get() {
+					if !a.activeTermUsesProxy() {
 						return s.Of(s.Background(s.Palette.Selection), s.TextColor(s.Palette.Text))
 					}
 					if a.proxySnap.Get().Running {
@@ -248,26 +607,32 @@ func (a *App) terminalView() {
 
 				ui.Text(func() string {
 					snap := a.proxySnap.Get()
-					termRunning := a.termSig.Get() != nil
-					termHas := a.termHasProxy.Get()
-					if !a.termUseProxy.Get() {
+					tab := a.activeTerminalTab()
+					useProxy := a.activeTermUsesProxy()
+					termRunning := tab != nil && tab.Term.Get() != nil
+					termHas := tab != nil && tab.HasProxy.Get()
+					dirPrefix := ""
+					if tab != nil && tab.Dir.Get() != "" {
+						dirPrefix = "[" + tab.Title.Get() + "] "
+					}
+					if !useProxy {
 						if termRunning && termHas {
-							return "已切到直连模式（当前终端保留不退出，点右侧「原地生效」清除当前会话代理变量）"
+							return dirPrefix + "已切到直连模式（保留会话不退出，点右侧「原地生效」清除代理变量）"
 						}
-						return "当前为直连环境（已清空 HTTP_PROXY / ALL_PROXY，命令直接联网）"
+						return dirPrefix + "当前为直连环境（已清空 HTTP_PROXY / ALL_PROXY，命令直接联网）"
 					}
 					if snap.Running {
 						if termRunning && !termHas {
-							return fmt.Sprintf("代理已就绪（%s），当前终端保留不退出，点右侧「原地生效」立即写入变量", snap.HTTPAddr)
+							return fmt.Sprintf("%s代理已就绪（%s），保留会话不退出，点右侧「原地生效」立即写入变量", dirPrefix, snap.HTTPAddr)
 						}
-						return fmt.Sprintf("代理模式已生效 · HTTP_PROXY=http://%s · ALL_PROXY=socks5h://%s", snap.HTTPAddr, snap.SOCKSAddr)
+						return fmt.Sprintf("%s代理模式已生效 · HTTP_PROXY=http://%s · ALL_PROXY=socks5h://%s", dirPrefix, snap.HTTPAddr, snap.SOCKSAddr)
 					}
-					return "已选择代理模式，但本地 MCore 代理尚未运行（当前终端保持不退出）"
+					return dirPrefix + "已选择代理模式，但本地 MCore 代理尚未运行（当前终端保持不退出）"
 				}).Style(s.FontSize(12), s.TextColor(s.Palette.Text), s.NoWrap(true))
 			})
 
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.Show(func() bool { return a.termUseProxy.Get() && !a.proxySnap.Get().Running }, func() {
+				ui.Show(func() bool { return a.activeTermUsesProxy() && !a.proxySnap.Get().Running }, func() {
 					ui.PrimaryButton("一键启动代理").
 						Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
 						OnClick(func() {
@@ -280,11 +645,12 @@ func (a *App) terminalView() {
 						})
 				})
 				ui.Show(func() bool {
-					if a.termSig.Get() == nil {
+					tab := a.activeTerminalTab()
+					if tab == nil || tab.Term.Get() == nil {
 						return false
 					}
-					wantProxy := a.termUseProxy.Get() && a.proxySnap.Get().Running
-					return wantProxy != a.termHasProxy.Get()
+					wantProxy := tab.UseProxy.Get() && a.proxySnap.Get().Running
+					return wantProxy != tab.HasProxy.Get()
 				}, func() {
 					ui.PrimaryButton("原地生效").
 						Tooltip("在当前终端原地写入/清除代理环境变量，不退出会话、不丢目录和历史").
@@ -294,7 +660,7 @@ func (a *App) terminalView() {
 			})
 		})
 
-		// Quick AI CLI Toolchain Bar (codex / agy / claude — one-click launch or install & configure).
+		// Quick AI CLI Toolchain Bar (codex / agy / claude / ego-lite — launches in active terminal tab).
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(6, 16),
@@ -321,7 +687,7 @@ func (a *App) terminalView() {
 						st := item
 						if st.Installed {
 							ui.Button("▶ " + string(st.ID)).
-								Tooltip("在当前终端中启动 " + st.Name + " (" + st.BinaryPath + ")").
+								Tooltip("在当前激活的终端标签页中启动 " + st.Name + " (" + st.BinaryPath + ")").
 								Style(stPillBtn, s.BorderColor(s.Palette.Success)).
 								OnClick(func() { a.LaunchCLIToolInTerminal(st.ID) })
 						} else {
@@ -400,24 +766,43 @@ func (a *App) terminalView() {
 			})
 		})
 
-		// Embedded PTY Terminal canvas.
-		ui.Dynamic(func() {
-			if errMsg := a.termErr.Get(); errMsg != "" {
-				ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-					ui.Text(errMsg).Style(s.TextColor(s.Palette.Danger))
-					ui.Button("重试").OnClick(a.restartTerminal)
+		// Embedded Multi-Tab PTY Terminal Canvas (every open tab stays mounted & live when switching!).
+		ui.Box().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+			ui.Show(func() bool { return len(a.termTabs.Get()) == 0 }, func() {
+				ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Gap(12)).Children(func() {
+					ui.Text("多标签嵌入式终端（支持同时开启多个不同工作区目录、各自独立切换直连/代理）").Style(stMuted)
+					ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+						ui.PrimaryButton("启动终端").
+							Style(s.Radius(8), s.Padding(8, 18)).
+							OnClick(func() { a.CreateTerminalTab(a.activeWorkspaceDir()) })
+						ui.Button("+ 选择工作区目录启动").
+							Style(s.Radius(8), s.Padding(8, 16), s.TextColor(s.Palette.Text)).
+							OnClick(a.pickDirAndCreateTerminalTab)
+					})
 				})
-				return
-			}
-			t := a.termSig.Get()
-			if t == nil {
-				ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-					ui.Text("嵌入式本地终端（支持直连环境与代理模式一键切换，内置 codex / agy / claude 快捷启动）").Style(stMuted)
-					ui.PrimaryButton("启动终端").Style(s.Radius(8), s.Padding(8, 18)).OnClick(a.ensureTerminal)
+			})
+
+			ui.For(a.termTabs, func(tab *TerminalTab) string { return tab.ID }, func(tab *TerminalTab) {
+				t := tab
+				ui.Box().Style(stFill).Hidden(func() bool {
+					return a.activeTermID.Get() != t.ID
+				}).Children(func() {
+					ui.Dynamic(func() {
+						if errMsg := t.Err.Get(); errMsg != "" {
+							ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
+								ui.Text(errMsg).Style(s.TextColor(s.Palette.Danger))
+								ui.Button("重试").Style(stRowBtn).OnClick(a.restartActiveTerminal)
+							})
+							return
+						}
+						term := t.Term.Get()
+						if term == nil {
+							return
+						}
+						terminal.View(term).Style(s.Width(s.Fill), s.Grow(1)).Focus()
+					})
 				})
-				return
-			}
-			terminal.View(t).Style(s.Width(s.Fill), s.Grow(1)).Focus()
+			})
 		})
 	})
 }

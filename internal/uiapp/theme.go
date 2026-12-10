@@ -275,11 +275,12 @@ func (a *App) applyCurrentTheme() {
 		}
 	}
 
-	a.termMu.Lock()
-	t := a.term
-	a.termMu.Unlock()
-	if t != nil {
-		a.syncTerminalTheme(t)
+	for _, tab := range a.termTabs.Peek() {
+		if tab != nil {
+			if t := tab.Term.Peek(); t != nil {
+				a.syncTerminalTheme(t)
+			}
+		}
 	}
 }
 

@@ -41,6 +41,19 @@ var (
 		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 	)
 
+	// stRowBtn renders a consistent secondary action button inside list rows and cards
+	// with explicit foreground & background so selected rows never invert its text color.
+	stRowBtn = s.Of(
+		s.Padding(4, 10),
+		s.Radius(6),
+		s.FontSize(11),
+		s.Background(s.Palette.Background),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.TextColor(s.Palette.Text),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.BorderStrong)),
+	)
+
 	stPillBtn = s.Of(
 		s.Padding(4, 10),
 		s.Radius(999),

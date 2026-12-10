@@ -190,18 +190,32 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 		t.Fatalf("expected system tray toggles in settings")
 	}
 
-	// Test Terminal Direct vs Proxy mode switcher visibility & switching.
+	// Test Terminal Direct vs Proxy mode switcher & Multi-Workspace Tabs.
 	if err := tt.Click("终端"); err != nil {
 		t.Fatalf("click 终端: %v", err)
 	}
-	if !tt.HasText("○ 直连环境") || !tt.HasText("● 代理模式") {
-		t.Fatalf("expected explicit Direct/Proxy switcher buttons in terminal view, texts=%q", tt.Texts())
+	if !tt.HasText("○ 直连环境") || !tt.HasText("● 代理模式") || !tt.HasText("+ 选目录新开") {
+		t.Fatalf("expected Direct/Proxy switcher & multi-workspace terminal controls, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("○ 直连环境"); err != nil {
 		t.Fatalf("click ○ 直连环境: %v", err)
 	}
 	if !tt.HasText("○ 直连终端") {
 		t.Fatalf("expected direct terminal status badge after switching, texts=%q", tt.Texts())
+	}
+
+	wsB := filepath.Join(t.TempDir(), "project-beta")
+	if err := os.MkdirAll(wsB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tab1 := app.CreateTerminalTab(ws)
+	tab2 := app.CreateTerminalTab(wsB)
+	tt.Advance(20 * time.Millisecond)
+	if app.TerminalTabCount() != 2 || tab1.Dir.Peek() != ws || tab2.Dir.Peek() != wsB {
+		t.Fatalf("expected 2 independent multi-workspace terminal tabs, count=%d dir1=%q dir2=%q", app.TerminalTabCount(), tab1.Dir.Peek(), tab2.Dir.Peek())
+	}
+	if !tt.HasText("共 2 个终端会话（支持多工作区并行）") {
+		t.Fatalf("expected multi-terminal count indicator, texts=%q", tt.Texts())
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {
