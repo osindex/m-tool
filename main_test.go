@@ -1,0 +1,624 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"mcore/internal/clitools"
+	"mcore/internal/config"
+	"mcore/internal/lanshare"
+	"mcore/internal/llm"
+	"mcore/internal/proxy"
+	"mcore/internal/studio"
+	"mcore/internal/uiapp"
+)
+
+func sampleStandardProxyList(name, host string, port int) string {
+	return "# Standard proxy subscription list\n" +
+		"socks5://" + host + ":" + itoa(port) + "#" + name + "\n"
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [12]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(digits[i:])
+}
+
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func makeTinyPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 30, G: 144, B: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	proxiesDir := filepath.Join(ws, "proxies")
+	if err := os.MkdirAll(proxiesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proxiesDir, "测试服.txt"), []byte(sampleStandardProxyList("东京测试01", "127.0.0.1", 19001)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "demo.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.ProxyMode = string(proxy.ModeLocal)
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	tt := ui.NewTester(app.View, 1220, 780)
+
+	// No login screen: lands directly on Proxy workbench with discovered source pill visible.
+	if !tt.HasText("代理工作台") {
+		t.Fatalf("expected direct landing on proxy view without login, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("测试服 (1)") {
+		t.Fatalf("expected discovered source pill 测试服 (1), texts=%q", tt.Texts())
+	}
+	if err := tt.Click("测试服 (1)"); err != nil {
+		t.Fatalf("click source filter 测试服 (1): %v", err)
+	}
+	if !tt.HasText("东京测试01") {
+		t.Fatalf("expected filtered node 东京测试01 in proxy list, texts=%q", tt.Texts())
+	}
+
+	// Switch across all 7 modules cleanly.
+	for _, tc := range []struct {
+		nav    string
+		expect string
+	}{
+		{"终端", "启动终端"},
+		{"局域网", "局域网传输与聊天"},
+		{"开发工具", "开发工具与镜像加速"},
+		{"图片编辑", "画面描述 / 改图指令"},
+		{"代码编辑", "双击左侧文件打开"},
+		{"大模型设置", "大模型设置（OpenAI 兼容接口）"},
+		{"代理", "代理工作台"},
+	} {
+		if err := tt.Click(tc.nav); err != nil {
+			t.Fatalf("click %s: %v", tc.nav, err)
+		}
+		if !tt.HasText(tc.expect) {
+			t.Fatalf("after clicking %s expected %q, got texts=%q", tc.nav, tc.expect, tt.Texts())
+		}
+	}
+
+	// Verify DevTools mirrors sub-tab renders cleanly.
+	if err := tt.Click("开发工具"); err != nil {
+		t.Fatalf("click 开发工具: %v", err)
+	}
+	if err := tt.Click("镜像与 Git 加速"); err != nil {
+		t.Fatalf("click 镜像与 Git 加速: %v", err)
+	}
+	if !tt.HasText("一键全部切国内镜像") {
+		t.Fatalf("expected mirror acceleration controls, texts=%q", tt.Texts())
+	}
+
+	// Test Code Editor file opening & Diff tab.
+	if err := tt.Click("代码编辑"); err != nil {
+		t.Fatalf("click 代码编辑: %v", err)
+	}
+	app.OpenFileInEditor(filepath.Join(ws, "demo.go"))
+	tt.Advance(20 * time.Millisecond)
+	if !tt.HasText("demo.go") {
+		t.Fatalf("expected demo.go path in code editor header, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("对比修改"); err != nil {
+		t.Fatalf("click 对比修改: %v", err)
+	}
+	if !tt.HasText("变更统计") {
+		t.Fatalf("expected diff stats after clicking 对比修改, texts=%q", tt.Texts())
+	}
+
+	// Test LLM Settings preset switch.
+	if err := tt.Click("大模型设置"); err != nil {
+		t.Fatalf("click 大模型设置: %v", err)
+	}
+	if err := tt.Click("DeepSeek"); err != nil {
+		t.Fatalf("click DeepSeek preset: %v", err)
+	}
+	if err := tt.Click("保存设置"); err != nil {
+		t.Fatalf("click 保存设置: %v", err)
+	}
+	reloadedCfg, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if reloadedCfg.BaseURL != "https://api.deepseek.com/v1" {
+		t.Fatalf("expected saved DeepSeek base URL, got %q", reloadedCfg.BaseURL)
+	}
+	if !tt.HasText("AI 终端与浏览器工具一键安装与配置（codex / agy / claude / ego-lite）") {
+		t.Fatalf("expected AI CLI & Ego Lite installer section in settings")
+	}
+
+	// Test Terminal Direct vs Proxy mode switcher visibility & switching.
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("○ 直连环境") || !tt.HasText("● 代理模式") {
+		t.Fatalf("expected explicit Direct/Proxy switcher buttons in terminal view, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("○ 直连环境"); err != nil {
+		t.Fatalf("click ○ 直连环境: %v", err)
+	}
+	if !tt.HasText("○ 直连终端") {
+		t.Fatalf("expected direct terminal status badge after switching, texts=%q", tt.Texts())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestCLIToolsConfigureCodexClaudeAgy(t *testing.T) {
+	fakeHome := t.TempDir()
+	sc := clitools.SyncConfig{
+		BaseURL:   "https://api.example.com/v1",
+		APIKey:    "sk-demo-key",
+		Model:     "gpt-5-codex",
+		ProxyHTTP: "http://127.0.0.1:10809",
+	}
+
+	// 1. Codex config.toml + auth.json
+	codexCfg, err := clitools.Configure(clitools.ToolCodex, fakeHome, sc)
+	if err != nil {
+		t.Fatalf("configure codex: %v", err)
+	}
+	rawCodex, err := os.ReadFile(codexCfg)
+	if err != nil || !strings.Contains(string(rawCodex), `base_url = "https://api.example.com/v1"`) {
+		t.Fatalf("unexpected codex config.toml: %v %q", err, string(rawCodex))
+	}
+	rawAuth, err := os.ReadFile(filepath.Join(fakeHome, ".codex", "auth.json"))
+	if err != nil || !strings.Contains(string(rawAuth), "sk-demo-key") {
+		t.Fatalf("unexpected codex auth.json: %v %q", err, string(rawAuth))
+	}
+
+	// 2. Claude settings.json (preserves existing keys and writes env)
+	claudeDir := filepath.Join(fakeHome, ".claude")
+	_ = os.MkdirAll(claudeDir, 0o700)
+	_ = os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"existingFlag": true}`), 0o600)
+	claudeCfg, err := clitools.Configure(clitools.ToolClaude, fakeHome, sc)
+	if err != nil {
+		t.Fatalf("configure claude: %v", err)
+	}
+	rawClaude, err := os.ReadFile(claudeCfg)
+	if err != nil || !strings.Contains(string(rawClaude), `"existingFlag": true`) ||
+		!strings.Contains(string(rawClaude), `"ANTHROPIC_BASE_URL": "https://api.example.com"`) ||
+		!strings.Contains(string(rawClaude), `"HTTP_PROXY": "http://127.0.0.1:10809"`) {
+		t.Fatalf("unexpected claude settings.json: %v %q", err, string(rawClaude))
+	}
+
+	// 3. Agy settings.json
+	agyCfg, err := clitools.Configure(clitools.ToolAgy, fakeHome, sc)
+	if err != nil {
+		t.Fatalf("configure agy: %v", err)
+	}
+	rawAgy, err := os.ReadFile(agyCfg)
+	if err != nil || !strings.Contains(string(rawAgy), `"configuredBy": "mcore"`) {
+		t.Fatalf("unexpected agy settings.json: %v %q", err, string(rawAgy))
+	}
+
+	// 4. Ego Lite proxy & skill config
+	egoCfg, err := clitools.Configure(clitools.ToolEgo, fakeHome, sc)
+	if err != nil {
+		t.Fatalf("configure ego-lite: %v", err)
+	}
+	rawEgo, err := os.ReadFile(egoCfg)
+	if err != nil || !strings.Contains(string(rawEgo), `"proxyHTTP": "http://127.0.0.1:10809"`) {
+		t.Fatalf("unexpected ego-lite config: %v %q", err, string(rawEgo))
+	}
+
+	// DetectAll confirms all 4 config files are detected as Configured.
+	statuses := clitools.DetectAll(fakeHome)
+	if len(statuses) != 4 {
+		t.Fatalf("expected 4 CLI/browser tool statuses, got %d", len(statuses))
+	}
+	for _, st := range statuses {
+		if !st.Configured {
+			t.Errorf("expected tool %s to report Configured=true", st.ID)
+		}
+	}
+}
+
+func TestProxyAutoFallbackWhenPortsOccupied(t *testing.T) {
+	home := t.TempDir()
+	// Deliberately occupy two loopback listeners to simulate port conflicts.
+	busySOCKS, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busySOCKS.Close()
+
+	busyHTTP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyHTTP.Close()
+
+	proxiesFile := filepath.Join(home, "busy-test.txt")
+	if err := os.WriteFile(proxiesFile, []byte(sampleStandardProxyList("端口避让测试01", "127.0.0.1", 19099)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, entry, err := proxy.LoadFromFile(proxiesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := proxy.NewManager(home, nil, nil)
+	defer mgr.Close()
+
+	err = mgr.Start(entry, proxy.StartOptions{
+		Mode:        proxy.ModeLocal,
+		SOCKSListen: busySOCKS.Addr().String(),
+		HTTPListen:  busyHTTP.Addr().String(),
+		PACListen:   "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("expected Start to auto-fallback from occupied ports, got error: %v", err)
+	}
+	snap := mgr.Snapshot()
+	if !snap.Running {
+		t.Fatalf("expected running snapshot")
+	}
+	if snap.SOCKSAddr == busySOCKS.Addr().String() || snap.HTTPAddr == busyHTTP.Addr().String() {
+		t.Fatalf("expected different fallback ports, got socks=%s http=%s", snap.SOCKSAddr, snap.HTTPAddr)
+	}
+	if snap.SOCKSAddr == snap.HTTPAddr {
+		t.Fatalf("SOCKS and HTTP fallback ports collided: %s", snap.SOCKSAddr)
+	}
+	if snap.PortNotice == "" {
+		t.Fatalf("expected PortNotice describing port fallback")
+	}
+}
+
+func TestLanShareChatRemarksAndFileTransfer(t *testing.T) {
+	homeA := t.TempDir()
+	recvA := filepath.Join(homeA, "recvA")
+	recvB := t.TempDir()
+
+	// Spin up peer B engine directly.
+	engB := lanshare.NewEngine(lanshare.Config{
+		DeviceName:    "DESKTOP-BOB",
+		Version:       "0.1.0",
+		ReceiveDir:    recvB,
+		ListenAddr:    "127.0.0.1:0",
+		DiscoveryPort: -1,
+	})
+	if err := engB.Start(); err != nil {
+		t.Fatalf("engB.Start: %v", err)
+	}
+	defer engB.Stop()
+
+	// Spin up App A with UI tester.
+	appA, err := uiapp.New(homeA)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer appA.Close()
+	appA.ConfigureLanShareForTest("127.0.0.1:0", -1, recvA)
+
+	tt := ui.NewTester(appA.View, 1220, 780)
+	if err := tt.Click("局域网"); err != nil {
+		t.Fatalf("click 局域网: %v", err)
+	}
+	if !tt.HasText("我的局域网昵称") {
+		t.Fatalf("expected custom nickname bar in LAN view")
+	}
+
+	// Peer A connects to Peer B manually and sets a custom remark name for Bob.
+	peerB, err := appA.LanShareEngine().AddManualPeer(context.Background(), engB.LoopbackAddress())
+	if err != nil {
+		t.Fatalf("AddManualPeer: %v", err)
+	}
+	appA.SetLanPeerAlias(peerB.PeerID, "产品-老王")
+	tt.Advance(20 * time.Millisecond)
+	if !tt.HasText("产品-老王") {
+		t.Fatalf("expected custom peer remark 产品-老王 rendered in LAN UI, texts=%q", tt.Texts())
+	}
+
+	// Verify remark persisted in config.json.
+	savedCfg, err := config.Load(homeA)
+	if err != nil || savedCfg.LanPeerAliases[peerB.PeerID] != "产品-老王" {
+		t.Fatalf("expected persisted peer alias, got %+v err=%v", savedCfg.LanPeerAliases, err)
+	}
+
+	// Test 1v1 Direct Chat A -> B.
+	if err := appA.LanShareEngine().SendDirectChat(context.Background(), peerB, "你好老王，发你个文件"); err != nil {
+		t.Fatalf("SendDirectChat: %v", err)
+	}
+	msgsB := engB.ChatMessages()
+	if len(msgsB) == 0 || msgsB[len(msgsB)-1].Text != "你好老王，发你个文件" {
+		t.Fatalf("expected Bob to receive direct chat message, got %+v", msgsB)
+	}
+
+	// Test LAN Broadcast Chat A -> B.
+	if err := appA.LanShareEngine().BroadcastChat(context.Background(), "大家好，开会了"); err != nil {
+		t.Fatalf("BroadcastChat: %v", err)
+	}
+	foundBroadcast := false
+	for _, m := range engB.ChatMessages() {
+		if m.Channel == lanshare.ChannelAll && m.Text == "大家好，开会了" {
+			foundBroadcast = true
+			break
+		}
+	}
+	if !foundBroadcast {
+		t.Fatalf("expected Bob to receive broadcast chat message")
+	}
+
+	// Test P2P File Transfer A -> B with approval + SHA-256 verification.
+	srcFile := filepath.Join(homeA, "hello-lan.txt")
+	if err := os.WriteFile(srcFile, []byte("lan transfer payload 123456"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- appA.LanShareEngine().SendFiles(context.Background(), peerB, []string{srcFile}, nil)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	accepted := false
+	for time.Now().Before(deadline) {
+		offers := engB.PendingOffers()
+		if len(offers) > 0 {
+			if err := engB.AcceptOffer(offers[0].OfferID); err != nil {
+				t.Fatalf("AcceptOffer: %v", err)
+			}
+			accepted = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !accepted {
+		t.Fatalf("Bob never received file transfer offer")
+	}
+	if sendErr := <-errCh; sendErr != nil {
+		t.Fatalf("SendFiles failed: %v", sendErr)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(recvB, "hello-lan.txt"))
+	if err != nil || string(gotBytes) != "lan transfer payload 123456" {
+		t.Fatalf("expected received file on Bob, got %q err=%v", string(gotBytes), err)
+	}
+
+	// Test Web Share Link with PIN.
+	link, err := engB.CreateWebShare(filepath.Join(recvB, "hello-lan.txt"), "4321")
+	if err != nil {
+		t.Fatalf("CreateWebShare: %v", err)
+	}
+	if !strings.Contains(link.URL, "/s/") {
+		t.Fatalf("unexpected web share URL: %q", link.URL)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestDragDropProxyFileAutoStartsGateway(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	dropDir := t.TempDir()
+	droppedTxt := filepath.Join(dropDir, "港服自选.txt")
+	if err := os.WriteFile(droppedTxt, []byte(sampleStandardProxyList("香港专线01", "127.0.0.1", 19002)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.ProxyMode = string(proxy.ModeLocal)
+	cfg.SOCKSListen = freeLoopbackAddr(t)
+	cfg.HTTPListen = freeLoopbackAddr(t)
+	cfg.PACListen = freeLoopbackAddr(t)
+	cfg.AutoStartOnDrop = true
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	tt := ui.NewTester(app.View, 1220, 780)
+	// Trigger drag-drop import + auto-start.
+	app.HandleDroppedProxyFiles([]string{droppedTxt})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := app.ProxyManager().Snapshot()
+		if snap.Running {
+			if snap.ActiveEntry == nil || snap.ActiveEntry.Node.Name != "香港专线01" {
+				t.Fatalf("unexpected active node: %+v", snap.ActiveEntry)
+			}
+			env := app.ProxyManager().EnvVars()
+			if len(env) == 0 {
+				t.Fatalf("expected non-empty proxy env vars while running")
+			}
+			// Verify copied persistence in <home>/proxies/
+			if _, statErr := os.Stat(filepath.Join(home, "proxies", "港服自选.txt")); statErr != nil {
+				t.Fatalf("expected dropped txt to be persisted in proxies dir: %v", statErr)
+			}
+			// Stop cleanly
+			if err := app.ProxyManager().Stop(); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			tt.Advance(20 * time.Millisecond)
+			if app.ProxyManager().Snapshot().Running {
+				t.Fatalf("expected proxy stopped")
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+		tt.Advance(25 * time.Millisecond)
+	}
+	t.Fatalf("proxy did not enter running state after file drop, snap=%+v", app.ProxyManager().Snapshot())
+}
+
+func TestStandardJSONAndYAMLImport(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Standard JSON proxies list
+	jsonPath := filepath.Join(dir, "standard.json")
+	rawJSON := `{
+		"proxies": [
+			{"name": "新加坡SS", "protocol": "ss", "host": "127.0.0.1", "port": 19003, "method": "aes-256-gcm", "password": "secret"},
+			{"name": "日本HTTP", "protocol": "http", "host": "127.0.0.1", "port": 19004}
+		]
+	}`
+	if err := os.WriteFile(jsonPath, []byte(rawJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, pref, err := proxy.LoadFromFile(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadFromFile json: %v", err)
+	}
+	if len(entries) != 2 || pref.Node.Name != "新加坡SS" || pref.SourceKind != "json" {
+		t.Fatalf("unexpected parsed json entries: len=%d pref=%+v", len(entries), pref)
+	}
+
+	// 2. Standard Clash YAML proxies list
+	yamlPath := filepath.Join(dir, "clash.yaml")
+	rawYAML := "proxies:\n" +
+		"  - {name: 香港AEAD, type: ss, server: 127.0.0.1, port: 8388, cipher: chacha20-ietf-poly1305, password: pass}\n" +
+		"  - name: 美国SOCKS\n" +
+		"    type: socks5\n" +
+		"    server: 127.0.0.1\n" +
+		"    port: 1080\n"
+	if err := os.WriteFile(yamlPath, []byte(rawYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	yEntries, yPref, err := proxy.LoadFromFile(yamlPath)
+	if err != nil {
+		t.Fatalf("LoadFromFile yaml: %v", err)
+	}
+	if len(yEntries) != 2 || yPref.Node.Name != "香港AEAD" || yPref.SourceKind != "yaml" {
+		t.Fatalf("unexpected parsed yaml entries: len=%d pref=%+v", len(yEntries), yPref)
+	}
+}
+
+func TestStudioGenerateAndLLMModelsMock(t *testing.T) {
+	tinyPNG := makeTinyPNG(t)
+	b64PNG := base64.StdEncoding.EncodeToString(tinyPNG)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "gpt-4.1-mini"},
+					{"id": "gpt-image-2.6"},
+				},
+			})
+		case "/v1/images/generations", "/v1/images/edits":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"b64_json": b64PNG},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Test LLM /v1/models fetch.
+	client := llm.NewClient(srv.URL+"/v1", "sk-test", nil)
+	ids, err := client.FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 models, got %v", ids)
+	}
+
+	// Test Studio image generation + local output + history persistence.
+	home := t.TempDir()
+	outDir := filepath.Join(home, "studio", "outputs")
+	res, err := studio.Generate(context.Background(), srv.URL+"/v1", "sk-test", outDir, studio.GenerateRequest{
+		Model:          "gpt-image-2.6",
+		Prompt:         "a minimal geometric icon",
+		SizeMode:       "preset",
+		PresetSize:     "1024x1024",
+		Quality:        "high",
+		BackgroundMode: studio.BackgroundOpaque,
+		OutputFormat:   "png",
+		Count:          1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("studio.Generate: %v", err)
+	}
+	if len(res.Images) != 1 {
+		t.Fatalf("expected 1 generated image, got %d", len(res.Images))
+	}
+	if _, err := os.Stat(res.Images[0].Path); err != nil {
+		t.Fatalf("expected saved PNG at %s: %v", res.Images[0].Path, err)
+	}
+	hist, err := studio.AppendHistory(home, studio.HistoryRecord{
+		ID:        "h-1",
+		Model:     res.Model,
+		Prompt:    "a minimal geometric icon",
+		Images:    res.Images,
+		CreatedAt: time.Now(),
+	})
+	if err != nil || len(hist) != 1 {
+		t.Fatalf("AppendHistory: len=%d err=%v", len(hist), err)
+	}
+}

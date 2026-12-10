@@ -1,0 +1,151 @@
+name: Build & Release MCore
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (e.g. 0.1.1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows amd64 Portable
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go tool mygo vet .
+          go test -count=1 ./...
+
+      - name: Build Portable ZIP
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          $manifest = Get-Content mygo.json -Raw | ConvertFrom-Json
+          $ver = $manifest.version
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}".TrimStart("v")
+          } elseif ("$env:GITHUB_REF" -like "refs/tags/v*") {
+            $ver = "$env:GITHUB_REF_NAME".TrimStart("v")
+          }
+
+          go tool mygo build -platform windows/amd64 -version $ver -skip-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $name = "MCore-v$ver-windows-amd64-portable"
+          $stage = Join-Path "dist-win" $name
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "data"), (Join-Path $stage "proxies"), (Join-Path $stage "plugins") | Out-Null
+          $items = Get-ChildItem "build/windows-amd64" -Exclude "*-setup-*.exe","*.tar.gz","update-*.json","*.delta","install.ps1",".mygo-files"
+          foreach ($it in $items) {
+            Copy-Item $it.FullName $stage -Recurse -Force
+          }
+
+          $zipPath = "dist-win/$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "dist-win/SHA256SUMS.txt" -Value "$hash  $name.zip" -Encoding ASCII
+          Remove-Item -Recurse -Force $stage
+          Get-ChildItem dist-win | Format-Table Name, Length
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcore-windows-amd64
+          path: dist-win/*
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS Universal
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        run: |
+          go tool mygo vet .
+          go test -count=1 ./...
+
+      - name: Build macOS Universal
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          go tool mygo build -platform darwin/universal -version "${VER}" -skip-notarize
+          mkdir -p dist-mac
+          if ls build/darwin-universal/*.dmg >/dev/null 2>&1; then
+            cp build/darwin-universal/*.dmg "dist-mac/MCore-v${VER}-darwin-universal.dmg"
+          fi
+          if [[ -d build/darwin-universal/MCore.app ]]; then
+            (cd build/darwin-universal && zip -qry "../../dist-mac/MCore-v${VER}-darwin-universal.zip" MCore.app)
+          fi
+          ls -lh dist-mac/
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcore-macos-universal
+          path: dist-mac/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mcore-windows-amd64
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mcore-macos-universal
+          path: release-assets
+
+      - name: Merge SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum MCore-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

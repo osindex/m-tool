@@ -1,0 +1,520 @@
+package uiapp
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"mcore/internal/clitools"
+	"mcore/internal/config"
+	"mcore/internal/llm"
+	"mcore/internal/studio"
+	"mcore/internal/updater"
+)
+
+func (a *App) applyProviderPreset(preset string) {
+	a.setProvider.Set(preset)
+	if u := config.PresetBaseURL(config.ProviderPreset(preset)); u != "" {
+		a.setBaseURL.Set(u)
+	}
+	switch config.ProviderPreset(preset) {
+	case config.ProviderDeepSeek:
+		a.setChatModel.Set("deepseek-chat")
+	case config.ProviderOpenAI:
+		if strings.TrimSpace(a.setChatModel.Peek()) == "" || a.setChatModel.Peek() == "deepseek-chat" {
+			a.setChatModel.Set("gpt-4.1-mini")
+		}
+	case config.ProviderOllama:
+		a.setChatModel.Set("qwen2.5:14b")
+	}
+}
+
+func (a *App) fetchRemoteModels() {
+	if a.fetchingModels.Peek() {
+		return
+	}
+	baseURL := strings.TrimSpace(a.setBaseURL.Peek())
+	apiKey := strings.TrimSpace(a.setAPIKey.Peek())
+	a.fetchingModels.Set(true)
+	go func() {
+		client := llm.NewClient(baseURL, apiKey, a.llmProxyFunc())
+		ids, err := client.FetchModels(context.Background())
+		a.post(func() {
+			a.fetchingModels.Set(false)
+			if err != nil {
+				a.toast("拉取模型失败: " + err.Error())
+				return
+			}
+			if len(ids) == 0 {
+				a.toast("接口返回了空的模型列表")
+				return
+			}
+			chatIDs, imgIDs := studio.SplitChatAndImageModels(ids)
+			if len(chatIDs) > 0 {
+				a.chatModels.Set(chatIDs)
+				if cur := a.setChatModel.Peek(); cur == "" || !slices.Contains(chatIDs, cur) {
+					a.setChatModel.Set(chatIDs[0])
+					a.selectedModel.Set(chatIDs[0])
+				}
+			}
+			if len(imgIDs) > 0 {
+				a.imageModels.Set(imgIDs)
+				if cur := a.setImageModel.Peek(); cur == "" || !slices.Contains(imgIDs, cur) {
+					a.setImageModel.Set(imgIDs[0])
+					a.studioModel.Set(imgIDs[0])
+				}
+			}
+			a.cfgMu.Lock()
+			a.cfg.CachedModels = ids
+			_ = config.Save(a.HomeDir, a.cfg)
+			a.cfgMu.Unlock()
+			a.toast(fmt.Sprintf("已同步 %d 个模型（对话 %d / 绘图 %d）", len(ids), len(chatIDs), len(imgIDs)))
+		})
+	}()
+}
+
+func (a *App) saveSettings() {
+	chatModel := strings.TrimSpace(a.setChatModel.Peek())
+	imgModel := strings.TrimSpace(a.setImageModel.Peek())
+	if imgModel == "" {
+		imgModel = studio.DefaultImageModel
+	}
+
+	a.cfgMu.Lock()
+	a.cfg.Provider = config.ProviderPreset(a.setProvider.Peek())
+	a.cfg.BaseURL = strings.TrimSpace(a.setBaseURL.Peek())
+	a.cfg.APIKey = strings.TrimSpace(a.setAPIKey.Peek())
+	a.cfg.Model = chatModel
+	a.cfg.ImageModel = imgModel
+	a.cfg.VisionModel = strings.TrimSpace(a.setVisionModel.Peek())
+	a.cfg.SystemPrompt = a.setSystemPrompt.Peek()
+	a.cfg.LLMUseProxy = a.setLLMUseProxy.Peek()
+
+	a.cfg.ProxyMode = a.proxyMode.Peek()
+	a.cfg.SOCKSListen = strings.TrimSpace(a.setSOCKSListen.Peek())
+	a.cfg.HTTPListen = strings.TrimSpace(a.setHTTPListen.Peek())
+	a.cfg.PACListen = strings.TrimSpace(a.setPACListen.Peek())
+	a.cfg.RemoteDNS = strings.TrimSpace(a.setRemoteDNS.Peek())
+	a.cfg.AutoStartOnDrop = a.proxyAutoStart.Peek()
+	a.cfg.TerminalUseProxy = a.termUseProxy.Peek()
+	a.cfg.ProxyDirs = append([]string(nil), a.setProxyDirs.Peek()...)
+	a.cfg.WorkspaceDir = strings.TrimSpace(a.setWorkspace.Peek())
+	a.cfg.Theme = a.setTheme.Peek()
+	a.cfg.UpdateSource = strings.TrimSpace(a.setUpdateSource.Peek())
+	snap := a.cfg
+	a.cfgMu.Unlock()
+
+	if err := config.Save(a.HomeDir, snap); err != nil {
+		a.toast("保存失败: " + err.Error())
+		return
+	}
+
+	a.selectedModel.Set(chatModel)
+	a.studioModel.Set(imgModel)
+	if !slices.Contains(a.imageModels.Peek(), imgModel) {
+		a.imageModels.Update(func(cur []string) []string {
+			return append([]string{imgModel}, cur...)
+		})
+	}
+	a.applyTheme(snap.Theme)
+	if snap.WorkspaceDir != "" {
+		a.SetWorkspaceDir(snap.WorkspaceDir)
+	} else {
+		a.reloadProxyCatalog()
+	}
+	a.toast("设置已保存")
+}
+
+func (a *App) applyTheme(mode string) {
+	if a.Window == nil {
+		return
+	}
+	switch mode {
+	case "light":
+		mygo.Theme.SetSource(mygo.ThemeLight)
+	case "dark":
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	default:
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	}
+}
+
+func (a *App) removeProxyDir(dir string) {
+	a.setProxyDirs.Update(func(cur []string) []string {
+		out := make([]string, 0, len(cur))
+		for _, d := range cur {
+			if d != dir {
+				out = append(out, d)
+			}
+		}
+		return out
+	})
+	a.cfgMu.Lock()
+	a.cfg.ProxyDirs = append([]string(nil), a.setProxyDirs.Peek()...)
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+	a.reloadProxyCatalog()
+}
+
+func (a *App) settingsView() {
+	presets := []struct {
+		Key   string
+		Label string
+	}{
+		{string(config.ProviderOpenAI), "OpenAI"},
+		{string(config.ProviderDeepSeek), "DeepSeek"},
+		{string(config.ProviderOpenRouter), "OpenRouter"},
+		{string(config.ProviderOllama), "Ollama 本地"},
+		{string(config.ProviderCustom), "自定义兼容"},
+	}
+
+	ui.Column().Style(stPane).Children(func() {
+		a.topBar("大模型与通用设置", func() {
+			ui.Button(func() string {
+				if a.fetchingModels.Get() {
+					return "拉取中…"
+				}
+				return "拉取模型列表"
+			}).Disabled(a.fetchingModels).Style(s.Radius(7), s.Padding(5, 12)).OnClick(a.fetchRemoteModels)
+			ui.PrimaryButton("保存设置").Style(s.Radius(7), s.Padding(5, 14)).OnClick(a.saveSettings)
+		})
+
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(18, 24), s.Align(s.Center)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(700), s.Gap(14)).Children(func() {
+				// Card 1: LLM Provider & Model Config (No login required).
+				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("大模型设置（OpenAI 兼容接口）").Style(stSectionH)
+						ui.Text("无需登录，直接填写任意兼容网关").Style(stMuted)
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+						for _, item := range presets {
+							p := item
+							ui.Button(p.Label).
+								Style(
+									stPillBtn,
+									s.When(func() bool { return a.setProvider.Get() == p.Key },
+										s.Background(s.Palette.Accent),
+										s.BorderColor(s.Palette.Accent),
+										s.TextColor(s.Palette.AccentText),
+									),
+								).
+								OnClick(func() { a.applyProviderPreset(p.Key) })
+						}
+					})
+
+					settingsField("API Base URL", a.setBaseURL, "https://api.openai.com/v1")
+
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						ui.Text("API Key").Style(stMuted)
+						ui.TextInput(a.setAPIKey).
+							Password(true).
+							Placeholder("sk-...（本地 Ollama 可留空）").
+							Label("API Key").
+							Style(s.Width(s.Fill))
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("对话 / 提示词模型").Style(stMuted)
+							ui.TextInput(a.setChatModel).Placeholder("如 gpt-4.1-mini / deepseek-chat").Label("对话模型").Style(s.Width(s.Fill))
+						})
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("图片生成 / 编辑模型").Style(stMuted)
+							ui.TextInput(a.setImageModel).Placeholder("如 gpt-image-2.6 / gpt-image-1").Label("图像模型").Style(s.Width(s.Fill))
+						})
+					})
+
+					ui.Show(func() bool { return len(a.chatModels.Get()) > 1 }, func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+							ui.Text("快速选择已拉取对话模型").Style(stMuted)
+							ui.Select(a.setChatModel, a.chatModels).Label("已拉取对话模型")
+						})
+					})
+
+					settingsField("视觉 / OCR 辅助模型（可选）", a.setVisionModel, "如 gemini-2.5-flash / gpt-4.1-mini")
+
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						ui.Text("System Prompt").Style(stMuted)
+						ui.TextArea(a.setSystemPrompt).
+							Lines(2, 5).
+							Label("System Prompt").
+							Style(s.Width(s.Fill), s.MinHeight(64))
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("大模型与图片编辑请求走本地 MCore 代理").Style(s.FontSize(13))
+							ui.Text("开启后，当代理处于运行中时自动经本地 HTTP 代理访问海外大模型（127.0.0.1/localhost 自动直连）").Style(stMuted)
+						})
+						ui.Switch(a.setLLMUseProxy, "").Label("大模型走本地代理")
+					})
+				})
+
+				// Card 1.5: AI CLI & Browser Tools (codex / agy / claude / ego-lite) One-Click Install & Configure
+				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("AI 终端与浏览器工具一键安装与配置（codex / agy / claude / ego-lite）").Style(stSectionH)
+							ui.Text("自动检测本地安装状态；安装时如本地代理已开启会自动走代理加速，并同步上方 API 配置与 ego-browser Skill").Style(stMuted)
+						})
+						ui.Row().Style(s.Gap(6)).Children(func() {
+							ui.Button("重新检测").Style(stGhostBtn).OnClick(func() {
+								a.refreshCLITools()
+								a.toast("正在重新检测本地 CLI 工具…")
+							})
+							ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
+								ui.PrimaryButton(func() string {
+									if a.cliInstalling.Get() != "" {
+										return "安装中…"
+									}
+									return fmt.Sprintf("一键安装缺失(%d)", a.missingCLICount())
+								}).
+									Disabled(func() bool { return a.cliInstalling.Get() != "" }).
+									Style(s.Padding(4, 10), s.Radius(7), s.FontSize(11)).
+									OnClick(a.InstallAllMissingCLITools)
+							})
+						})
+					})
+
+					ui.DynamicOn(func() string {
+						var b strings.Builder
+						for _, st := range a.cliStatuses.Get() {
+							fmt.Fprintf(&b, "%s:%v:%v:%s|", st.ID, st.Installed, st.Configured, st.BinaryPath)
+						}
+						b.WriteString(a.cliInstalling.Get())
+						return b.String()
+					}, func(_ string) {
+						installing := a.cliInstalling.Peek()
+						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+							for _, item := range a.cliStatuses.Peek() {
+								st := item
+								ui.Row().Style(stToolRow, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10), s.Wrap(true)).Children(func() {
+									ui.Column().Style(s.Grow(1), s.Gap(3)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+											ui.Text(st.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											if st.Installed {
+												ui.Badge("已安装").Style(stBadgeSuccess)
+											} else {
+												ui.Badge("未安装").Style(stBadgeWarning)
+											}
+											if st.Configured {
+												ui.Badge("已配置").Style(stBadgeAccent)
+											}
+										})
+										if st.Installed {
+											ui.Text("路径: "+st.BinaryPath+"  ·  配置: "+st.ConfigPath).Style(stMuted, s.NoWrap(true))
+										} else {
+											hint := st.Description + "  ·  命令: " + st.InstallCmd
+											if st.NeedsNode && !st.NodeFound {
+												hint = "缺少 Node.js/npm · " + hint
+											}
+											ui.Text(hint).Style(stMuted, s.NoWrap(true))
+										}
+									})
+
+									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+										if st.ID == clitools.ToolEgo {
+											ui.Button("官网下载").
+												Tooltip("打开 https://lite.ego.app/ 下载 Ego Lite 安装包").
+												Style(stGhostBtn).
+												OnClick(func() { _ = mygo.Shell.OpenExternal(clitools.EgoDownloadURL) })
+										}
+										if !st.Installed {
+											btnText := "一键安装并配置"
+											if installing == string(st.ID) || installing == "all" {
+												btnText = "安装中…"
+											}
+											ui.PrimaryButton(btnText).
+												Disabled(func() bool { return a.cliInstalling.Get() != "" }).
+												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+												OnClick(func() { a.InstallAndConfigureCLITool(st.ID) })
+										} else {
+											ui.Button("写入配置").
+												Tooltip("将当前配置同步到 " + st.ConfigPath).
+												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+												OnClick(func() { a.ConfigureCLITool(st.ID) })
+											ui.Button("重装/更新").
+												Disabled(func() bool { return a.cliInstalling.Get() != "" }).
+												Style(stGhostBtn).
+												OnClick(func() { a.InstallAndConfigureCLITool(st.ID) })
+											launchText := "终端启动"
+											if st.ID == clitools.ToolEgo {
+												launchText = "启动浏览器"
+											}
+											ui.PrimaryButton(launchText).
+												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+												OnClick(func() { a.LaunchCLIToolInTerminal(st.ID) })
+										}
+									})
+								})
+							}
+						})
+					})
+
+					ui.Show(func() bool { return len(a.cliLogs.Get()) > 0 }, func() {
+						ui.Column().Style(stToolRow, s.MaxHeight(120), s.Gap(4)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								ui.Text("安装与配置输出").Style(s.FontSize(11), s.FontWeight(s.Semibold))
+								ui.Button("清空").Style(stGhostBtn).OnClick(func() { a.cliLogs.Set(nil) })
+							})
+							ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Gap(2)).Children(func() {
+								ui.Dynamic(func() {
+									logs := a.cliLogs.Get()
+									for i := len(logs) - 1; i >= 0; i-- {
+										ui.Text(logs[i]).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									}
+								})
+							})
+						})
+					})
+				})
+
+				// Card 2: Proxy Engine & Listener Ports
+				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
+					ui.Text("代理端口与节点目录").Style(stSectionH)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("SOCKS5 监听").Style(stMuted)
+							ui.TextInput(a.setSOCKSListen).Placeholder("127.0.0.1:10808").Label("SOCKS5 监听").Style(s.Width(s.Fill))
+						})
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("HTTP 监听").Style(stMuted)
+							ui.TextInput(a.setHTTPListen).Placeholder("127.0.0.1:10809").Label("HTTP 监听").Style(s.Width(s.Fill))
+						})
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("PAC 监听").Style(stMuted)
+							ui.TextInput(a.setPACListen).Placeholder("127.0.0.1:10810").Label("PAC 监听").Style(s.Width(s.Fill))
+						})
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("Remote DNS（留空交给上游）").Style(stMuted)
+							ui.TextInput(a.setRemoteDNS).Placeholder("1.1.1.1:53").Label("Remote DNS").Style(s.Width(s.Fill))
+						})
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("自定义扫描代理目录（自动包含 proxies/ 与已拖入文件，自定义协议支持放入 plugins/ 插件）").Style(stMuted)
+						ui.Button("+ 添加目录").Style(s.Padding(4, 10), s.Radius(7), s.FontSize(12)).OnClick(a.pickProxyFolder)
+					})
+
+					ui.DynamicOn(func() string {
+						return strings.Join(a.setProxyDirs.Get(), "|")
+					}, func(_ string) {
+						dirs := a.setProxyDirs.Peek()
+						if len(dirs) == 0 {
+							ui.Text("当前仅使用默认自动发现目录（proxies/ 及用户导入目录）").Style(stMuted)
+							return
+						}
+						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+							for _, item := range dirs {
+								d := item
+								ui.Row().Style(stToolRow, s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+									ui.Text(d).Style(s.FontSize(12), s.Grow(1), s.NoWrap(true))
+									ui.Button("移除").Style(stGhostBtn).OnClick(func() { a.removeProxyDir(d) })
+								})
+							}
+						})
+					})
+				})
+
+				// Card 3: Workspace & Theme
+				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
+					ui.Text("工作区与外观").Style(stSectionH)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+							ui.Text("工作区目录（代码编辑器与终端默认目录）").Style(stMuted)
+							ui.TextInput(a.setWorkspace).Label("工作区目录").Style(s.Width(s.Fill))
+						})
+						ui.Button("选择目录").OnClick(a.pickWorkspaceDir)
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("界面主题").Style(s.FontSize(13))
+						ui.Select(a.setTheme, []string{"system", "light", "dark"}).Label("界面主题")
+					})
+				})
+
+				// Card 4: Version & One-Click Update (GitHub Releases: osindex/m-tool)
+				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text("版本与一键更新").Style(stSectionH)
+							ui.Badge("v" + AppVersion()).Style(stBadgeAccent)
+						})
+						ui.Row().Style(s.Gap(6)).Children(func() {
+							ui.Button("打开发布页").Style(stGhostBtn).OnClick(func() {
+								_ = mygo.Shell.OpenExternal(updater.ReleasesPageURL(a.effectiveUpdateSource()))
+							})
+							ui.Button(func() string {
+								if a.updateChecking.Get() {
+									return "检查中…"
+								}
+								return "检查更新"
+							}).
+								Disabled(func() bool { return a.updateChecking.Get() || a.updateInstalling.Get() }).
+								Style(s.Padding(4, 10), s.Radius(7), s.FontSize(12)).
+								OnClick(func() { a.CheckForUpdates(true) })
+						})
+					})
+
+					settingsField("更新源（GitHub 仓库 owner/repo 或自定义清单 URL，自动复用 MCore 代理）", a.setUpdateSource, updater.DefaultGitHubRepo)
+
+					ui.Show(func() bool { return a.updateStatus.Get() != "" }, func() {
+						ui.Text(a.updateStatus).Style(stMuted)
+					})
+					ui.Show(func() bool { return a.updateProgress.Get() != "" }, func() {
+						ui.Text(a.updateProgress).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
+					})
+
+					ui.Show(func() bool { return a.availableRelease.Get() != nil }, func() {
+						ui.Column().Style(stToolRow, s.Gap(8)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+								ui.Text(func() string {
+									if rel := a.availableRelease.Get(); rel != nil {
+										return fmt.Sprintf("可升级到 v%s（保留 data/、proxies/ 与 plugins/ 数据）", rel.Version)
+									}
+									return ""
+								}).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+
+								ui.PrimaryButton(func() string {
+									if a.updateInstalling.Get() {
+										return "升级中…"
+									}
+									return "一键下载并重启升级"
+								}).
+									Disabled(a.updateInstalling).
+									Style(s.Padding(5, 14), s.Radius(7)).
+									OnClick(a.InstallAvailableUpdate)
+							})
+							ui.Show(func() bool {
+								rel := a.availableRelease.Get()
+								return rel != nil && strings.TrimSpace(rel.Notes) != ""
+							}, func() {
+								ui.Text(func() string {
+									if rel := a.availableRelease.Get(); rel != nil {
+										return rel.Notes
+									}
+									return ""
+								}).Style(stMuted)
+							})
+						})
+					})
+				})
+			})
+		})
+	})
+}
+
+func settingsField(label string, sig *ui.Signal[string], placeholder string) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+		ui.Text(label).Style(stMuted)
+		ui.TextInput(sig).Placeholder(placeholder).Label(label).Style(s.Width(s.Fill))
+	})
+}

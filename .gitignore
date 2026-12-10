@@ -1,0 +1,23 @@
+# Build artifacts & portable packages
+build/
+dist/
+*.exe
+*.zip
+*.dmg
+*.tar.gz
+*.old
+*.new
+*.part
+
+# Local user data, external plugins & private proxy files (never commit credentials)
+data/
+nodes/
+proxies/
+plugins/
+config.json
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

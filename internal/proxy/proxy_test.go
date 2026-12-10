@@ -1,0 +1,277 @@
+package proxy
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseStandardURIsAndBase64Sub(t *testing.T) {
+	sip002User := base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:my-secret"))
+	legacy := base64.StdEncoding.EncodeToString([]byte("aes-128-cfb:pass123@10.0.0.2:8388"))
+	raw := strings.Join([]string{
+		"# comment",
+		"ss://" + sip002User + "@10.0.0.1:443#Tokyo%20AEAD",
+		"ss://" + legacy + "#OsakaLegacy",
+		"socks5://alice:bob@10.0.0.3:1080#SocksNode",
+		"http://10.0.0.4:8080#HTTPNode",
+	}, "\n")
+
+	f := filepath.Join(t.TempDir(), "sub.txt")
+	if err := os.WriteFile(f, []byte(base64.StdEncoding.EncodeToString([]byte(raw))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, pref, err := LoadFromFile(f)
+	if err != nil {
+		t.Fatalf("LoadFromFile base64 sub: %v", err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries, got %d", len(entries))
+	}
+	if pref.Node.Name != "Tokyo AEAD" || pref.Node.Protocol != "ss" || pref.Node.Method != "aes-256-gcm" {
+		t.Fatalf("unexpected first entry: %+v", pref.Node)
+	}
+	if entries[2].Node.Protocol != "socks5" || entries[2].Node.Username != "alice" || entries[2].Node.Password != "bob" {
+		t.Fatalf("unexpected socks5 entry: %+v", entries[2].Node)
+	}
+}
+
+func TestStandardGatewayForwardsThroughHTTPUpstream(t *testing.T) {
+	// Target server
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello-standard-proxy")
+	}))
+	defer target.Close()
+
+	// Minimal upstream HTTP CONNECT proxy server
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		dst, err := net.DialTimeout("tcp", r.Host, 3*time.Second)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			dst.Close()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		clientConn, _, err := hj.Hijack()
+		if err != nil {
+			dst.Close()
+			return
+		}
+		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() {
+			defer dst.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(dst, clientConn)
+		}()
+		go func() {
+			defer dst.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(clientConn, dst)
+		}()
+	}))
+	defer upstream.Close()
+
+	upURL, _ := url.Parse(upstream.URL)
+	upHost, upPortStr, _ := net.SplitHostPort(upURL.Host)
+	var upPort int
+	_, _ = fmt.Sscanf(upPortStr, "%d", &upPort)
+
+	home := t.TempDir()
+	mgr := NewManager(home, nil, nil)
+	defer mgr.Close()
+
+	entry := Entry{
+		ID:         "test-http",
+		SourceName: "test",
+		SourceKind: "uri",
+		Node: Node{
+			Name:     "LocalUpstreamHTTP",
+			Protocol: "http",
+			Host:     upHost,
+			Port:     upPort,
+		},
+	}
+
+	if err := mgr.Start(entry, StartOptions{
+		Mode:        ModeLocal,
+		SOCKSListen: "127.0.0.1:0",
+		HTTPListen:  "127.0.0.1:0",
+		PACListen:   "127.0.0.1:0",
+	}); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	snap := mgr.Snapshot()
+	if !snap.Running {
+		t.Fatalf("expected manager running")
+	}
+
+	// Send real HTTP request through MCore's local HTTP proxy -> upstream HTTP CONNECT -> target!
+	proxyURL, _ := url.Parse("http://" + snap.HTTPAddr)
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("HTTP GET via standard gateway failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "hello-standard-proxy" {
+		t.Fatalf("unexpected response body: %q", string(body))
+	}
+}
+
+// TestHelperMockPluginProcess acts as a real external plugin subprocess when invoked with
+// MCORE_MOCK_PLUGIN=1 during TestExternalPluginHostLifecycle.
+func TestHelperMockPluginProcess(t *testing.T) {
+	if os.Getenv("MCORE_MOCK_PLUGIN") != "1" {
+		return
+	}
+	// Locate "--" separator passed after -test.run=...
+	var args []string
+	for i, a := range os.Args {
+		if a == "--" && i+1 < len(os.Args) {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	if len(args) == 0 {
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "parse":
+		out := map[string]any{
+			"preferred":   "PluginNode-01",
+			"source_kind": "mock-custom",
+			"nodes": []map[string]any{
+				{
+					"name":     "PluginNode-01",
+					"region":   "SG",
+					"isp":      "CustomISP",
+					"protocol": "custom-proto",
+					"host":     "127.0.0.1",
+					"port":     29999,
+					"method":   "custom-cipher",
+				},
+			},
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(out)
+		os.Exit(0)
+	case "probe":
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"ok":     true,
+			"millis": 42,
+			"status": 204,
+		})
+		os.Exit(0)
+	case "start":
+		fmt.Println("READY")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+}
+
+func TestExternalPluginHostLifecycle(t *testing.T) {
+	home := t.TempDir()
+	pluginDir := filepath.Join(home, "plugins", "mockproto")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a tiny platform wrapper script that re-invokes our test binary as the plugin!
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wrapperName, wrapperBody string
+	if runtime.GOOS == "windows" {
+		wrapperName = "mock-plugin.cmd"
+		wrapperBody = fmt.Sprintf("@echo off\r\nset MCORE_MOCK_PLUGIN=1\r\n\"%s\" -test.run=^TestHelperMockPluginProcess$ -- %%*\r\n", testExe)
+	} else {
+		wrapperName = "mock-plugin.sh"
+		wrapperBody = fmt.Sprintf("#!/bin/sh\nMCORE_MOCK_PLUGIN=1 exec \"%s\" -test.run='^TestHelperMockPluginProcess$' -- \"$@\"\n", testExe)
+	}
+	wrapperPath := filepath.Join(pluginDir, wrapperName)
+	if err := os.WriteFile(wrapperPath, []byte(wrapperBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := PluginManifest{
+		ID:          "mockproto",
+		Name:        "Mock Custom Protocol",
+		Version:     "1.0.0",
+		Description: "Test external plugin",
+		Binary:      wrapperName,
+		Extensions:  []string{".custom"},
+	}
+	mBytes, _ := json.MarshalIndent(manifest, "", "  ")
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), mBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom file format that built-in standard parser rejects, delegated cleanly to plugin!
+	customFile := filepath.Join(home, "proxies", "private.custom")
+	if err := os.MkdirAll(filepath.Dir(customFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customFile, []byte("CUSTOM-FORMAT-HEADER\nrow1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cat := LoadCatalog(home, "", nil, nil)
+	if len(cat.Plugins) != 1 || cat.Plugins[0].Manifest.ID != "mockproto" {
+		t.Fatalf("expected 1 discovered plugin, got %+v", cat.Plugins)
+	}
+	if len(cat.Entries) != 1 || cat.Entries[0].PluginID != "mockproto" || cat.Entries[0].Node.Name != "PluginNode-01" {
+		t.Fatalf("expected plugin-parsed entry, got %+v", cat.Entries)
+	}
+
+	// Verify plugin probe
+	dur, status, err := ProbeLatency(context.Background(), home, cat.Entries[0], "")
+	if err != nil || dur != 42*time.Millisecond || status != 204 {
+		t.Fatalf("unexpected plugin probe result: dur=%v status=%d err=%v", dur, status, err)
+	}
+
+	// Verify plugin start -> READY -> clean stop
+	mgr := NewManager(home, nil, nil)
+	defer mgr.Close()
+	if err := mgr.Start(cat.Entries[0], StartOptions{
+		Mode:        ModeLocal,
+		SOCKSListen: "127.0.0.1:0",
+		HTTPListen:  "127.0.0.1:0",
+		PACListen:   "127.0.0.1:0",
+	}); err != nil {
+		t.Fatalf("mgr.Start plugin: %v", err)
+	}
+	if !mgr.Snapshot().Running {
+		t.Fatalf("expected plugin gateway running")
+	}
+	if err := mgr.Stop(); err != nil {
+		t.Fatalf("mgr.Stop: %v", err)
+	}
+	if mgr.Snapshot().Running {
+		t.Fatalf("expected plugin gateway stopped")
+	}
+}

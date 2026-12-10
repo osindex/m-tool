@@ -1,0 +1,722 @@
+package uiapp
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+
+	"mcore/internal/clitools"
+	"mcore/internal/config"
+	"mcore/internal/devtools"
+	"mcore/internal/lanshare"
+	"mcore/internal/llm"
+	"mcore/internal/proxy"
+	"mcore/internal/studio"
+	"mcore/internal/updater"
+)
+
+// Nav section IDs (7 focused modules, no login gate).
+const (
+	NavProxy    = "proxy"
+	NavTerminal = "terminal"
+	NavLanShare = "lanshare"
+	NavDevTools = "devtools"
+	NavStudio   = "studio"
+	NavCode     = "code"
+	NavSettings = "settings"
+)
+
+// StudioChatTurn represents one turn in the Image Studio prompt assistant.
+type StudioChatTurn struct {
+	ID      string
+	Role    string // user | assistant
+	Content string
+}
+
+// ProbeResult stores the latest latency check for a proxy node.
+type ProbeResult struct {
+	Testing bool
+	OK      bool
+	Millis  int64
+	ErrText string
+}
+
+// App owns all reactive UI signals and coordinates Proxy, Terminal, Image Studio, Code Editor, and LLM Settings.
+type App struct {
+	HomeDir string
+	Window  *mygo.Window
+
+	cfgMu sync.Mutex
+	cfg   config.Config
+
+	proxyMgr *proxy.Manager
+	uiCtx    *ui.Context
+
+	// Navigation & Layout
+	activeNav    *ui.Signal[string]
+	sidebarWidth *ui.Signal[float32]
+
+	// Proxy Workbench signals
+	proxyCatalog      *ui.Signal[proxy.Catalog]
+	proxySourceFilter *ui.Signal[string] // "" means all sources
+	proxySearch       *ui.Signal[string]
+	selectedNodeID    *ui.Signal[string]
+	proxySnap         *ui.Signal[proxy.Snapshot]
+	proxyMode         *ui.Signal[string]
+	proxyAutoStart    *ui.Signal[bool]
+	proxyDragOver     *ui.Signal[bool]
+	proxyLatencies    *ui.Signal[map[string]ProbeResult]
+	proxyLogs         *ui.Signal[[]string]
+	proxyShowLogs     *ui.Signal[bool]
+	proxyShowPorts    *ui.Signal[bool]
+	proxyBusy         *ui.Signal[bool]
+
+	// Terminal signals
+	termMu       sync.Mutex
+	term         *terminal.Terminal
+	termSig      *ui.Signal[*terminal.Terminal]
+	termErr      *ui.Signal[string]
+	termUseProxy *ui.Signal[bool]
+	termHasProxy *ui.Signal[bool]
+
+	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
+	cliStatuses   *ui.Signal[[]clitools.ToolStatus]
+	cliInstalling *ui.Signal[string]
+	cliLogs       *ui.Signal[[]string]
+	cliUserHome   string
+
+	// Developer Toolchain & Mirror Acceleration signals
+	devTab        *ui.Signal[int]
+	devTools      *ui.Signal[[]devtools.ToolStatus]
+	devMirrors    *ui.Signal[[]devtools.MirrorStatus]
+	devScanning   *ui.Signal[bool]
+	devInstalling *ui.Signal[string]
+	devLogs       *ui.Signal[[]string]
+
+	// LAN File Transfer & Real-time Chat signals
+	lanMu             sync.Mutex
+	lanEngine         *lanshare.Engine
+	lanTestListenAddr string
+	lanTestDiscPort   int
+	lanTestRecvDir    string
+	lanTab            *ui.Signal[int]
+	lanRunning        *ui.Signal[bool]
+	lanAddress        *ui.Signal[string]
+	lanReceiveDir     *ui.Signal[string]
+	lanMyName         *ui.Signal[string]
+	lanPeerAliases    *ui.Signal[map[string]string]
+	lanEditingAliasID *ui.Signal[string]
+	lanAliasInput     *ui.Signal[string]
+	lanPeers          *ui.Signal[[]lanshare.Peer]
+	lanOffers         *ui.Signal[[]lanshare.PendingOffer]
+	lanShares         *ui.Signal[[]lanshare.WebShareLink]
+	lanHistory        *ui.Signal[[]lanshare.TransferRecord]
+	lanChats          *ui.Signal[[]lanshare.ChatMessage]
+	lanActiveChannel  *ui.Signal[string]
+	lanChatInput      *ui.Signal[string]
+	lanUnreadCount    *ui.Signal[int]
+	lanStagedFiles    *ui.Signal[[]string]
+	lanManualAddr     *ui.Signal[string]
+	lanSharePIN       *ui.Signal[string]
+	lanSending        *ui.Signal[bool]
+	lanProgress       *ui.Signal[string]
+	lanErr            *ui.Signal[string]
+	lanDragOver       *ui.Signal[bool]
+
+	// Code Editor & Diff signals
+	codeTab       *ui.Signal[int]
+	fileTreeRoots *ui.Signal[[]*FileNode]
+	selectedFile  *ui.Signal[string]
+	expandedDirs  *ui.Set[string]
+	editorState   *ui.Signal[*editor.State]
+	editorSaved   string
+	diffState     *ui.Signal[*editor.DiffState]
+	codeDragOver  *ui.Signal[bool]
+
+	// Image Studio Workbench signals
+	imgCacheMu        sync.Mutex
+	imgCache          map[string]ui.ImageSource
+	chatModels        *ui.Signal[[]string]
+	imageModels       *ui.Signal[[]string]
+	selectedModel     *ui.Signal[string]
+	studioModel       *ui.Signal[string]
+	studioPrompt      *ui.Signal[string]
+	studioScene       *ui.Signal[string]
+	studioFinalPrompt *ui.Signal[string]
+	studioSizeMode    *ui.Signal[string]
+	studioPresetSize  *ui.Signal[string]
+	studioCustomW     *ui.Signal[string]
+	studioCustomH     *ui.Signal[string]
+	studioQuality     *ui.Signal[string]
+	studioBgMode      *ui.Signal[string]
+	studioFormat      *ui.Signal[string]
+	studioCount       *ui.Signal[string]
+	studioLayers      *ui.Signal[[]studio.LayerItem]
+	studioHistory     *ui.Signal[[]studio.HistoryRecord]
+	studioGenerating  *ui.Signal[bool]
+	studioErr         *ui.Signal[string]
+	studioDragOver    *ui.Signal[bool]
+	studioShowChat    *ui.Signal[bool]
+	studioSplitPos    *ui.Signal[float32]
+	studioChatTurns   *ui.Signal[[]StudioChatTurn]
+	studioChatInput   *ui.Signal[string]
+	studioChatBusy    *ui.Signal[bool]
+	studioMu          sync.Mutex
+	studioCancel      context.CancelFunc
+
+	// LLM & Proxy Settings signals
+	setProvider      *ui.Signal[string]
+	setBaseURL       *ui.Signal[string]
+	setAPIKey        *ui.Signal[string]
+	setChatModel     *ui.Signal[string]
+	setImageModel    *ui.Signal[string]
+	setVisionModel   *ui.Signal[string]
+	setSystemPrompt  *ui.Signal[string]
+	setLLMUseProxy   *ui.Signal[bool]
+	fetchingModels   *ui.Signal[bool]
+	setSOCKSListen   *ui.Signal[string]
+	setHTTPListen    *ui.Signal[string]
+	setPACListen     *ui.Signal[string]
+	setRemoteDNS     *ui.Signal[string]
+	setProxyDirs     *ui.Signal[[]string]
+	setWorkspace     *ui.Signal[string]
+	setTheme         *ui.Signal[string]
+	setUpdateSource  *ui.Signal[string]
+
+	// One-Click Auto-Update signals (GitHub Releases: osindex/m-tool)
+	availableRelease   *ui.Signal[*updater.ReleaseInfo]
+	updateChecking     *ui.Signal[bool]
+	updateInstalling   *ui.Signal[bool]
+	updateStatus       *ui.Signal[string]
+	updateProgress     *ui.Signal[string]
+	appVersionOverride string
+}
+
+// New initializes config, proxy manager, catalog, and reactive UI signals.
+func New(homeDir string) (*App, error) {
+	if homeDir == "" {
+		homeDir = config.DefaultHomeDir()
+	}
+	cfg, err := config.Load(homeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	initChatModels, initImgModels := studio.SplitChatAndImageModels(cfg.CachedModels)
+	if len(initChatModels) == 0 && cfg.Model != "" {
+		initChatModels = []string{cfg.Model}
+	}
+	if len(initImgModels) == 0 {
+		imgM := cfg.ImageModel
+		if imgM == "" {
+			imgM = studio.DefaultImageModel
+		}
+		initImgModels = []string{imgM}
+	}
+	initImgModel := cfg.ImageModel
+	if initImgModel == "" {
+		initImgModel = initImgModels[0]
+	}
+	if !slices.Contains(initImgModels, initImgModel) {
+		initImgModels = append([]string{initImgModel}, initImgModels...)
+	}
+
+	a := &App{
+		HomeDir: homeDir,
+		cfg:     cfg,
+
+		activeNav:    ui.NewSignal(NavProxy),
+		sidebarWidth: ui.NewSignal[float32](228),
+
+		proxyCatalog:      ui.NewSignalFunc(proxy.Catalog{}, nil),
+		proxySourceFilter: ui.NewSignal(""),
+		proxySearch:       ui.NewSignal(""),
+		selectedNodeID:    ui.NewSignal(cfg.LastNodeID),
+		proxySnap:         ui.NewSignalFunc(proxy.Snapshot{State: "未连接", Mode: proxy.Mode(cfg.ProxyMode)}, nil),
+		proxyMode:         ui.NewSignal(cfg.ProxyMode),
+		proxyAutoStart:    ui.NewSignal(cfg.AutoStartOnDrop),
+		proxyDragOver:     ui.NewSignal(false),
+		proxyLatencies:    ui.NewSignalFunc(map[string]ProbeResult{}, nil),
+		proxyLogs:         ui.NewSignalFunc([]string(nil), slices.Equal),
+		proxyShowLogs:     ui.NewSignal(false),
+		proxyShowPorts:    ui.NewSignal(false),
+		proxyBusy:         ui.NewSignal(false),
+
+		termSig:       ui.NewSignal[*terminal.Terminal](nil),
+		termErr:       ui.NewSignal(""),
+		termUseProxy:  ui.NewSignal(cfg.TerminalUseProxy),
+		termHasProxy:  ui.NewSignal(false),
+		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
+		cliInstalling:     ui.NewSignal(""),
+		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
+		devTab:            ui.NewSignal(0),
+		devTools:          ui.NewSignalFunc([]devtools.ToolStatus(nil), nil),
+		devMirrors:        ui.NewSignalFunc([]devtools.MirrorStatus(nil), nil),
+		devScanning:       ui.NewSignal(false),
+		devInstalling:     ui.NewSignal(""),
+		devLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
+		lanTab:            ui.NewSignal(0),
+		lanRunning:        ui.NewSignal(false),
+		lanAddress:        ui.NewSignal(""),
+		lanReceiveDir:     ui.NewSignal(cfg.LanReceiveDir),
+		lanMyName:         ui.NewSignal(initialLanName(cfg.LanDeviceName)),
+		lanPeerAliases:    ui.NewSignalFunc(copyStringMap(cfg.LanPeerAliases), nil),
+		lanEditingAliasID: ui.NewSignal(""),
+		lanAliasInput:     ui.NewSignal(""),
+		lanPeers:          ui.NewSignalFunc([]lanshare.Peer(nil), nil),
+		lanOffers:         ui.NewSignalFunc([]lanshare.PendingOffer(nil), nil),
+		lanShares:         ui.NewSignalFunc([]lanshare.WebShareLink(nil), nil),
+		lanHistory:        ui.NewSignalFunc([]lanshare.TransferRecord(nil), nil),
+		lanChats:          ui.NewSignalFunc([]lanshare.ChatMessage(nil), nil),
+		lanActiveChannel:  ui.NewSignal(lanshare.ChannelAll),
+		lanChatInput:      ui.NewSignal(""),
+		lanUnreadCount:    ui.NewSignal(0),
+		lanStagedFiles:    ui.NewSignalFunc([]string(nil), slices.Equal),
+		lanManualAddr:     ui.NewSignal(""),
+		lanSharePIN:       ui.NewSignal(""),
+		lanSending:        ui.NewSignal(false),
+		lanProgress:       ui.NewSignal(""),
+		lanErr:            ui.NewSignal(""),
+		lanDragOver:       ui.NewSignal(false),
+
+		codeTab:       ui.NewSignal(0),
+		fileTreeRoots: ui.NewSignalFunc([]*FileNode(nil), nil),
+		selectedFile:  ui.NewSignal(""),
+		expandedDirs:  ui.NewSet[string](),
+		editorState:   ui.NewSignal[*editor.State](nil),
+		diffState:     ui.NewSignal[*editor.DiffState](nil),
+		codeDragOver:  ui.NewSignal(false),
+
+		imgCache:          map[string]ui.ImageSource{},
+		chatModels:        ui.NewSignalFunc(initChatModels, slices.Equal),
+		imageModels:       ui.NewSignalFunc(initImgModels, slices.Equal),
+		selectedModel:     ui.NewSignal(cfg.Model),
+		studioModel:       ui.NewSignal(initImgModel),
+		studioPrompt:      ui.NewSignal(""),
+		studioScene:       ui.NewSignal(""),
+		studioFinalPrompt: ui.NewSignal(""),
+		studioSizeMode:    ui.NewSignal("auto"),
+		studioPresetSize:  ui.NewSignal("1024x1024"),
+		studioCustomW:     ui.NewSignal("1280"),
+		studioCustomH:     ui.NewSignal("720"),
+		studioQuality:     ui.NewSignal("high"),
+		studioBgMode:      ui.NewSignal(studio.BackgroundOpaque),
+		studioFormat:      ui.NewSignal("png"),
+		studioCount:       ui.NewSignal("1"),
+		studioLayers:      ui.NewSignalFunc([]studio.LayerItem(nil), nil),
+		studioHistory:     ui.NewSignalFunc(studio.LoadHistory(homeDir), nil),
+		studioGenerating:  ui.NewSignal(false),
+		studioErr:         ui.NewSignal(""),
+		studioDragOver:    ui.NewSignal(false),
+		studioShowChat:    ui.NewSignal(true),
+		studioSplitPos:    ui.NewSignal[float32](620),
+		studioChatTurns:   ui.NewSignalFunc([]StudioChatTurn(nil), nil),
+		studioChatInput:   ui.NewSignal(""),
+		studioChatBusy:    ui.NewSignal(false),
+
+		setProvider:     ui.NewSignal(string(cfg.Provider)),
+		setBaseURL:      ui.NewSignal(cfg.BaseURL),
+		setAPIKey:       ui.NewSignal(cfg.APIKey),
+		setChatModel:    ui.NewSignal(cfg.Model),
+		setImageModel:   ui.NewSignal(initImgModel),
+		setVisionModel:  ui.NewSignal(cfg.VisionModel),
+		setSystemPrompt: ui.NewSignal(cfg.SystemPrompt),
+		setLLMUseProxy:  ui.NewSignal(cfg.LLMUseProxy),
+		fetchingModels:  ui.NewSignal(false),
+		setSOCKSListen:  ui.NewSignal(cfg.SOCKSListen),
+		setHTTPListen:   ui.NewSignal(cfg.HTTPListen),
+		setPACListen:    ui.NewSignal(cfg.PACListen),
+		setRemoteDNS:    ui.NewSignal(cfg.RemoteDNS),
+		setProxyDirs:     ui.NewSignalFunc(append([]string(nil), cfg.ProxyDirs...), slices.Equal),
+		setWorkspace:     ui.NewSignal(cfg.WorkspaceDir),
+		setTheme:         ui.NewSignal(cfg.Theme),
+		setUpdateSource:  ui.NewSignal(cfg.UpdateSource),
+		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
+		updateChecking:   ui.NewSignal(false),
+		updateInstalling: ui.NewSignal(false),
+		updateStatus:     ui.NewSignal(""),
+		updateProgress:   ui.NewSignal(""),
+	}
+
+	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
+		a.post(func() {
+			a.proxySnap.Set(snap)
+		})
+	}, func(line string) {
+		a.post(func() {
+			a.appendProxyLog(line)
+		})
+	})
+
+	a.reloadProxyCatalog()
+	a.reloadWorkspaceTree()
+	a.refreshCLITools()
+	a.refreshDevTools()
+	a.startLanShareEngine()
+	return a, nil
+}
+
+func initialLanName(saved string) string {
+	if s := strings.TrimSpace(saved); s != "" {
+		return s
+	}
+	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+		return h
+	}
+	return "MCore 设备"
+}
+
+func copyStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// InitialTheme returns the persisted theme setting.
+func (a *App) InitialTheme() string { return a.cfg.Theme }
+
+// ProxyManager exposes the proxy manager for tests and integrations.
+func (a *App) ProxyManager() *proxy.Manager { return a.proxyMgr }
+
+// Close cleanly stops any running proxy (restoring system proxy), LAN engine, terminal, and studio tasks.
+func (a *App) Close() {
+	a.cancelStudioGenerate()
+	a.stopLanShareEngine()
+	if a.proxyMgr != nil {
+		a.proxyMgr.Close()
+	}
+	a.termMu.Lock()
+	if a.term != nil {
+		_ = a.term.Close()
+		a.term = nil
+	}
+	a.termMu.Unlock()
+}
+
+func (a *App) post(fn func()) {
+	if a.uiCtx != nil {
+		a.uiCtx.Post(fn)
+	} else {
+		fn()
+	}
+}
+
+func (a *App) toast(msg string) {
+	if a.uiCtx != nil {
+		a.uiCtx.Toast(msg)
+	}
+}
+
+func (a *App) copyTextToClipboard(text string) {
+	if a.Window != nil {
+		mygo.Clipboard.WriteText(text)
+	}
+	a.toast("已复制到剪贴板")
+}
+
+func (a *App) llmProxyFunc() func(*http.Request) (*url.URL, error) {
+	if a.proxyMgr == nil {
+		return nil
+	}
+	return a.proxyMgr.HTTPProxyFunc(func() bool {
+		a.cfgMu.Lock()
+		use := a.cfg.LLMUseProxy
+		a.cfgMu.Unlock()
+		return use
+	})
+}
+
+func (a *App) newLLMClient() *llm.Client {
+	a.cfgMu.Lock()
+	baseURL := a.cfg.BaseURL
+	apiKey := a.cfg.APIKey
+	a.cfgMu.Unlock()
+	return llm.NewClient(baseURL, apiKey, a.llmProxyFunc())
+}
+
+func (a *App) loadImageSourceCached(path string) ui.ImageSource {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	a.imgCacheMu.Lock()
+	if src, ok := a.imgCache[path]; ok {
+		a.imgCacheMu.Unlock()
+		return src
+	}
+	a.imgCacheMu.Unlock()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	src, err := ui.DecodeImage(raw)
+	if err != nil {
+		return nil
+	}
+	a.imgCacheMu.Lock()
+	a.imgCache[path] = src
+	a.imgCacheMu.Unlock()
+	return src
+}
+
+// topBar renders a sleek draggable header aligned with window chrome.
+func (a *App) topBar(title any, actions func()) {
+	bar := ui.Current().TitleBar()
+	ui.Row().DragWindow().Style(s.Dynamic(func() s.Attr {
+		b := bar.Get()
+		h := max(b.Height, 44)
+		return s.Of(
+			s.Width(s.Fill),
+			s.Height(h),
+			s.Padding(0, b.Right+16, 0, 18),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Background(s.Palette.Background),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+		)
+	})).Children(func() {
+		switch v := title.(type) {
+		case string:
+			ui.Text(v).Style(stTitle, s.Grow(1), s.NoWrap(true))
+		case func() string:
+			ui.Text(v).Style(stTitle, s.Grow(1), s.NoWrap(true))
+		}
+		if actions != nil {
+			actions()
+		}
+	})
+}
+
+// View renders the root MCore native GPU interface (no login required).
+func (a *App) View() {
+	c := ui.Current()
+	a.uiCtx = c
+	vibrant := c.Vibrancy()
+
+	c.Root().Style(s.Dynamic(func() s.Attr {
+		if vibrant.Get() {
+			return s.Background(s.Transparent)
+		}
+		return s.Background(s.Palette.Background)
+	}))
+
+	// Persist proxy mode changes.
+	ui.Watch(a.proxyMode.Get, func(mode, prev string) {
+		if mode == "" || mode == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.ProxyMode = mode
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Persist drag-drop auto-start toggle.
+	ui.Watch(a.proxyAutoStart.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.AutoStartOnDrop = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Persist terminal proxy injection toggle.
+	ui.Watch(a.termUseProxy.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.TerminalUseProxy = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Persist selected node ID.
+	ui.Watch(a.selectedNodeID.Get, func(id, prev string) {
+		if id == "" || id == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.LastNodeID = id
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Clear LAN unread badge when entering LAN tab.
+	ui.Watch(a.activeNav.Get, func(nav, _ string) {
+		if nav == NavLanShare {
+			a.lanUnreadCount.Set(0)
+		}
+	})
+
+	// Keyboard shortcuts to switch the 7 workspaces.
+	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activeNav.Set(NavProxy) })
+	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activeNav.Set(NavTerminal) })
+	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activeNav.Set(NavLanShare) })
+	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activeNav.Set(NavDevTools) })
+	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activeNav.Set(NavStudio) })
+	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activeNav.Set(NavCode) })
+	ui.Shortcut(ui.Cmd, ui.Key7, func() { a.activeNav.Set(NavSettings) })
+
+	ui.Box().Style(stFill).Children(func() {
+		ui.Split(a.sidebarWidth, a.sidebarView, a.mainAreaView).
+			Reset(228).
+			Style(stFill)
+	})
+}
+
+func (a *App) mainAreaView() {
+	ui.Column().Style(stFill).Children(func() {
+		a.incomingLanOfferBanner()
+
+		ui.Box().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+			// Keep Proxy view mounted so scroll position & drag state persist seamlessly.
+			ui.Box().Style(stFill).Hidden(func() bool {
+				return a.activeNav.Get() != NavProxy
+			}).Children(func() {
+				a.proxyView()
+			})
+
+			ui.Box().Style(stFill).Hidden(func() bool {
+				return a.activeNav.Get() == NavProxy
+			}).Children(func() {
+				ui.DynamicOn(a.activeNav.Get, func(nav string) {
+					switch nav {
+					case NavTerminal:
+						a.terminalView()
+					case NavLanShare:
+						a.lanShareView()
+					case NavDevTools:
+						a.devToolsView()
+					case NavStudio:
+						a.studioView()
+					case NavCode:
+						a.codeAndDiffView()
+					case NavSettings:
+						a.settingsView()
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) activeWorkspaceDir() string {
+	a.cfgMu.Lock()
+	ws := strings.TrimSpace(a.cfg.WorkspaceDir)
+	a.cfgMu.Unlock()
+	return ws
+}
+
+func (a *App) workspaceLabel() string {
+	ws := strings.TrimSpace(a.setWorkspace.Get())
+	if ws == "" {
+		return "选择工作区"
+	}
+	return filepath.Base(ws)
+}
+
+// SetWorkspaceDir switches the workspace directory and refreshes code tree & proxy discovery.
+func (a *App) SetWorkspaceDir(chosen string) {
+	chosen = strings.TrimSpace(chosen)
+	if chosen == "" {
+		return
+	}
+	if info, err := os.Stat(chosen); err != nil || !info.IsDir() {
+		return
+	}
+	a.cfgMu.Lock()
+	a.cfg.WorkspaceDir = chosen
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
+	a.setWorkspace.Set(chosen)
+	if openPath := a.selectedFile.Peek(); openPath != "" {
+		rel, rerr := filepath.Rel(chosen, openPath)
+		if rerr != nil || strings.HasPrefix(rel, "..") {
+			a.selectedFile.Set("")
+			a.editorState.Set(nil)
+			a.editorSaved = ""
+		}
+	}
+	a.reloadWorkspaceTree()
+	a.reloadProxyCatalog()
+}
+
+func (a *App) pickWorkspaceDir() {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.Window,
+			Title:       "选择工作区目录",
+			DefaultPath: a.activeWorkspaceDir(),
+			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		chosen := paths[0]
+		if info, err := os.Stat(chosen); err != nil || !info.IsDir() {
+			return
+		}
+		a.post(func() {
+			a.SetWorkspaceDir(chosen)
+			a.toast("已切换目录: " + filepath.Base(chosen))
+		})
+	}()
+}
+
+// HandleDroppedProxyFiles imports dropped .txt/.json files or folders and optionally auto-starts proxy.
+// Exported for direct testing and UI drop handlers.
+func (a *App) HandleDroppedProxyFiles(paths []string) {
+	a.proxyDragOver.Set(false)
+	if len(paths) == 0 {
+		return
+	}
+	res, err := proxy.ImportPaths(a.HomeDir, paths)
+	if err != nil {
+		a.toast(err.Error())
+		a.appendProxyLog("导入失败: " + err.Error())
+		return
+	}
+
+	a.cfgMu.Lock()
+	for _, f := range res.ImportedFiles {
+		if !slices.Contains(a.cfg.ImportedFiles, f) {
+			a.cfg.ImportedFiles = append(a.cfg.ImportedFiles, f)
+		}
+	}
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
+	a.reloadProxyCatalog()
+	if res.Preferred != nil {
+		a.proxySourceFilter.Set(res.Preferred.SourcePath)
+		a.selectedNodeID.Set(res.Preferred.ID)
+	}
+
+	msg := fmt.Sprintf("已导入 %d 个节点（来自 %d 个文件）", len(res.Entries), len(res.ImportedFiles))
+	if a.proxyAutoStart.Peek() && res.Preferred != nil {
+		a.toast(msg + "，正在自动启动…")
+		a.startProxyEntry(*res.Preferred)
+	} else {
+		a.toast(msg)
+	}
+}
