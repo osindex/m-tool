@@ -238,6 +238,9 @@ type App struct {
 	setCustomSurf     *ui.Signal[string]
 	setThemeRadius    *ui.Signal[float32]
 	setThemeDensity   *ui.Signal[string]
+	setTermInjectLLM  *ui.Signal[bool]
+	setTermFont       *ui.Signal[string]
+	setTermFontSize   *ui.Signal[float32]
 	setMinimizeToTray *ui.Signal[bool]
 	setCloseToTray    *ui.Signal[bool]
 	setUpdateSource   *ui.Signal[string]
@@ -420,6 +423,9 @@ func New(homeDir string) (*App, error) {
 		setCustomSurf:     ui.NewSignal(cfg.CustomSurface),
 		setThemeRadius:    ui.NewSignal(cfg.ThemeRadius),
 		setThemeDensity:   ui.NewSignal(cfg.ThemeDensity),
+		setTermInjectLLM:  ui.NewSignal(cfg.TerminalInjectLLM),
+		setTermFont:       ui.NewSignal(cfg.TerminalFont),
+		setTermFontSize:   ui.NewSignal(cfg.TerminalFontSize),
 		setMinimizeToTray: ui.NewSignal(config.BoolOr(cfg.MinimizeToTray, true)),
 		setCloseToTray:    ui.NewSignal(config.BoolOr(cfg.CloseToTray, true)),
 		setUpdateSource:   ui.NewSignal(cfg.UpdateSource),
@@ -642,6 +648,17 @@ func (a *App) View() {
 		}
 		a.cfgMu.Lock()
 		a.cfg.TerminalUseProxy = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Persist optional LLM API env injection toggle (OFF by default to preserve Claude Max OAuth).
+	ui.Watch(a.setTermInjectLLM.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.TerminalInjectLLM = on
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})

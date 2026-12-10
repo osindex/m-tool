@@ -241,6 +241,7 @@ func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 		cmd = cmd + " " + strings.Join(args, " ")
 	}
 	t.Send([]byte(cmd + "\r"))
+	a.focusActiveTerminal()
 	if autoApprove && len(clitools.LaunchArgs(id, true)) > 0 {
 		a.toast("已以最高权限（免确认）在终端 [" + tab.Title.Peek() + "] 启动 " + string(id))
 		return

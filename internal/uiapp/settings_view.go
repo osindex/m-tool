@@ -102,6 +102,9 @@ func (a *App) saveSettings() {
 	a.cfg.RemoteDNS = strings.TrimSpace(a.setRemoteDNS.Peek())
 	a.cfg.AutoStartOnDrop = a.proxyAutoStart.Peek()
 	a.cfg.TerminalUseProxy = a.termUseProxy.Peek()
+	a.cfg.TerminalInjectLLM = a.setTermInjectLLM.Peek()
+	a.cfg.TerminalFont = strings.TrimSpace(a.setTermFont.Peek())
+	a.cfg.TerminalFontSize = clampTermFontSize(a.setTermFontSize.Peek())
 	a.cfg.ProxyDirs = append([]string(nil), a.setProxyDirs.Peek()...)
 	a.cfg.WorkspaceDir = strings.TrimSpace(a.setWorkspace.Peek())
 	a.cfg.Theme = a.setTheme.Peek()
@@ -130,6 +133,7 @@ func (a *App) saveSettings() {
 		})
 	}
 	a.applyCurrentTheme()
+	a.syncAllTerminalFonts()
 	if snap.WorkspaceDir != "" {
 		a.SetWorkspaceDir(snap.WorkspaceDir)
 	} else {
@@ -251,6 +255,14 @@ func (a *App) settingsView() {
 							ui.Text("开启后，当代理处于运行中时自动经本地 HTTP 代理访问海外大模型（127.0.0.1/localhost 自动直连）").Style(stMuted)
 						})
 						ui.Switch(a.setLLMUseProxy, "").Label("大模型走本地代理")
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("向内置终端注入 MCore API 环境变量（默认关闭）").Style(s.FontSize(13))
+							ui.Text("关闭时不向终端写入 OPENAI_* / ANTHROPIC_*，避免覆盖 Claude Max OAuth 等原生登录态；开启后如检测到 ~/.claude/.credentials.json 仍自动跳过 ANTHROPIC_*").Style(stMuted)
+						})
+						ui.Switch(a.setTermInjectLLM, "").Label("终端注入 API 变量")
 					})
 				})
 
@@ -735,6 +747,103 @@ func (a *App) themeSettingsCard() {
 							a.saveThemeConfig()
 						})
 				}
+			})
+		})
+
+		// 6. Embedded Terminal Font Family & Font Size (live across all open tabs)
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Gap(8),
+			s.Padding(10, 0, 0, 0),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+					ui.Text("终端字体与字号").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+					ui.Text("点击即时生效到所有已打开的终端标签页并自动保存（终端内也支持 Ctrl+滚轮 缩放）").Style(stMuted)
+				})
+				ui.Button("恢复默认字体").Style(stGhostBtn).OnClick(a.ResetTerminalFont)
+			})
+
+			// Preset monospace font pills
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				for _, fp := range terminalFontPresets {
+					preset := fp
+					ui.Button(preset.Label).
+						Tooltip(func() string {
+							if preset.Family == "" {
+								return "使用系统默认等宽字体 (monospace)"
+							}
+							return preset.Family
+						}).
+						Style(
+							stPillBtn,
+							s.When(func() bool {
+								return strings.EqualFold(strings.TrimSpace(a.setTermFont.Get()), preset.Family)
+							},
+								s.Background(s.Palette.Accent),
+								s.BorderColor(s.Palette.Accent),
+								s.TextColor(s.Palette.AccentText),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						OnClick(func() {
+							a.SetTerminalFont(preset.Family)
+							a.toast("已切换终端字体: " + preset.Label)
+						})
+				}
+			})
+
+			// Custom font family input
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+					ui.Text("自定义终端字体名称（支持逗号分隔回退，如 JetBrains Mono, Microsoft YaHei）").Style(stMuted)
+					ui.TextInput(a.setTermFont).
+						Placeholder("留空使用系统默认等宽字体 (monospace)").
+						Label("自定义终端字体").
+						Style(s.Width(s.Fill))
+				})
+				ui.PrimaryButton("应用字体").
+					Style(s.Padding(5, 12), s.Radius(7), s.FontSize(12)).
+					OnClick(func() {
+						a.SetTerminalFont(a.setTermFont.Peek())
+						a.toast("已应用终端字体: " + terminalFontLabel(a.setTermFont.Peek()))
+					})
+			})
+
+			// Font size stepper + quick size pills
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Text("终端字号").Style(stMuted)
+					ui.Button("A-").
+						Tooltip("减小 1px").
+						Style(stRowBtn).
+						OnClick(func() { a.AdjustTerminalFontSize(-1) })
+					ui.Badge(func() string {
+						return fmt.Sprintf("%.0f px", clampTermFontSize(a.setTermFontSize.Get()))
+					}).Style(stBadgeAccent)
+					ui.Button("A+").
+						Tooltip("增大 1px").
+						Style(stRowBtn).
+						OnClick(func() { a.AdjustTerminalFontSize(1) })
+				})
+
+				ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					for _, sz := range []float32{11, 12, 13, 14, 15, 16, 18, 20} {
+						sizeVal := sz
+						ui.Button(fmt.Sprintf("%.0f", sizeVal)).
+							Style(
+								stPillBtn,
+								s.When(func() bool { return clampTermFontSize(a.setTermFontSize.Get()) == sizeVal },
+									s.Background(s.Palette.Selection),
+									s.BorderColor(s.Palette.Accent),
+									s.FontWeight(s.Semibold),
+								),
+							).
+							OnClick(func() { a.SetTerminalFontSize(sizeVal) })
+					}
+				})
 			})
 		})
 	})

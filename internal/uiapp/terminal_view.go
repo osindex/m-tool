@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,7 +14,70 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"mcore/internal/clitools"
+	"mcore/internal/config"
 )
+
+// TerminalFontPreset defines a curated monospace font stack option for the embedded terminal.
+type TerminalFontPreset struct {
+	Label  string
+	Family string // empty means system default monospace
+}
+
+var terminalFontPresets = []TerminalFontPreset{
+	{Label: "系统默认等宽", Family: ""},
+	{Label: "Cascadia Mono", Family: "Cascadia Mono, Cascadia Code, Consolas, monospace"},
+	{Label: "JetBrains Mono", Family: "JetBrains Mono, Consolas, monospace"},
+	{Label: "Consolas", Family: "Consolas, monospace"},
+	{Label: "Fira Code", Family: "Fira Code, Consolas, monospace"},
+	{Label: "Sarasa Mono SC", Family: "Sarasa Mono SC, Microsoft YaHei, Consolas, monospace"},
+	{Label: "SF Mono / Menlo", Family: "SF Mono, Menlo, Monaco, monospace"},
+}
+
+const (
+	minTerminalFontSize     float32 = 10
+	maxTerminalFontSize     float32 = 28
+	defaultTerminalFontSize float32 = 13
+)
+
+func clampTermFontSize(sz float32) float32 {
+	if sz <= 0 || math.IsNaN(float64(sz)) {
+		return defaultTerminalFontSize
+	}
+	sz = float32(math.Round(float64(sz)))
+	if sz < minTerminalFontSize {
+		return minTerminalFontSize
+	}
+	if sz > maxTerminalFontSize {
+		return maxTerminalFontSize
+	}
+	return sz
+}
+
+func terminalFontLabel(family string) string {
+	family = strings.TrimSpace(family)
+	if family == "" {
+		return "系统默认等宽"
+	}
+	for _, p := range terminalFontPresets {
+		if strings.EqualFold(p.Family, family) {
+			return p.Label
+		}
+	}
+	first, _, _ := strings.Cut(family, ",")
+	return strings.TrimSpace(first)
+}
+
+func hasLocalClaudeOAuth(userHome string) bool {
+	if strings.TrimSpace(userHome) == "" {
+		var err error
+		userHome, err = os.UserHomeDir()
+		if err != nil || userHome == "" {
+			return false
+		}
+	}
+	info, err := os.Stat(filepath.Join(userHome, ".claude", ".credentials.json"))
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
 
 // TerminalTab represents one independent embedded PTY terminal session bound to its own
 // workspace directory and Direct/Proxy network mode.
@@ -25,9 +89,89 @@ type TerminalTab struct {
 	HasProxy *ui.Signal[bool]
 	Term     *ui.Signal[*terminal.Terminal]
 	Err      *ui.Signal[string]
+	viewEl   ui.Element
 }
 
-func (a *App) buildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
+func (a *App) currentTerminalFont() terminal.Font {
+	return terminal.Font{
+		Family: strings.TrimSpace(a.setTermFont.Peek()),
+		Size:   clampTermFontSize(a.setTermFontSize.Peek()),
+	}
+}
+
+func (a *App) syncAllTerminalFonts() {
+	f := a.currentTerminalFont()
+	for _, tab := range a.termTabs.Peek() {
+		if tab == nil {
+			continue
+		}
+		if t := tab.Term.Peek(); t != nil {
+			t.SetFont(f)
+		}
+	}
+}
+
+func (a *App) saveTerminalFontConfig() {
+	a.cfgMu.Lock()
+	a.cfg.TerminalFont = strings.TrimSpace(a.setTermFont.Peek())
+	a.cfg.TerminalFontSize = clampTermFontSize(a.setTermFontSize.Peek())
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+}
+
+// SetTerminalFont updates the embedded terminal font family live across all open tabs and persists it.
+func (a *App) SetTerminalFont(family string) {
+	a.setTermFont.Set(strings.TrimSpace(family))
+	a.syncAllTerminalFonts()
+	a.saveTerminalFontConfig()
+}
+
+// SetTerminalFontSize updates the embedded terminal font size live across all open tabs and persists it.
+func (a *App) SetTerminalFontSize(size float32) {
+	clamped := clampTermFontSize(size)
+	a.setTermFontSize.Set(clamped)
+	a.syncAllTerminalFonts()
+	a.saveTerminalFontConfig()
+}
+
+// AdjustTerminalFontSize steps the embedded terminal font size up or down and persists it.
+func (a *App) AdjustTerminalFontSize(delta float32) {
+	cur := clampTermFontSize(a.setTermFontSize.Peek())
+	a.SetTerminalFontSize(cur + delta)
+}
+
+// ResetTerminalFont restores the default monospace font family and 13px size.
+func (a *App) ResetTerminalFont() {
+	a.setTermFont.Set("")
+	a.setTermFontSize.Set(defaultTerminalFontSize)
+	a.syncAllTerminalFonts()
+	a.saveTerminalFontConfig()
+	a.toast("已恢复终端默认字体与 13px 字号")
+}
+
+func (a *App) handleTerminalZoom(z terminal.Zoom) bool {
+	if z.Reset {
+		a.SetTerminalFontSize(defaultTerminalFontSize)
+		return true
+	}
+	if z.Steps != 0 {
+		a.AdjustTerminalFontSize(float32(z.Steps))
+		return true
+	}
+	return false
+}
+
+func (a *App) focusActiveTerminal() {
+	tab := a.peekActiveTerminalTab()
+	if tab != nil && tab.viewEl.Valid() {
+		tab.viewEl.Focus()
+	}
+}
+
+// BuildTerminalEnv constructs the environment variables injected into a new embedded terminal tab.
+// By default LLM API env vars (OPENAI_* / ANTHROPIC_*) are NOT injected so native CLI auth
+// such as Claude Max OAuth (~/.claude/.credentials.json) is never silently overridden.
+func (a *App) BuildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 	if useProxy && a.proxyMgr != nil {
 		if pEnv := a.proxyMgr.EnvVars(); len(pEnv) > 0 {
 			env = append(env, pEnv...)
@@ -46,22 +190,31 @@ func (a *App) buildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 		)
 	}
 
-	// Inject configured LLM credentials for codex / claude convenience.
+	// Prevent agy.exe from spawning a detached background auto-updater console process on startup
+	// inside MCore's headless ConPTY, which on Windows flashes a conhost window and switches foreground focus.
+	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=1")
+
+	// Only inject MCore's configured LLM API credentials when explicitly enabled by the user.
+	// Even when enabled, skip ANTHROPIC_* if local Claude OAuth credentials (~/.claude/.credentials.json) exist.
 	a.cfgMu.Lock()
+	injectLLM := a.cfg.TerminalInjectLLM
 	apiKey := strings.TrimSpace(a.cfg.APIKey)
 	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.BaseURL), "/")
 	a.cfgMu.Unlock()
-	if apiKey != "" {
-		env = append(env,
-			"OPENAI_API_KEY="+apiKey,
-			"ANTHROPIC_AUTH_TOKEN="+apiKey,
-		)
-	}
-	if baseURL != "" {
-		env = append(env,
-			"OPENAI_BASE_URL="+baseURL,
-			"ANTHROPIC_BASE_URL="+strings.TrimSuffix(baseURL, "/v1"),
-		)
+	if injectLLM {
+		skipAnthropic := hasLocalClaudeOAuth(a.cliUserHome)
+		if apiKey != "" {
+			env = append(env, "OPENAI_API_KEY="+apiKey)
+			if !skipAnthropic {
+				env = append(env, "ANTHROPIC_AUTH_TOKEN="+apiKey)
+			}
+		}
+		if baseURL != "" {
+			env = append(env, "OPENAI_BASE_URL="+baseURL)
+			if !skipAnthropic {
+				env = append(env, "ANTHROPIC_BASE_URL="+strings.TrimSuffix(baseURL, "/v1"))
+			}
+		}
 	}
 
 	// Ensure detected CLI tool directories (e.g. ~/.gemini/bin for agy) are on PATH inside the terminal.
@@ -142,7 +295,7 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 	}
 
 	useProxy := a.termUseProxy.Peek()
-	env, injected := a.buildTerminalEnv(useProxy)
+	env, injected := a.BuildTerminalEnv(useProxy)
 
 	a.termMu.Lock()
 	a.termCounter++
@@ -161,8 +314,10 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 	}
 
 	t, err := terminal.New(terminal.Options{
-		Dir: dir,
-		Env: env,
+		Dir:    dir,
+		Env:    env,
+		Font:   a.currentTerminalFont(),
+		OnZoom: a.handleTerminalZoom,
 	})
 	if err != nil {
 		tab.Err.Set(err.Error())
@@ -320,14 +475,16 @@ func (a *App) restartActiveTerminal() {
 		tab.Term.Set(nil)
 	}
 	useProxy := tab.UseProxy.Peek()
-	env, injected := a.buildTerminalEnv(useProxy)
+	env, injected := a.BuildTerminalEnv(useProxy)
 	dir := tab.Dir.Peek()
 	if dir == "" {
 		dir = a.activeWorkspaceDir()
 	}
 	t, err := terminal.New(terminal.Options{
-		Dir: dir,
-		Env: env,
+		Dir:    dir,
+		Env:    env,
+		Font:   a.currentTerminalFont(),
+		OnZoom: a.handleTerminalZoom,
 	})
 	if err != nil {
 		tab.Err.Set(err.Error())
@@ -474,6 +631,30 @@ func (a *App) terminalView() {
 				Tooltip("仅重启当前选中的终端标签页").
 				Style(stRowBtn).
 				OnClick(a.restartActiveTerminal)
+
+			// Live terminal font size zoom & font settings quick controls.
+			ui.Row().Style(s.Gap(3), s.Align(s.Center)).Children(func() {
+				ui.Button("A-").
+					Tooltip("减小终端字号（也支持 Ctrl+滚轮 或 Ctrl+-）").
+					Style(stRowBtn, s.Padding(3, 7)).
+					OnClick(func() { a.AdjustTerminalFontSize(-1) })
+				ui.Button(func() string {
+					return fmt.Sprintf("%.0fpx", clampTermFontSize(a.setTermFontSize.Get()))
+				}).
+					Tooltip(func() string {
+						return fmt.Sprintf("当前字体: %s（点击恢复默认 13px）", terminalFontLabel(a.setTermFont.Get()))
+					}).
+					Style(stRowBtn, s.Padding(3, 7)).
+					OnClick(func() { a.SetTerminalFontSize(defaultTerminalFontSize) })
+				ui.Button("A+").
+					Tooltip("增大终端字号（也支持 Ctrl+滚轮 或 Ctrl++）").
+					Style(stRowBtn, s.Padding(3, 7)).
+					OnClick(func() { a.AdjustTerminalFontSize(1) })
+				ui.Button("字体").
+					Tooltip("前往设置切换终端字体与字号").
+					Style(stGhostBtn).
+					OnClick(func() { a.activeNav.Set(NavSettings) })
+			})
 		})
 
 		// Multi-Terminal Tab Strip (each tab owns an independent workspace dir & proxy state).
@@ -534,7 +715,12 @@ func (a *App) terminalView() {
 							s.TextColor(s.Palette.Text),
 							s.When(func() bool { return a.activeTermID.Get() == t.ID }, s.FontWeight(s.Semibold)),
 						).
-						OnClick(func() { a.activeTermID.Set(t.ID) })
+						OnClick(func() {
+							a.activeTermID.Set(t.ID)
+							if t.viewEl.Valid() {
+								t.viewEl.Focus()
+							}
+						})
 
 					ui.Button("×").
 						Tooltip("关闭此终端标签页").
@@ -824,7 +1010,11 @@ func (a *App) terminalView() {
 						if term == nil {
 							return
 						}
-						terminal.View(term).Style(s.Width(s.Fill), s.Grow(1)).Focus()
+						el := terminal.View(term).Style(s.Width(s.Fill), s.Grow(1))
+						t.viewEl = el
+						if a.activeTermID.Peek() == t.ID {
+							el.Focus()
+						}
 					})
 				})
 			})

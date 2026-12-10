@@ -402,6 +402,7 @@ func (t *runCommandTool) Execute(ctx context.Context, args json.RawMessage) Tool
 		cmd = exec.CommandContext(runCtx, "sh", "-c", in.Command)
 	}
 	cmd.Dir = t.ws()
+	hideWindowIfWindows(cmd)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf

@@ -681,3 +681,149 @@ func TestStudioGenerateAndLLMModelsMock(t *testing.T) {
 		t.Fatalf("AppendHistory: len=%d err=%v", len(hist), err)
 	}
 }
+
+func envMap(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func TestTerminalEnvNoForcedLLMInjectionAndAgyGuard(t *testing.T) {
+	home := t.TempDir()
+	fakeUserHome := t.TempDir()
+
+	cfg := config.DefaultConfig()
+	cfg.BaseURL = "https://api.example-relay.test/v1"
+	cfg.APIKey = "sk-test-relay-key"
+	// Default: TerminalInjectLLM == false
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+	app.SetCLIUserHome(fakeUserHome)
+
+	env, _ := app.BuildTerminalEnv(false)
+	m := envMap(env)
+	if m["AGY_CLI_DISABLE_AUTO_UPDATE"] != "1" {
+		t.Fatalf("expected AGY_CLI_DISABLE_AUTO_UPDATE=1 to prevent agy background console stealing focus, got %q", m["AGY_CLI_DISABLE_AUTO_UPDATE"])
+	}
+	for _, forbidden := range []string{"OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"} {
+		if _, exists := m[forbidden]; exists {
+			t.Fatalf("expected %s NOT to be injected by default, got env=%v", forbidden, env)
+		}
+	}
+
+	// Enable TerminalInjectLLM while local Claude OAuth credentials exist: OPENAI_* injected, ANTHROPIC_* still skipped.
+	claudeDir := filepath.Join(fakeUserHome, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"max-oauth"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TerminalInjectLLM = true
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	app2, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New (inject enabled + oauth): %v", err)
+	}
+	defer app2.Close()
+	app2.SetCLIUserHome(fakeUserHome)
+	env2, _ := app2.BuildTerminalEnv(false)
+	m2 := envMap(env2)
+	if m2["OPENAI_API_KEY"] != "sk-test-relay-key" || m2["OPENAI_BASE_URL"] != "https://api.example-relay.test/v1" {
+		t.Fatalf("expected OPENAI_* injected when opt-in enabled, got %v", m2)
+	}
+	if _, exists := m2["ANTHROPIC_AUTH_TOKEN"]; exists {
+		t.Fatalf("expected ANTHROPIC_AUTH_TOKEN skipped when ~/.claude/.credentials.json exists")
+	}
+	if _, exists := m2["ANTHROPIC_BASE_URL"]; exists {
+		t.Fatalf("expected ANTHROPIC_BASE_URL skipped when ~/.claude/.credentials.json exists")
+	}
+
+	// Remove .credentials.json: opt-in injects both OPENAI_* and ANTHROPIC_*.
+	_ = os.Remove(filepath.Join(claudeDir, ".credentials.json"))
+	env3, _ := app2.BuildTerminalEnv(false)
+	m3 := envMap(env3)
+	if m3["ANTHROPIC_AUTH_TOKEN"] != "sk-test-relay-key" || m3["ANTHROPIC_BASE_URL"] != "https://api.example-relay.test" {
+		t.Fatalf("expected ANTHROPIC_* injected when opt-in enabled and no local Claude OAuth, got %v", m3)
+	}
+}
+
+func TestTerminalFontAndSizeCustomization(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	tt := ui.NewTester(app.View, 1220, 780)
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("A-") || !tt.HasText("13px") || !tt.HasText("A+") || !tt.HasText("字体") {
+		t.Fatalf("expected terminal font zoom controls in toolbar, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("A+"); err != nil {
+		t.Fatalf("click A+: %v", err)
+	}
+	if !tt.HasText("14px") {
+		t.Fatalf("expected terminal size updated to 14px after clicking A+, texts=%q", tt.Texts())
+	}
+
+	app.SetTerminalFont("JetBrains Mono, Consolas, monospace")
+	app.SetTerminalFontSize(16)
+	app.AdjustTerminalFontSize(2)
+	reloaded, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if reloaded.TerminalFont != "JetBrains Mono, Consolas, monospace" || reloaded.TerminalFontSize != 18 {
+		t.Fatalf("expected persisted terminal font & size 18, got font=%q size=%v", reloaded.TerminalFont, reloaded.TerminalFontSize)
+	}
+
+	// Verify clamping and reset.
+	app.SetTerminalFontSize(99)
+	reloaded, _ = config.Load(home)
+	if reloaded.TerminalFontSize != 28 {
+		t.Fatalf("expected clamped max font size 28, got %v", reloaded.TerminalFontSize)
+	}
+	app.ResetTerminalFont()
+	reloaded, _ = config.Load(home)
+	if reloaded.TerminalFont != "" || reloaded.TerminalFontSize != 13 {
+		t.Fatalf("expected reset terminal font & 13px, got font=%q size=%v", reloaded.TerminalFont, reloaded.TerminalFontSize)
+	}
+
+	// Verify settings page renders terminal font customization section.
+	if err := tt.Click("大模型与主题设置"); err != nil {
+		t.Fatalf("click 大模型与主题设置: %v", err)
+	}
+	if !tt.HasText("终端字体与字号") || !tt.HasText("Cascadia Mono") || !tt.HasText("JetBrains Mono") {
+		t.Fatalf("expected terminal font settings card in settings view, texts=%q", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
