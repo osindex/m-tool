@@ -30,6 +30,25 @@ func AllTools() []ToolID {
 	return []ToolID{ToolCodex, ToolAgy, ToolClaude, ToolEgo}
 }
 
+// LaunchArgs returns the CLI arguments to pass when launching id.
+// When autoApprove is true, returns each tool's highest-permission / skip-confirmation flag
+// so the user is not prompted on every tool call or file edit.
+func LaunchArgs(id ToolID, autoApprove bool) []string {
+	if !autoApprove {
+		return nil
+	}
+	switch id {
+	case ToolCodex:
+		return []string{"--dangerously-bypass-approvals-and-sandbox"}
+	case ToolAgy:
+		return []string{"--dangerously-skip-permissions"}
+	case ToolClaude:
+		return []string{"--dangerously-skip-permissions"}
+	default:
+		return nil
+	}
+}
+
 // EgoDownloadURL is the official Ego Lite desktop browser download page.
 const EgoDownloadURL = "https://lite.ego.app/"
 

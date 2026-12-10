@@ -48,3 +48,18 @@ func TestDetectAgyInGeminiBin(t *testing.T) {
 		t.Logf("host detect %s: installed=%v path=%q configured=%v", live.ID, live.Installed, live.BinaryPath, live.Configured)
 	}
 }
+
+func TestLaunchArgsAutoApprove(t *testing.T) {
+	if got := LaunchArgs(ToolCodex, false); len(got) != 0 {
+		t.Fatalf("expected no args when autoApprove=false, got %v", got)
+	}
+	if got := LaunchArgs(ToolCodex, true); len(got) != 1 || got[0] != "--dangerously-bypass-approvals-and-sandbox" {
+		t.Fatalf("unexpected codex auto-approve args: %v", got)
+	}
+	if got := LaunchArgs(ToolAgy, true); len(got) != 1 || got[0] != "--dangerously-skip-permissions" {
+		t.Fatalf("unexpected agy auto-approve args: %v", got)
+	}
+	if got := LaunchArgs(ToolClaude, true); len(got) != 1 || got[0] != "--dangerously-skip-permissions" {
+		t.Fatalf("unexpected claude auto-approve args: %v", got)
+	}
+}

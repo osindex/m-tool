@@ -97,10 +97,11 @@ type App struct {
 	termUseProxy *ui.Signal[bool] // default proxy mode for newly created terminal tabs
 
 	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
-	cliStatuses   *ui.Signal[[]clitools.ToolStatus]
-	cliInstalling *ui.Signal[string]
-	cliLogs       *ui.Signal[[]string]
-	cliUserHome   string
+	cliStatuses    *ui.Signal[[]clitools.ToolStatus]
+	cliInstalling  *ui.Signal[string]
+	cliLogs        *ui.Signal[[]string]
+	cliAutoApprove *ui.Signal[bool]
+	cliUserHome    string
 
 	// Developer Toolchain & Mirror Acceleration signals
 	devTab        *ui.Signal[int]
@@ -273,6 +274,7 @@ func New(homeDir string) (*App, error) {
 		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
 		cliInstalling:     ui.NewSignal(""),
 		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
+		cliAutoApprove:    ui.NewSignal(cfg.CLIAutoApprove),
 		devTab:            ui.NewSignal(0),
 		devTools:          ui.NewSignalFunc([]devtools.ToolStatus(nil), nil),
 		devMirrors:        ui.NewSignalFunc([]devtools.MirrorStatus(nil), nil),
@@ -569,6 +571,17 @@ func (a *App) View() {
 		}
 		a.cfgMu.Lock()
 		a.cfg.TerminalUseProxy = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Persist CLI highest-permission / auto-approve toggle.
+	ui.Watch(a.cliAutoApprove.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.CLIAutoApprove = on
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})

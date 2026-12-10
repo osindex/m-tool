@@ -39,6 +39,7 @@ type Config struct {
 	RemoteDNS        string   `json:"remote_dns"`
 	AutoStartOnDrop  bool     `json:"auto_start_on_drop"`
 	TerminalUseProxy bool     `json:"terminal_use_proxy"`
+	CLIAutoApprove   bool     `json:"cli_auto_approve"`
 	ProxyDirs        []string `json:"proxy_dirs,omitempty"`
 	ImportedFiles    []string `json:"imported_files,omitempty"`
 	LastNodeID       string   `json:"last_node_id,omitempty"`

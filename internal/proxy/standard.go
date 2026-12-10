@@ -15,17 +15,24 @@ import (
 )
 
 // Node represents a selectable proxy server using open standard protocols
-// (Shadowsocks SIP002/legacy, SOCKS5, HTTP/HTTPS) or metadata supplied by an external plugin.
+// (VLESS, Shadowsocks SIP002/legacy, SOCKS5, HTTP/HTTPS) or metadata supplied by an external plugin.
 type Node struct {
-	Name     string `json:"name"`
-	Region   string `json:"region,omitempty"`
-	ISP      string `json:"isp,omitempty"`
-	Protocol string `json:"protocol"` // "ss", "socks5", "http", "https", or plugin label
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Method   string `json:"method,omitempty"`
-	Password string `json:"password,omitempty"`
-	Username string `json:"username,omitempty"`
+	Name          string `json:"name"`
+	Region        string `json:"region,omitempty"`
+	ISP           string `json:"isp,omitempty"`
+	Protocol      string `json:"protocol"` // "vless", "ss", "socks5", "http", "https", or plugin label
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	Method        string `json:"method,omitempty"`
+	Password      string `json:"password,omitempty"`
+	Username      string `json:"username,omitempty"`
+	UUID          string `json:"uuid,omitempty"`
+	Security      string `json:"security,omitempty"`       // "none" | "tls"
+	SNI           string `json:"sni,omitempty"`            // TLS ServerName
+	AllowInsecure bool   `json:"allow_insecure,omitempty"` // skip TLS cert verify when requested
+	Network       string `json:"network,omitempty"`        // "tcp" | "ws"
+	WSPath        string `json:"ws_path,omitempty"`
+	WSHost        string `json:"ws_host,omitempty"`
 }
 
 // Addr returns host:port formatted for dialing.
@@ -45,7 +52,7 @@ func (n Node) ProtocolBadge() string {
 // IsStandardProtocol reports whether protocol is natively handled by MCore's built-in engine.
 func IsStandardProtocol(proto string) bool {
 	switch strings.ToLower(strings.TrimSpace(proto)) {
-	case "ss", "shadowsocks", "socks5", "socks", "http", "https":
+	case "vless", "ss", "shadowsocks", "socks5", "socks", "http", "https":
 		return true
 	default:
 		return false
@@ -55,6 +62,8 @@ func IsStandardProtocol(proto string) bool {
 // NormalizeStandardProtocol canonicalizes built-in protocol names.
 func NormalizeStandardProtocol(proto string) string {
 	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "vless":
+		return "vless"
 	case "ss", "shadowsocks":
 		return "ss"
 	case "socks5", "socks":
@@ -143,12 +152,12 @@ func parseStandardURIList(text string) ([]Node, error) {
 		nodes = append(nodes, n)
 	}
 	if len(nodes) == 0 {
-		return nil, fmt.Errorf("未识别到标准代理 URI（支持 ss://、socks5://、http://、https://）")
+		return nil, fmt.Errorf("未识别到标准代理 URI（支持 vless://、ss://、socks5://、http://、https://）")
 	}
 	return nodes, nil
 }
 
-// ParseStandardURI parses a single ss://, socks5://, http://, or https:// URI.
+// ParseStandardURI parses a single vless://, ss://, socks5://, http://, or https:// URI.
 func ParseStandardURI(raw string) (Node, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -156,6 +165,8 @@ func ParseStandardURI(raw string) (Node, error) {
 	}
 	lower := strings.ToLower(raw)
 	switch {
+	case strings.HasPrefix(lower, "vless://"):
+		return parseVLESSURI(raw)
 	case strings.HasPrefix(lower, "ss://"):
 		return parseShadowsocksURI(raw)
 	case strings.HasPrefix(lower, "socks5://"), strings.HasPrefix(lower, "socks://"),
@@ -163,6 +174,122 @@ func ParseStandardURI(raw string) (Node, error) {
 		return parseURLProxyURI(raw)
 	default:
 		return Node{}, fmt.Errorf("不支持的协议前缀")
+	}
+}
+
+// parseVLESSURI parses standard XTLS VLESS URI:
+// vless://<uuid>@<host>:<port>?security=tls|none&sni=<sni>&type=tcp|ws&path=<path>&host=<wsHost>&allowInsecure=0|1#<name>
+func parseVLESSURI(raw string) (Node, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return Node{}, fmt.Errorf("无效的 VLESS URI: %w", err)
+	}
+	if u.User == nil {
+		return Node{}, fmt.Errorf("VLESS URI 缺少 UUID")
+	}
+	uuidStr := strings.TrimSpace(u.User.Username())
+	if _, err := ParseUUIDBytes(uuidStr); err != nil {
+		return Node{}, err
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return Node{}, fmt.Errorf("VLESS URI 缺少服务器地址")
+	}
+	port := 443
+	if ps := u.Port(); ps != "" {
+		p, perr := strconv.Atoi(ps)
+		if perr != nil || p <= 0 || p > 65535 {
+			return Node{}, fmt.Errorf("无效端口 %q", ps)
+		}
+		port = p
+	}
+
+	q := u.Query()
+	sec := strings.ToLower(strings.TrimSpace(q.Get("security")))
+	if sec == "" {
+		if port == 443 {
+			sec = "tls"
+		} else {
+			sec = "none"
+		}
+	}
+	if sec != "none" && sec != "tls" {
+		return Node{}, fmt.Errorf("内置 VLESS 仅支持标准 tcp/ws + none/tls（当前 security=%q，复杂传输请用外部插件）", sec)
+	}
+	netType := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	if netType == "" {
+		netType = "tcp"
+	}
+	if netType != "tcp" && netType != "ws" {
+		return Node{}, fmt.Errorf("内置 VLESS 暂仅支持 type=tcp|ws（当前 type=%q）", netType)
+	}
+	sni := strings.TrimSpace(q.Get("sni"))
+	if sni == "" {
+		sni = strings.TrimSpace(q.Get("peer"))
+	}
+	wsPath := strings.TrimSpace(q.Get("path"))
+	wsHost := strings.TrimSpace(q.Get("host"))
+	allowInsecure := strings.EqualFold(q.Get("allowInsecure"), "1") ||
+		strings.EqualFold(q.Get("allowInsecure"), "true") ||
+		strings.EqualFold(q.Get("insecure"), "1")
+
+	name := strings.TrimSpace(u.Fragment)
+	if name != "" {
+		if unesc, uerr := url.QueryUnescape(name); uerr == nil {
+			name = strings.TrimSpace(unesc)
+		}
+	}
+	if name == "" {
+		name = fmt.Sprintf("VLESS-%s:%d", host, port)
+	}
+	methodLabel := netType
+	if sec == "tls" {
+		methodLabel += "+tls"
+	}
+	return Node{
+		Name:          name,
+		Protocol:      "vless",
+		Host:          host,
+		Port:          port,
+		Method:        methodLabel,
+		UUID:          uuidStr,
+		Security:      sec,
+		SNI:           sni,
+		AllowInsecure: allowInsecure,
+		Network:       netType,
+		WSPath:        wsPath,
+		WSHost:        wsHost,
+	}, nil
+}
+
+// ParseUUIDBytes parses a canonical 32-hex-digit (with or without hyphens) UUID into 16 bytes.
+func ParseUUIDBytes(s string) ([16]byte, error) {
+	var out [16]byte
+	clean := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(clean) != 32 {
+		return out, fmt.Errorf("无效 UUID %q", s)
+	}
+	for i := 0; i < 16; i++ {
+		hi, ok1 := fromHexNibble(clean[i*2])
+		lo, ok2 := fromHexNibble(clean[i*2+1])
+		if !ok1 || !ok2 {
+			return out, fmt.Errorf("无效 UUID %q", s)
+		}
+		out[i] = (hi << 4) | lo
+	}
+	return out, nil
+}
+
+func fromHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
 	}
 }
 
@@ -296,18 +423,28 @@ func parseURLProxyURI(raw string) (Node, error) {
 }
 
 type jsonNodeItem struct {
-	Name     string `json:"name"`
-	Region   string `json:"region"`
-	ISP      string `json:"isp"`
-	Protocol string `json:"protocol"`
-	Type     string `json:"type"`
-	Host     string `json:"host"`
-	Server   string `json:"server"`
-	Port     int    `json:"port"`
-	Method   string `json:"method"`
-	Cipher   string `json:"cipher"`
-	Password string `json:"password"`
-	Username string `json:"username"`
+	Name          string `json:"name"`
+	Region        string `json:"region"`
+	ISP           string `json:"isp"`
+	Protocol      string `json:"protocol"`
+	Type          string `json:"type"`
+	Host          string `json:"host"`
+	Server        string `json:"server"`
+	Port          int    `json:"port"`
+	Method        string `json:"method"`
+	Cipher        string `json:"cipher"`
+	Password      string `json:"password"`
+	Username      string `json:"username"`
+	UUID          string `json:"uuid"`
+	Security      string `json:"security"`
+	TLS           bool   `json:"tls"`
+	SNI           string `json:"sni"`
+	ServerName    string `json:"servername"`
+	SkipCert      bool   `json:"skip-cert-verify"`
+	AllowInsecure bool   `json:"allow_insecure"`
+	Network       string `json:"network"`
+	WSPath        string `json:"ws_path"`
+	WSHost        string `json:"ws_host"`
 }
 
 func parseStandardJSON(raw []byte) ([]Node, error) {
@@ -394,25 +531,64 @@ func validateStandardItems(items []jsonNodeItem) ([]Node, error) {
 		if proto == "ss" && !IsSupportedStandardCipher(method) {
 			continue
 		}
+		sec := strings.ToLower(strings.TrimSpace(it.Security))
+		if sec == "" && it.TLS {
+			sec = "tls"
+		}
+		netType := strings.ToLower(strings.TrimSpace(it.Network))
+		if proto == "vless" {
+			if _, uerr := ParseUUIDBytes(it.UUID); uerr != nil {
+				continue
+			}
+			if sec == "" {
+				sec = "none"
+			}
+			if sec != "none" && sec != "tls" {
+				continue
+			}
+			if netType == "" {
+				netType = "tcp"
+			}
+			if netType != "tcp" && netType != "ws" {
+				continue
+			}
+			if method == "" {
+				method = netType
+				if sec == "tls" {
+					method += "+tls"
+				}
+			}
+		}
+		sni := strings.TrimSpace(it.SNI)
+		if sni == "" {
+			sni = strings.TrimSpace(it.ServerName)
+		}
 		name := strings.TrimSpace(it.Name)
 		if name == "" {
 			name = fmt.Sprintf("%s-%s:%d", strings.ToUpper(proto), host, it.Port)
 		}
 		name = ensureUniqueNodeName(name, net.JoinHostPort(host, strconv.Itoa(it.Port)), seen)
 		out = append(out, Node{
-			Name:     name,
-			Region:   strings.TrimSpace(it.Region),
-			ISP:      strings.TrimSpace(it.ISP),
-			Protocol: proto,
-			Host:     host,
-			Port:     it.Port,
-			Method:   method,
-			Password: it.Password,
-			Username: it.Username,
+			Name:          name,
+			Region:        strings.TrimSpace(it.Region),
+			ISP:           strings.TrimSpace(it.ISP),
+			Protocol:      proto,
+			Host:          host,
+			Port:          it.Port,
+			Method:        method,
+			Password:      it.Password,
+			Username:      it.Username,
+			UUID:          strings.TrimSpace(it.UUID),
+			Security:      sec,
+			SNI:           sni,
+			AllowInsecure: it.AllowInsecure || it.SkipCert,
+			Network:       netType,
+			WSPath:        strings.TrimSpace(it.WSPath),
+			WSHost:        strings.TrimSpace(it.WSHost),
 		})
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("未找到标准协议节点（支持 ss / socks5 / http / https）")
+		return nil, fmt.Errorf("未找到标准协议节点（支持 vless / ss / socks5 / http / https）")
 	}
 	return out, nil
 }
@@ -550,6 +726,20 @@ func applyYAMLKV(it *jsonNodeItem, kv string) {
 		it.Password = val
 	case "username":
 		it.Username = val
+	case "uuid":
+		it.UUID = val
+	case "tls":
+		it.TLS = strings.EqualFold(val, "true") || val == "1"
+	case "security":
+		it.Security = val
+	case "sni", "servername":
+		it.SNI = val
+	case "skip-cert-verify", "allow_insecure":
+		it.AllowInsecure = strings.EqualFold(val, "true") || val == "1"
+	case "network":
+		it.Network = val
+	case "path":
+		it.WSPath = val
 	}
 }
 

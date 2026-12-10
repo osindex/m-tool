@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ func TestParseStandardURIsAndBase64Sub(t *testing.T) {
 	legacy := base64.StdEncoding.EncodeToString([]byte("aes-128-cfb:pass123@10.0.0.2:8388"))
 	raw := strings.Join([]string{
 		"# comment",
+		"vless://11111111-2222-3333-4444-555555555555@10.0.0.9:443?security=tls&sni=example.com&type=ws&path=%2Fws#TokyoVLESS",
 		"ss://" + sip002User + "@10.0.0.1:443#Tokyo%20AEAD",
 		"ss://" + legacy + "#OsakaLegacy",
 		"socks5://alice:bob@10.0.0.3:1080#SocksNode",
@@ -38,14 +40,138 @@ func TestParseStandardURIsAndBase64Sub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFromFile base64 sub: %v", err)
 	}
-	if len(entries) != 4 {
-		t.Fatalf("expected 4 entries, got %d", len(entries))
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 entries, got %d", len(entries))
 	}
-	if pref.Node.Name != "Tokyo AEAD" || pref.Node.Protocol != "ss" || pref.Node.Method != "aes-256-gcm" {
-		t.Fatalf("unexpected first entry: %+v", pref.Node)
+	if pref.Node.Name != "TokyoVLESS" || pref.Node.Protocol != "vless" || pref.Node.Security != "tls" || pref.Node.Network != "ws" || pref.Node.WSPath != "/ws" {
+		t.Fatalf("unexpected first vless entry: %+v", pref.Node)
 	}
-	if entries[2].Node.Protocol != "socks5" || entries[2].Node.Username != "alice" || entries[2].Node.Password != "bob" {
-		t.Fatalf("unexpected socks5 entry: %+v", entries[2].Node)
+	if entries[1].Node.Name != "Tokyo AEAD" || entries[1].Node.Protocol != "ss" || entries[1].Node.Method != "aes-256-gcm" {
+		t.Fatalf("unexpected ss entry: %+v", entries[1].Node)
+	}
+	if entries[3].Node.Protocol != "socks5" || entries[3].Node.Username != "alice" || entries[3].Node.Password != "bob" {
+		t.Fatalf("unexpected socks5 entry: %+v", entries[3].Node)
+	}
+}
+
+func TestStandardVLESSGatewayEndToEnd(t *testing.T) {
+	const testUUID = "11111111-2222-3333-4444-555555555555"
+	wantUUID, err := ParseUUIDBytes(testUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Local HTTP target server
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello-standard-vless")
+	}))
+	defer target.Close()
+
+	// Minimal standard VLESS v0 TCP upstream server
+	vlessLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vlessLn.Close()
+
+	go func() {
+		for {
+			c, aerr := vlessLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var hdr [18]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+					return
+				}
+				if hdr[0] != 0x00 || string(hdr[1:17]) != string(wantUUID[:]) {
+					return
+				}
+				if hdr[17] > 0 {
+					_, _ = io.CopyN(io.Discard, conn, int64(hdr[17]))
+				}
+				var cmd [4]byte
+				if _, err := io.ReadFull(conn, cmd[:]); err != nil || cmd[0] != 0x01 {
+					return
+				}
+				port := int(binary.BigEndian.Uint16(cmd[1:3]))
+				var host string
+				switch cmd[3] {
+				case 1:
+					var ip [4]byte
+					if _, err := io.ReadFull(conn, ip[:]); err != nil {
+						return
+					}
+					host = net.IP(ip[:]).String()
+				case 2:
+					var l [1]byte
+					if _, err := io.ReadFull(conn, l[:]); err != nil {
+						return
+					}
+					b := make([]byte, int(l[0]))
+					if _, err := io.ReadFull(conn, b); err != nil {
+						return
+					}
+					host = string(b)
+				case 3:
+					var ip [16]byte
+					if _, err := io.ReadFull(conn, ip[:]); err != nil {
+						return
+					}
+					host = net.IP(ip[:]).String()
+				default:
+					return
+				}
+				up, derr := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), 3*time.Second)
+				if derr != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = conn.Write([]byte{0x00, 0x00})
+				go func() { _, _ = io.Copy(up, conn) }()
+				_, _ = io.Copy(conn, up)
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(vlessLn.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+
+	home := t.TempDir()
+	mgr := NewManager(home, nil, nil)
+	defer mgr.Close()
+
+	node, err := ParseStandardURI(fmt.Sprintf("vless://%s@%s:%d?security=none&type=tcp#LocalVLESS", testUUID, host, port))
+	if err != nil {
+		t.Fatalf("ParseStandardURI vless: %v", err)
+	}
+	entry := Entry{ID: "test-vless", SourceName: "test", SourceKind: "uri", Node: node}
+
+	if err := mgr.Start(entry, StartOptions{
+		Mode:        ModeLocal,
+		SOCKSListen: "127.0.0.1:0",
+		HTTPListen:  "127.0.0.1:0",
+		PACListen:   "127.0.0.1:0",
+	}); err != nil {
+		t.Fatalf("mgr.Start vless: %v", err)
+	}
+	snap := mgr.Snapshot()
+	proxyURL, _ := url.Parse("http://" + snap.HTTPAddr)
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("HTTP GET via VLESS gateway failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "hello-standard-vless" {
+		t.Fatalf("unexpected VLESS response body: %q", string(body))
 	}
 }
 

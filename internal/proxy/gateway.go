@@ -319,6 +319,13 @@ func DialStandard(ctx context.Context, node Node, targetAddr string, timeout tim
 			return nil, herr
 		}
 		return conn, nil
+	case "vless":
+		conn, herr := handshakeUpstreamVLESS(ctx, rawConn, node, targetAddr, timeout)
+		if herr != nil {
+			_ = rawConn.Close()
+			return nil, herr
+		}
+		return conn, nil
 	default:
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("内置引擎不支持协议 %q（可通过外部插件扩展）", node.Protocol)

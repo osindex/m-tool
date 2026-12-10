@@ -706,6 +706,31 @@ func (a *App) terminalView() {
 			})
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Button(func() string {
+					if a.cliAutoApprove.Get() {
+						return "⚡ 最高权限已开"
+					}
+					return "标准权限启动"
+				}).
+					Tooltip("开启后，启动 codex / agy / claude 时自动附加免确认最高权限参数（不再每次弹窗询问）").
+					Style(
+						stPillBtn,
+						s.When(func() bool { return a.cliAutoApprove.Get() },
+							s.Background(s.Palette.Warning),
+							s.BorderColor(s.Palette.Warning),
+							s.TextColor(s.Palette.InverseText),
+							s.FontWeight(s.Semibold),
+						),
+					).
+					OnClick(func() {
+						next := !a.cliAutoApprove.Peek()
+						a.cliAutoApprove.Set(next)
+						if next {
+							a.toast("已开启 CLI 最高权限启动（codex / agy / claude 免确认）")
+						} else {
+							a.toast("已切回 CLI 标准权限启动")
+						}
+					})
 				ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
 					ui.PrimaryButton(func() string {
 						if a.cliInstalling.Get() != "" {

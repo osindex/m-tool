@@ -261,7 +261,26 @@ func (a *App) settingsView() {
 							ui.Text("AI 终端与浏览器工具一键安装与配置（codex / agy / claude / ego-lite）").Style(stSectionH)
 							ui.Text("自动检测本地安装状态；安装时如本地代理已开启会自动走代理加速，并同步上方 API 配置与 ego-browser Skill").Style(stMuted)
 						})
-						ui.Row().Style(s.Gap(6)).Children(func() {
+						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+							ui.Button(func() string {
+								if a.cliAutoApprove.Get() {
+									return "⚡ 最高权限启动: 开"
+								}
+								return "最高权限启动: 关"
+							}).
+								Tooltip("开启后启动 codex / agy / claude 自动跳过权限确认（codex --dangerously-bypass-approvals-and-sandbox / agy & claude --dangerously-skip-permissions）").
+								Style(
+									stPillBtn,
+									s.When(func() bool { return a.cliAutoApprove.Get() },
+										s.Background(s.Palette.Warning),
+										s.BorderColor(s.Palette.Warning),
+										s.TextColor(s.Palette.InverseText),
+										s.FontWeight(s.Semibold),
+									),
+								).
+								OnClick(func() {
+									a.cliAutoApprove.Set(!a.cliAutoApprove.Peek())
+								})
 							ui.Button("重新检测").Style(stGhostBtn).OnClick(func() {
 								a.refreshCLITools()
 								a.toast("正在重新检测本地 CLI 工具…")

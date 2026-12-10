@@ -223,7 +223,7 @@ func (a *App) pickProxyFiles() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:   a.Window,
-			Title:    "选择代理文件（ss:// / socks5:// / http:// / JSON / YAML 或插件格式）",
+			Title:    "选择代理文件（vless:// / ss:// / socks5:// / http:// / JSON / YAML 或插件格式）",
 			Multiple: true,
 		})
 		if err != nil || len(paths) == 0 {
@@ -387,7 +387,7 @@ func (a *App) proxyView() {
 		Children(func() {
 			a.topBar("代理工作台", func() {
 				ui.Button("+ 导入文件").
-					Tooltip("导入标准 ss:// / socks5:// / http:// 列表、JSON、YAML 或插件支持格式（也可直接拖入窗口）").
+					Tooltip("导入标准 vless:// / ss:// / socks5:// / http:// 列表、JSON、YAML 或插件支持格式（也可直接拖入窗口）").
 					Style(s.Padding(4, 10), s.Radius(7), s.FontSize(12)).
 					OnClick(a.pickProxyFiles)
 				ui.Button("+ 添加目录").
@@ -431,9 +431,9 @@ func (a *App) proxyView() {
 					ui.Box().Style(stDropOverlay).Children(func() {
 						ui.Text(func() string {
 							if a.proxyAutoStart.Get() {
-								return "松开鼠标导入代理文件（ss:// / socks5:// / http:// / JSON / YAML / 插件格式）并立即启动代理"
+								return "松开鼠标导入代理文件（vless:// / ss:// / socks5:// / http:// / JSON / YAML / 插件格式）并立即启动代理"
 							}
-							return "松开鼠标导入代理文件（ss:// / socks5:// / http:// / JSON / YAML / 插件格式）"
+							return "松开鼠标导入代理文件（vless:// / ss:// / socks5:// / http:// / JSON / YAML / 插件格式）"
 						}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
 					})
 				})
@@ -482,7 +482,7 @@ func (a *App) proxyView() {
 									if ent, ok := a.selectedEntry(); ok {
 										return "已选待连节点: " + ent.Node.Name + " (" + ent.SourceName + ")"
 									}
-									return "所有流量直连网络，请选择下方节点或拖入代理文件（ss:// / socks5:// / http:// / JSON / YAML）"
+									return "所有流量直连网络，请选择下方节点或拖入代理文件（vless:// / ss:// / socks5:// / http:// / JSON / YAML）"
 								}).Style(stSectionH, s.NoWrap(true))
 							})
 
@@ -498,7 +498,7 @@ func (a *App) proxyView() {
 								if ent, ok := a.selectedEntry(); ok {
 									return "当前直连未代理  ·  目标节点: " + ent.DisplaySubtitle()
 								}
-								return "内置标准协议（Shadowsocks / SOCKS5 / HTTP / Clash YAML），自定义协议可放入 plugins/ 目录扩展"
+								return "内置标准协议（VLESS / Shadowsocks / SOCKS5 / HTTP / Clash YAML），自定义协议可放入 plugins/ 目录扩展"
 							}).Style(stMuted)
 						})
 
@@ -744,7 +744,7 @@ func (a *App) proxyView() {
 						func() {
 							ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Padding(24)).Children(func() {
 								ui.Text("暂无匹配的代理节点").Style(stSectionH)
-								ui.Text("可拖入 ss:// / socks5:// / http:// 订阅文本、标准 JSON / Clash YAML，或在 plugins/ 安装外部协议插件").Style(stMuted)
+								ui.Text("可拖入 vless:// / ss:// / socks5:// / http:// 订阅文本、标准 JSON / Clash YAML，或在 plugins/ 安装外部协议插件").Style(stMuted)
 								ui.PrimaryButton("导入代理文件").Style(s.Radius(8), s.Padding(6, 16)).OnClick(a.pickProxyFiles)
 							})
 						},
