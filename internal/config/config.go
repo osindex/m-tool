@@ -46,9 +46,9 @@ type Config struct {
 	HTTPListen       string   `json:"http_listen"`
 	PACListen        string   `json:"pac_listen"`
 	RemoteDNS        string   `json:"remote_dns"`
-	AutoStartOnDrop  bool     `json:"auto_start_on_drop"`
-	TerminalUseProxy bool     `json:"terminal_use_proxy"`
-	CLIAutoApprove   bool     `json:"cli_auto_approve"`
+	AutoStartOnDrop  bool         `json:"auto_start_on_drop"`
+	TerminalUseProxy bool         `json:"terminal_use_proxy"`
+	CLIAutoApprove   *bool        `json:"cli_auto_approve,omitempty"`
 	ProxyDirs        []string     `json:"proxy_dirs,omitempty"`
 	ImportedFiles    []string     `json:"imported_files,omitempty"`
 	LastNodeID       string       `json:"last_node_id,omitempty"`
@@ -152,6 +152,7 @@ func DefaultConfig() Config {
 		AutoStartOnDrop:  true,
 		AutoReconnect:    BoolPtr(true),
 		TerminalUseProxy: true,
+		CLIAutoApprove:   BoolPtr(true),
 		UpdateSource:     "osindex/m-tool",
 		WorkspaceDir:     cwd,
 		Theme:            "system",
@@ -231,6 +232,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.AutoReconnect == nil {
 		cfg.AutoReconnect = BoolPtr(true)
+	}
+	if cfg.CLIAutoApprove == nil {
+		cfg.CLIAutoApprove = BoolPtr(true)
 	}
 	return cfg, nil
 }

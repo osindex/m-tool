@@ -310,7 +310,7 @@ func New(homeDir string) (*App, error) {
 		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
 		cliInstalling:     ui.NewSignal(""),
 		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
-		cliAutoApprove:    ui.NewSignal(cfg.CLIAutoApprove),
+		cliAutoApprove:    ui.NewSignal(config.BoolOr(cfg.CLIAutoApprove, true)),
 		devTab:            ui.NewSignal(0),
 		devTools:          ui.NewSignalFunc([]devtools.ToolStatus(nil), nil),
 		devMirrors:        ui.NewSignalFunc([]devtools.MirrorStatus(nil), nil),
@@ -652,7 +652,7 @@ func (a *App) View() {
 			return
 		}
 		a.cfgMu.Lock()
-		a.cfg.CLIAutoApprove = on
+		a.cfg.CLIAutoApprove = config.BoolPtr(on)
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})
