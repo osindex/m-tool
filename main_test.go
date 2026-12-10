@@ -519,13 +519,37 @@ func TestDragDropProxyFileAutoStartsGateway(t *testing.T) {
 			if _, statErr := os.Stat(filepath.Join(home, "proxies", "港服自选.txt")); statErr != nil {
 				t.Fatalf("expected dropped txt to be persisted in proxies dir: %v", statErr)
 			}
-			// Stop cleanly
-			if err := app.ProxyManager().Stop(); err != nil {
-				t.Fatalf("Stop: %v", err)
+			// Verify RecentNodes & LastConnected persisted for auto-reconnect across restarts!
+			saved, loadErr := config.Load(home)
+			if loadErr != nil || !saved.LastConnected || len(saved.RecentNodes) == 0 || saved.RecentNodes[0].Name != "香港专线01" {
+				t.Fatalf("expected persisted recent node & LastConnected, got cfg=%+v err=%v", saved, loadErr)
 			}
-			tt.Advance(20 * time.Millisecond)
-			if app.ProxyManager().Snapshot().Running {
-				t.Fatalf("expected proxy stopped")
+
+			// Simulate app exit (Close preserves LastConnected) and fresh relaunch auto-reconnect.
+			app.Close()
+			app2, err2 := uiapp.New(home)
+			if err2 != nil {
+				t.Fatalf("uiapp.New restart: %v", err2)
+			}
+			defer app2.Close()
+			if !app2.ReconnectLastProxy() {
+				t.Fatalf("expected ReconnectLastProxy to trigger on relaunch")
+			}
+			reDeadline := time.Now().Add(5 * time.Second)
+			reconnected := false
+			for time.Now().Before(reDeadline) {
+				s2 := app2.ProxyManager().Snapshot()
+				if s2.Running && s2.ActiveEntry != nil && s2.ActiveEntry.Node.Name == "香港专线01" {
+					reconnected = true
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if !reconnected {
+				t.Fatalf("expected app2 to auto-reconnect 香港专线01, snap=%+v", app2.ProxyManager().Snapshot())
+			}
+			if err := app2.ProxyManager().Stop(); err != nil {
+				t.Fatalf("Stop app2: %v", err)
 			}
 			return
 		}

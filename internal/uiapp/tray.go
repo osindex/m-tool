@@ -198,7 +198,22 @@ func (a *App) RefreshTray() {
 		}
 	}
 
-	menu := mygo.NewMenu([]*mygo.MenuItem{
+	var recentSub []*mygo.MenuItem
+	for _, item := range a.proxyRecentNodes.Peek() {
+		rec := item
+		isCur := snap.Running && snap.ActiveEntry != nil && snap.ActiveEntry.ID == rec.ID
+		recentSub = append(recentSub, &mygo.MenuItem{
+			ID:      "recent-" + rec.ID,
+			Label:   rec.Name,
+			Type:    mygo.MenuItemRadio,
+			Checked: isCur,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				a.post(func() { a.connectRecentNode(rec) })
+			},
+		})
+	}
+
+	items := []*mygo.MenuItem{
 		{
 			ID:    "toggle-window",
 			Label: showLabel,
@@ -222,15 +237,26 @@ func (a *App) RefreshTray() {
 				modeItem(proxy.ModeLocal, "仅本地端口"),
 			},
 		},
-		{Type: mygo.MenuItemSeparator},
-		{
+	}
+	if len(recentSub) > 0 {
+		items = append(items, &mygo.MenuItem{
+			ID:      "recent-nodes",
+			Label:   "最近连接",
+			Submenu: recentSub,
+		})
+	}
+	items = append(items,
+		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
+		&mygo.MenuItem{
 			ID:    "quit-mcore",
 			Label: "彻底退出 MCore",
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				a.QuitApp()
 			},
 		},
-	})
+	)
+
+	menu := mygo.NewMenu(items)
 	t.SetMenu(menu)
 }
 

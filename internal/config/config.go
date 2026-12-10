@@ -18,6 +18,15 @@ const (
 	ProviderCustom     ProviderPreset = "custom"
 )
 
+// RecentNode records one recently connected proxy entry for quick reconnect across restarts.
+type RecentNode struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	SourceName string `json:"source_name,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	UsedAt     string `json:"used_at,omitempty"`
+}
+
 // Config holds persisted MCore configuration (no account login required).
 type Config struct {
 	// LLM & Image Studio settings.
@@ -40,9 +49,12 @@ type Config struct {
 	AutoStartOnDrop  bool     `json:"auto_start_on_drop"`
 	TerminalUseProxy bool     `json:"terminal_use_proxy"`
 	CLIAutoApprove   bool     `json:"cli_auto_approve"`
-	ProxyDirs        []string `json:"proxy_dirs,omitempty"`
-	ImportedFiles    []string `json:"imported_files,omitempty"`
-	LastNodeID       string   `json:"last_node_id,omitempty"`
+	ProxyDirs        []string     `json:"proxy_dirs,omitempty"`
+	ImportedFiles    []string     `json:"imported_files,omitempty"`
+	LastNodeID       string       `json:"last_node_id,omitempty"`
+	LastConnected    bool         `json:"last_connected,omitempty"`
+	AutoReconnect    *bool        `json:"auto_reconnect,omitempty"`
+	RecentNodes      []RecentNode `json:"recent_nodes,omitempty"`
 
 	// LAN Share & Chat settings.
 	LanDeviceName  string            `json:"lan_device_name,omitempty"`
@@ -137,6 +149,7 @@ func DefaultConfig() Config {
 		PACListen:        "127.0.0.1:10810",
 		RemoteDNS:        "1.1.1.1:53",
 		AutoStartOnDrop:  true,
+		AutoReconnect:    BoolPtr(true),
 		TerminalUseProxy: true,
 		UpdateSource:     "osindex/m-tool",
 		WorkspaceDir:     cwd,
@@ -214,6 +227,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.CloseToTray == nil {
 		cfg.CloseToTray = BoolPtr(true)
+	}
+	if cfg.AutoReconnect == nil {
+		cfg.AutoReconnect = BoolPtr(true)
 	}
 	return cfg, nil
 }

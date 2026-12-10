@@ -78,14 +78,16 @@ type App struct {
 	sidebarWidth *ui.Signal[float32]
 
 	// Proxy Workbench signals
-	proxyCatalog      *ui.Signal[proxy.Catalog]
-	proxySourceFilter *ui.Signal[string] // "" means all sources
-	proxySearch       *ui.Signal[string]
-	selectedNodeID    *ui.Signal[string]
-	proxySnap         *ui.Signal[proxy.Snapshot]
-	proxyMode         *ui.Signal[string]
-	proxyAutoStart    *ui.Signal[bool]
-	proxyDragOver     *ui.Signal[bool]
+	proxyCatalog       *ui.Signal[proxy.Catalog]
+	proxySourceFilter  *ui.Signal[string] // "" means all sources
+	proxySearch        *ui.Signal[string]
+	selectedNodeID     *ui.Signal[string]
+	proxySnap          *ui.Signal[proxy.Snapshot]
+	proxyMode          *ui.Signal[string]
+	proxyAutoStart     *ui.Signal[bool]
+	proxyAutoReconnect *ui.Signal[bool]
+	proxyRecentNodes   *ui.Signal[[]config.RecentNode]
+	proxyDragOver      *ui.Signal[bool]
 	proxyLatencies    *ui.Signal[map[string]ProbeResult]
 	proxyLogs         *ui.Signal[[]string]
 	proxyShowLogs     *ui.Signal[bool]
@@ -285,9 +287,11 @@ func New(homeDir string) (*App, error) {
 		proxySearch:       ui.NewSignal(""),
 		selectedNodeID:    ui.NewSignal(cfg.LastNodeID),
 		proxySnap:         ui.NewSignalFunc(proxy.Snapshot{State: "未连接", Mode: proxy.Mode(cfg.ProxyMode)}, nil),
-		proxyMode:         ui.NewSignal(cfg.ProxyMode),
-		proxyAutoStart:    ui.NewSignal(cfg.AutoStartOnDrop),
-		proxyDragOver:     ui.NewSignal(false),
+		proxyMode:          ui.NewSignal(cfg.ProxyMode),
+		proxyAutoStart:     ui.NewSignal(cfg.AutoStartOnDrop),
+		proxyAutoReconnect: ui.NewSignal(config.BoolOr(cfg.AutoReconnect, true)),
+		proxyRecentNodes:   ui.NewSignalFunc(append([]config.RecentNode(nil), cfg.RecentNodes...), nil),
+		proxyDragOver:      ui.NewSignal(false),
 		proxyLatencies:    ui.NewSignalFunc(map[string]ProbeResult{}, nil),
 		proxyLogs:         ui.NewSignalFunc([]string(nil), slices.Equal),
 		proxyShowLogs:     ui.NewSignal(false),
@@ -606,6 +610,17 @@ func (a *App) View() {
 		}
 		a.cfgMu.Lock()
 		a.cfg.AutoStartOnDrop = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
+	// Persist auto-reconnect-last-proxy toggle.
+	ui.Watch(a.proxyAutoReconnect.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.AutoReconnect = config.BoolPtr(on)
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})

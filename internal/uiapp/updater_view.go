@@ -41,11 +41,13 @@ func (a *App) effectiveUpdateSource() string {
 	return s
 }
 
-// StartBackgroundTasks cleans up leftover update files and silently checks for newer releases.
+// StartBackgroundTasks cleans up leftover update files, restores the previous VPN/proxy
+// session if enabled, and silently checks for newer releases.
 func (a *App) StartBackgroundTasks() {
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		updater.CleanupOldBinaries(exe)
 	}
+	a.ReconnectLastProxy()
 	a.CheckForUpdates(false)
 }
 

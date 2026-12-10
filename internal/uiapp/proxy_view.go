@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -139,6 +140,7 @@ func (a *App) startProxyEntry(ent proxy.Entry) {
 				a.toast("启动代理失败: " + err.Error())
 				return
 			}
+			a.recordConnectedProxy(ent, opts.Mode)
 			if snap.PortNotice != "" {
 				a.toast("代理已启动（" + snap.PortNotice + "）")
 				return
@@ -146,6 +148,98 @@ func (a *App) startProxyEntry(ent proxy.Entry) {
 			a.toast("代理已启动: " + ent.Node.Name)
 		})
 	}()
+}
+
+func (a *App) recordConnectedProxy(ent proxy.Entry, mode proxy.Mode) {
+	item := config.RecentNode{
+		ID:         ent.ID,
+		Name:       ent.Node.Name,
+		SourceName: ent.SourceName,
+		Mode:       string(mode),
+		UsedAt:     time.Now().Format("01-02 15:04"),
+	}
+	a.cfgMu.Lock()
+	a.cfg.LastNodeID = ent.ID
+	a.cfg.LastConnected = true
+	a.cfg.ProxyMode = string(mode)
+	next := []config.RecentNode{item}
+	for _, r := range a.cfg.RecentNodes {
+		if r.ID == item.ID {
+			continue
+		}
+		next = append(next, r)
+		if len(next) >= 8 {
+			break
+		}
+	}
+	a.cfg.RecentNodes = next
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
+	a.proxyRecentNodes.Set(append([]config.RecentNode(nil), next...))
+	a.RefreshTray()
+}
+
+func (a *App) clearRecentProxyNodes() {
+	a.cfgMu.Lock()
+	a.cfg.RecentNodes = nil
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+	a.proxyRecentNodes.Set(nil)
+	a.RefreshTray()
+	a.toast("已清空最近连接记录")
+}
+
+func (a *App) findEntryByID(id string) (proxy.Entry, bool) {
+	if id == "" {
+		return proxy.Entry{}, false
+	}
+	for _, e := range a.proxyCatalog.Peek().Entries {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	return proxy.Entry{}, false
+}
+
+// ReconnectLastProxy automatically restores the last connected VPN/proxy node on app startup
+// when AutoReconnect is enabled and the proxy was running before last exit.
+func (a *App) ReconnectLastProxy() bool {
+	a.cfgMu.Lock()
+	auto := config.BoolOr(a.cfg.AutoReconnect, true)
+	wasConn := a.cfg.LastConnected
+	lastID := a.cfg.LastNodeID
+	recents := append([]config.RecentNode(nil), a.cfg.RecentNodes...)
+	a.cfgMu.Unlock()
+	if !auto || !wasConn {
+		return false
+	}
+	if ent, ok := a.findEntryByID(lastID); ok {
+		a.startProxyEntry(ent)
+		return true
+	}
+	for _, r := range recents {
+		if ent, ok := a.findEntryByID(r.ID); ok {
+			if r.Mode != "" {
+				a.proxyMode.Set(r.Mode)
+			}
+			a.startProxyEntry(ent)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) connectRecentNode(r config.RecentNode) {
+	ent, ok := a.findEntryByID(r.ID)
+	if !ok {
+		a.toast("节点 " + r.Name + " 已不在当前列表中（源文件可能被移走）")
+		return
+	}
+	if r.Mode != "" {
+		a.proxyMode.Set(r.Mode)
+	}
+	a.startProxyEntry(ent)
 }
 
 func (a *App) applyProxyPorts() {
@@ -192,6 +286,12 @@ func (a *App) stopProxy() {
 	if a.proxyBusy.Peek() {
 		return
 	}
+	// Explicit user disconnect: clear LastConnected so next launch stays in Direct mode.
+	a.cfgMu.Lock()
+	a.cfg.LastConnected = false
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
 	a.proxyBusy.Set(true)
 	go func() {
 		err := a.proxyMgr.Stop()
@@ -493,6 +593,9 @@ func (a *App) proxyView() {
 									if snap.PACURL != "" && snap.Mode == proxy.ModePAC {
 										info += "（PAC 已生效）"
 									}
+									if snap.BackupProxyLabel != "" {
+										info += "  ·  已备份原系统代理: " + snap.BackupProxyLabel
+									}
 									return info
 								}
 								if ent, ok := a.selectedEntry(); ok {
@@ -661,9 +764,60 @@ func (a *App) proxyView() {
 							}
 						})
 
-						ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-							ui.Text("拖入文件自动启动").Style(stMuted)
-							ui.Switch(a.proxyAutoStart, "").Label("拖入文件自动启动")
+						ui.Row().Style(s.Gap(12), s.Align(s.Center), s.Wrap(true)).Children(func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+								ui.Text("启动自动重连上次").Style(stMuted)
+								ui.Switch(a.proxyAutoReconnect, "").Label("启动自动重连上次")
+							})
+							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+								ui.Text("拖入文件自动启动").Style(stMuted)
+								ui.Switch(a.proxyAutoStart, "").Label("拖入文件自动启动")
+							})
+						})
+					})
+
+					// Recent connected VPN/proxy nodes quick-reconnect bar.
+					ui.Show(func() bool { return len(a.proxyRecentNodes.Get()) > 0 }, func() {
+						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+							ui.Text("最近连接").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+							ui.DynamicOn(func() string {
+								var b strings.Builder
+								for _, r := range a.proxyRecentNodes.Get() {
+									fmt.Fprintf(&b, "%s:%s|", r.ID, r.UsedAt)
+								}
+								snap := a.proxySnap.Get()
+								if snap.Running && snap.ActiveEntry != nil {
+									b.WriteString("run:" + snap.ActiveEntry.ID)
+								}
+								return b.String()
+							}, func(_ string) {
+								snap := a.proxySnap.Peek()
+								for _, item := range a.proxyRecentNodes.Peek() {
+									rec := item
+									isActive := snap.Running && snap.ActiveEntry != nil && snap.ActiveEntry.ID == rec.ID
+									label := rec.Name
+									if isActive {
+										label = "● " + label
+									}
+									tip := fmt.Sprintf("一键重连 %s（%s · 上次使用 %s）", rec.Name, rec.SourceName, rec.UsedAt)
+									ui.Button(label).
+										Tooltip(tip).
+										Disabled(a.proxyBusy).
+										Style(
+											stPillBtn,
+											s.When(isActive,
+												s.Background(s.Palette.Success),
+												s.BorderColor(s.Palette.Success),
+												s.TextColor(s.Palette.AccentText),
+												s.FontWeight(s.Semibold),
+											),
+										).
+										OnClick(func() { a.connectRecentNode(rec) })
+								}
+							})
+							ui.Button("清空记录").
+								Style(stGhostBtn).
+								OnClick(a.clearRecentProxyNodes)
 						})
 					})
 				})

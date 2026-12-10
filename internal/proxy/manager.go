@@ -56,10 +56,11 @@ type Snapshot struct {
 	ActiveEntry    *Entry
 	SOCKSAddr      string
 	HTTPAddr       string
-	PACAddr        string
-	PACURL         string
-	SysProxyActive bool
-	StartedAt      time.Time
+	PACAddr          string
+	PACURL           string
+	SysProxyActive   bool
+	BackupProxyLabel string
+	StartedAt        time.Time
 }
 
 // Manager owns the running standard-protocol gateway or external plugin subprocess,
@@ -289,6 +290,7 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 			}
 			_ = m.sysProxy.Restore()
 			m.snap.SysProxyActive = m.sysProxy.Active()
+			m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
 			snapEnd := m.copySnapLocked()
 			m.mu.Unlock()
 			m.emitChange(snapEnd)
@@ -330,6 +332,7 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 		m.snap.Connecting = false
 		m.snap.StartedAt = time.Now()
 		m.snap.SysProxyActive = m.sysProxy.Active()
+		m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
 		if sysErr != nil {
 			m.snap.State = "本地端口已就绪（系统代理设置失败）"
 			m.snap.LastError = sysErr.Error()
@@ -378,6 +381,7 @@ func (m *Manager) Stop() error {
 	m.snap.State = "未连接"
 	m.snap.LastError = ""
 	m.snap.SysProxyActive = m.sysProxy.Active()
+	m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
 	m.snap.StartedAt = time.Time{}
 	snapNow := m.copySnapLocked()
 	m.mu.Unlock()
@@ -394,6 +398,7 @@ func (m *Manager) RestoreSystemProxy() error {
 	err := m.sysProxy.Restore()
 	m.mu.Lock()
 	m.snap.SysProxyActive = m.sysProxy.Active()
+	m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
 	snapNow := m.copySnapLocked()
 	m.mu.Unlock()
 	m.emitChange(snapNow)
