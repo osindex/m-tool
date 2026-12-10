@@ -51,11 +51,17 @@ type Config struct {
 	// Update source (GitHub "owner/repo" or custom manifest URL).
 	UpdateSource string `json:"update_source,omitempty"`
 
-	// Workspace, Tray & UI appearance.
-	WorkspaceDir   string `json:"workspace_dir"`
-	Theme          string `json:"theme"` // system | light | dark
-	MinimizeToTray *bool  `json:"minimize_to_tray,omitempty"`
-	CloseToTray    *bool  `json:"close_to_tray,omitempty"`
+	// Workspace, Tray & Theme customization.
+	WorkspaceDir   string  `json:"workspace_dir"`
+	Theme          string  `json:"theme"` // system | light | dark
+	ThemePreset    string  `json:"theme_preset,omitempty"`
+	CustomAccent   string  `json:"custom_accent,omitempty"`
+	CustomBg       string  `json:"custom_bg,omitempty"`
+	CustomSurface  string  `json:"custom_surface,omitempty"`
+	ThemeRadius    float32 `json:"theme_radius,omitempty"`
+	ThemeDensity   string  `json:"theme_density,omitempty"` // compact | normal | roomy
+	MinimizeToTray *bool   `json:"minimize_to_tray,omitempty"`
+	CloseToTray    *bool   `json:"close_to_tray,omitempty"`
 }
 
 // BoolPtr returns a pointer to v.
@@ -134,6 +140,9 @@ func DefaultConfig() Config {
 		UpdateSource:     "osindex/m-tool",
 		WorkspaceDir:     cwd,
 		Theme:            "system",
+		ThemePreset:      "default",
+		ThemeRadius:      6,
+		ThemeDensity:     "normal",
 		MinimizeToTray:   BoolPtr(true),
 		CloseToTray:      BoolPtr(true),
 	}
@@ -189,6 +198,15 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.Theme == "" {
 		cfg.Theme = def.Theme
+	}
+	if cfg.ThemePreset == "" {
+		cfg.ThemePreset = def.ThemePreset
+	}
+	if cfg.ThemeRadius <= 0 {
+		cfg.ThemeRadius = def.ThemeRadius
+	}
+	if cfg.ThemeDensity == "" {
+		cfg.ThemeDensity = def.ThemeDensity
 	}
 	if cfg.MinimizeToTray == nil {
 		cfg.MinimizeToTray = BoolPtr(true)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/terminal"
@@ -85,6 +86,7 @@ func (a *App) ensureTerminal() {
 		return
 	}
 	a.term = t
+	a.syncTerminalTheme(t)
 	a.termErr.Set("")
 	a.termHasProxy.Set(injected)
 	a.termSig.Set(t)
@@ -101,19 +103,65 @@ func (a *App) restartTerminal() {
 	a.ensureTerminal()
 }
 
+// applyEnvInCurrentTerminal injects shell commands to update proxy env vars in-place
+// without terminating the active terminal session or losing working directory/history.
+func (a *App) applyEnvInCurrentTerminal() {
+	a.termMu.Lock()
+	t := a.term
+	a.termMu.Unlock()
+	if t == nil {
+		a.ensureTerminal()
+		return
+	}
+
+	useProxy := a.termUseProxy.Peek()
+	snap := a.proxySnap.Peek()
+	wantProxy := useProxy && snap.Running && snap.HTTPAddr != ""
+
+	var cmd string
+	if wantProxy {
+		httpURL := "http://" + snap.HTTPAddr
+		socksURL := "socks5h://" + snap.SOCKSAddr
+		if runtime.GOOS == "windows" {
+			cmd = fmt.Sprintf(`$env:HTTP_PROXY="%s"; $env:HTTPS_PROXY="%s"; $env:ALL_PROXY="%s"; $env:NO_PROXY="localhost,127.0.0.1,::1"`, httpURL, httpURL, socksURL)
+		} else {
+			cmd = fmt.Sprintf(`export HTTP_PROXY="%s" HTTPS_PROXY="%s" ALL_PROXY="%s" http_proxy="%s" https_proxy="%s" all_proxy="%s" NO_PROXY="localhost,127.0.0.1,::1"`, httpURL, httpURL, socksURL, httpURL, httpURL, socksURL)
+		}
+		t.Send([]byte(cmd + "\r"))
+		a.termHasProxy.Set(true)
+		a.toast("已原地注入代理环境变量（当前会话未退出）")
+		return
+	}
+
+	if runtime.GOOS == "windows" {
+		cmd = `Remove-Item Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:http_proxy,Env:https_proxy,Env:all_proxy -ErrorAction SilentlyContinue`
+	} else {
+		cmd = `unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy`
+	}
+	t.Send([]byte(cmd + "\r"))
+	a.termHasProxy.Set(false)
+	a.toast("已原地清除代理环境变量，切换为直连（当前会话未退出）")
+}
+
 func (a *App) setTerminalProxyMode(useProxy bool) {
 	a.termUseProxy.Set(useProxy)
-	if a.termSig.Peek() != nil {
-		a.restartTerminal()
-	}
+	hasRunningTerm := a.termSig.Peek() != nil
 	if useProxy {
 		if a.proxySnap.Peek().Running {
-			a.toast("终端已切换为代理模式")
+			if hasRunningTerm {
+				a.toast("已切换为代理模式（保留当前终端不退出，可点「原地生效」写入变量）")
+			} else {
+				a.toast("已切换为代理模式，启动终端时自动注入代理")
+			}
 		} else {
-			a.toast("已选择代理终端（请先启动本地代理）")
+			a.toast("已选择代理模式（请先启动本地代理，当前终端保持不退出）")
 		}
+		return
+	}
+	if hasRunningTerm {
+		a.toast("已切换为直连模式（保留当前终端不退出，可点「原地生效」清除变量）")
 	} else {
-		a.toast("终端已切换为直连环境")
+		a.toast("已切换为直连环境")
 	}
 }
 
@@ -200,16 +248,21 @@ func (a *App) terminalView() {
 
 				ui.Text(func() string {
 					snap := a.proxySnap.Get()
+					termRunning := a.termSig.Get() != nil
+					termHas := a.termHasProxy.Get()
 					if !a.termUseProxy.Get() {
+						if termRunning && termHas {
+							return "已切到直连模式（当前终端保留不退出，点右侧「原地生效」清除当前会话代理变量）"
+						}
 						return "当前为直连环境（已清空 HTTP_PROXY / ALL_PROXY，命令直接联网）"
 					}
 					if snap.Running {
-						if a.termSig.Get() != nil && !a.termHasProxy.Get() {
-							return fmt.Sprintf("代理已就绪（%s），请点右侧「应用代理并重启」让当前会话生效", snap.HTTPAddr)
+						if termRunning && !termHas {
+							return fmt.Sprintf("代理已就绪（%s），当前终端保留不退出，点右侧「原地生效」立即写入变量", snap.HTTPAddr)
 						}
 						return fmt.Sprintf("代理模式已生效 · HTTP_PROXY=http://%s · ALL_PROXY=socks5h://%s", snap.HTTPAddr, snap.SOCKSAddr)
 					}
-					return "已选择代理模式，但本地 MCore 代理尚未运行（当前实际为直连）"
+					return "已选择代理模式，但本地 MCore 代理尚未运行（当前终端保持不退出）"
 				}).Style(s.FontSize(12), s.TextColor(s.Palette.Text), s.NoWrap(true))
 			})
 
@@ -227,11 +280,16 @@ func (a *App) terminalView() {
 						})
 				})
 				ui.Show(func() bool {
-					return a.termUseProxy.Get() && a.proxySnap.Get().Running && a.termSig.Get() != nil && !a.termHasProxy.Get()
+					if a.termSig.Get() == nil {
+						return false
+					}
+					wantProxy := a.termUseProxy.Get() && a.proxySnap.Get().Running
+					return wantProxy != a.termHasProxy.Get()
 				}, func() {
-					ui.PrimaryButton("应用代理并重启").
+					ui.PrimaryButton("原地生效").
+						Tooltip("在当前终端原地写入/清除代理环境变量，不退出会话、不丢目录和历史").
 						Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
-						OnClick(a.restartTerminal)
+						OnClick(a.applyEnvInCurrentTerminal)
 				})
 			})
 		})

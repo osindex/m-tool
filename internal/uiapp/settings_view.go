@@ -105,6 +105,12 @@ func (a *App) saveSettings() {
 	a.cfg.ProxyDirs = append([]string(nil), a.setProxyDirs.Peek()...)
 	a.cfg.WorkspaceDir = strings.TrimSpace(a.setWorkspace.Peek())
 	a.cfg.Theme = a.setTheme.Peek()
+	a.cfg.ThemePreset = a.setThemePreset.Peek()
+	a.cfg.CustomAccent = strings.TrimSpace(a.setCustomAccent.Peek())
+	a.cfg.CustomBg = strings.TrimSpace(a.setCustomBg.Peek())
+	a.cfg.CustomSurface = strings.TrimSpace(a.setCustomSurf.Peek())
+	a.cfg.ThemeRadius = a.setThemeRadius.Peek()
+	a.cfg.ThemeDensity = a.setThemeDensity.Peek()
 	a.cfg.MinimizeToTray = config.BoolPtr(a.setMinimizeToTray.Peek())
 	a.cfg.CloseToTray = config.BoolPtr(a.setCloseToTray.Peek())
 	a.cfg.UpdateSource = strings.TrimSpace(a.setUpdateSource.Peek())
@@ -123,27 +129,13 @@ func (a *App) saveSettings() {
 			return append([]string{imgModel}, cur...)
 		})
 	}
-	a.applyTheme(snap.Theme)
+	a.applyCurrentTheme()
 	if snap.WorkspaceDir != "" {
 		a.SetWorkspaceDir(snap.WorkspaceDir)
 	} else {
 		a.reloadProxyCatalog()
 	}
 	a.toast("设置已保存")
-}
-
-func (a *App) applyTheme(mode string) {
-	if a.Window == nil {
-		return
-	}
-	switch mode {
-	case "light":
-		mygo.Theme.SetSource(mygo.ThemeLight)
-	case "dark":
-		mygo.Theme.SetSource(mygo.ThemeDark)
-	default:
-		mygo.Theme.SetSource(mygo.ThemeSystem)
-	}
 }
 
 func (a *App) removeProxyDir(dir string) {
@@ -188,6 +180,9 @@ func (a *App) settingsView() {
 
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(18, 24), s.Align(s.Center)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(700), s.Gap(14)).Children(func() {
+				// Card 0: Dark Theme & Custom Theme Customization (top-of-page for instant access).
+				a.themeSettingsCard()
+
 				// Card 1: LLM Provider & Model Config (No login required).
 				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -427,19 +422,15 @@ func (a *App) settingsView() {
 					})
 				})
 
-				// Card 3: Workspace & Theme
+				// Card 3: Workspace & System Tray
 				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
-					ui.Text("工作区与外观").Style(stSectionH)
+					ui.Text("工作区与系统托盘").Style(stSectionH)
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 							ui.Text("工作区目录（代码编辑器与终端默认目录）").Style(stMuted)
 							ui.TextInput(a.setWorkspace).Label("工作区目录").Style(s.Width(s.Fill))
 						})
 						ui.Button("选择目录").OnClick(a.pickWorkspaceDir)
-					})
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text("界面主题").Style(s.FontSize(13))
-						ui.Select(a.setTheme, []string{"system", "light", "dark"}).Label("界面主题")
 					})
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
@@ -523,6 +514,174 @@ func (a *App) settingsView() {
 						})
 					})
 				})
+			})
+		})
+	})
+}
+
+func (a *App) themeSettingsCard() {
+	ui.Column().Style(stCard, s.Gap(10)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+				ui.Text("暗色主题与自定义配色").Style(stSectionH)
+				ui.Text("点击实时生效并自动保存，同步更新嵌入式终端与界面高亮色").Style(stMuted)
+			})
+			ui.Button("恢复默认主题").Style(stGhostBtn).OnClick(a.ResetDefaultTheme)
+		})
+
+		// 1. Light / Dark / System mode pills
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+			ui.Text("明暗模式").Style(s.FontSize(13))
+			ui.Row().Style(s.Gap(6)).Children(func() {
+				for _, item := range []struct {
+					Key   string
+					Label string
+				}{
+					{"system", "跟随系统"},
+					{"light", "浅色模式"},
+					{"dark", "暗色模式"},
+				} {
+					m := item
+					ui.Button(m.Label).
+						Style(
+							stPillBtn,
+							s.When(func() bool { return a.setTheme.Get() == m.Key },
+								s.Background(s.Palette.Accent),
+								s.BorderColor(s.Palette.Accent),
+								s.TextColor(s.Palette.AccentText),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						OnClick(func() { a.SelectThemeMode(m.Key) })
+				}
+			})
+		})
+
+		// 2. Curated theme presets (including dark-focused Midnight & Obsidian)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+			ui.Text("精选主题预设").Style(stMuted)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				for _, item := range themePresets {
+					p := item
+					ui.Button(p.Name).
+						Tooltip(p.Description).
+						Style(
+							stPillBtn,
+							s.When(func() bool { return a.setThemePreset.Get() == p.ID },
+								s.Background(s.Palette.Accent),
+								s.BorderColor(s.Palette.Accent),
+								s.TextColor(s.Palette.AccentText),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						OnClick(func() { a.SelectThemePreset(p.ID) })
+				}
+			})
+		})
+
+		// 3. Quick Accent Color Swatches
+		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+			ui.Text("快捷强调色（一键替换主按钮与选中高亮色）").Style(stMuted)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				for _, sw := range accentSwatches {
+					swatch := sw
+					col := s.Hex(swatch.Hex)
+					ui.Button(swatch.Label).
+						Tooltip("应用强调色 " + swatch.Hex).
+						Style(
+							stPillBtn,
+							s.BorderColor(col),
+							s.When(func() bool { return strings.EqualFold(strings.TrimSpace(a.setCustomAccent.Get()), swatch.Hex) },
+								s.Background(col),
+								s.TextColor(s.Hex("#ffffff")),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						OnClick(func() { a.ApplyCustomAccent(swatch.Hex) })
+				}
+			})
+		})
+
+		// 4. Custom HEX inputs (Accent / Background / Surface)
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Align(s.End)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(130), s.Gap(4)).Children(func() {
+				ui.Text("自定义主色 HEX").Style(stMuted)
+				ui.TextInput(a.setCustomAccent).Placeholder("#6366f1").Label("自定义主色").Style(s.Width(s.Fill))
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(130), s.Gap(4)).Children(func() {
+				ui.Text("自定义背景 HEX（可选）").Style(stMuted)
+				ui.TextInput(a.setCustomBg).Placeholder("#0f172a").Label("自定义背景色").Style(s.Width(s.Fill))
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(130), s.Gap(4)).Children(func() {
+				ui.Text("自定义卡片 HEX（可选）").Style(stMuted)
+				ui.TextInput(a.setCustomSurf).Placeholder("#1e293b").Label("自定义卡片色").Style(s.Width(s.Fill))
+			})
+			ui.PrimaryButton("应用自定义配色").
+				Style(s.Padding(5, 12), s.Radius(7), s.FontSize(12)).
+				OnClick(func() {
+					a.setThemePreset.Set("custom")
+					a.applyCurrentTheme()
+					a.saveThemeConfig()
+					a.toast("已应用自定义主题配色")
+				})
+		})
+
+		// 5. Corner Radius & Density
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+				ui.Text("圆角风格").Style(stMuted)
+				for _, rItem := range []struct {
+					Val   float32
+					Label string
+				}{
+					{3, "硬朗"},
+					{6, "标准"},
+					{11, "圆润"},
+				} {
+					ri := rItem
+					ui.Button(ri.Label).
+						Style(
+							stPillBtn,
+							s.When(func() bool { return a.setThemeRadius.Get() == ri.Val },
+								s.Background(s.Palette.Selection),
+								s.BorderColor(s.Palette.Accent),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						OnClick(func() {
+							a.setThemeRadius.Set(ri.Val)
+							a.applyCurrentTheme()
+							a.saveThemeConfig()
+						})
+				}
+			})
+
+			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+				ui.Text("界面密度").Style(stMuted)
+				for _, dItem := range []struct {
+					Key   string
+					Label string
+				}{
+					{"compact", "紧凑"},
+					{"normal", "标准"},
+					{"roomy", "宽松"},
+				} {
+					di := dItem
+					ui.Button(di.Label).
+						Style(
+							stPillBtn,
+							s.When(func() bool { return a.setThemeDensity.Get() == di.Key },
+								s.Background(s.Palette.Selection),
+								s.BorderColor(s.Palette.Accent),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						OnClick(func() {
+							a.setThemeDensity.Set(di.Key)
+							a.applyCurrentTheme()
+							a.saveThemeConfig()
+						})
+				}
 			})
 		})
 	})

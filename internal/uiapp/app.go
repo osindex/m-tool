@@ -200,6 +200,12 @@ type App struct {
 	setProxyDirs     *ui.Signal[[]string]
 	setWorkspace      *ui.Signal[string]
 	setTheme          *ui.Signal[string]
+	setThemePreset    *ui.Signal[string]
+	setCustomAccent   *ui.Signal[string]
+	setCustomBg       *ui.Signal[string]
+	setCustomSurf     *ui.Signal[string]
+	setThemeRadius    *ui.Signal[float32]
+	setThemeDensity   *ui.Signal[string]
 	setMinimizeToTray *ui.Signal[bool]
 	setCloseToTray    *ui.Signal[bool]
 	setUpdateSource   *ui.Signal[string]
@@ -351,6 +357,12 @@ func New(homeDir string) (*App, error) {
 		setProxyDirs:     ui.NewSignalFunc(append([]string(nil), cfg.ProxyDirs...), slices.Equal),
 		setWorkspace:      ui.NewSignal(cfg.WorkspaceDir),
 		setTheme:          ui.NewSignal(cfg.Theme),
+		setThemePreset:    ui.NewSignal(cfg.ThemePreset),
+		setCustomAccent:   ui.NewSignal(cfg.CustomAccent),
+		setCustomBg:       ui.NewSignal(cfg.CustomBg),
+		setCustomSurf:     ui.NewSignal(cfg.CustomSurface),
+		setThemeRadius:    ui.NewSignal(cfg.ThemeRadius),
+		setThemeDensity:   ui.NewSignal(cfg.ThemeDensity),
 		setMinimizeToTray: ui.NewSignal(config.BoolOr(cfg.MinimizeToTray, true)),
 		setCloseToTray:    ui.NewSignal(config.BoolOr(cfg.CloseToTray, true)),
 		setUpdateSource:   ui.NewSignal(cfg.UpdateSource),
@@ -398,8 +410,11 @@ func copyStringMap(src map[string]string) map[string]string {
 	return out
 }
 
-// InitialTheme returns the persisted theme setting.
-func (a *App) InitialTheme() string { return a.cfg.Theme }
+// InitialTheme returns the effective initial theme ("light" | "dark" | "system").
+func (a *App) InitialTheme() string {
+	mode, _, _ := a.currentThemePair()
+	return mode
+}
 
 // ProxyManager exposes the proxy manager for tests and integrations.
 func (a *App) ProxyManager() *proxy.Manager { return a.proxyMgr }
@@ -522,6 +537,7 @@ func (a *App) topBar(title any, actions func()) {
 func (a *App) View() {
 	c := ui.Current()
 	a.uiCtx = c
+	a.applyCurrentTheme()
 	vibrant := c.Vibrancy()
 
 	c.Root().Style(s.Dynamic(func() s.Attr {
@@ -625,7 +641,7 @@ func (a *App) mainAreaView() {
 		a.incomingLanOfferBanner()
 
 		ui.Box().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			// Keep Proxy view mounted so scroll position & drag state persist seamlessly.
+			// Keep Proxy & Terminal views mounted so scroll position, PTY session & drag state persist seamlessly.
 			ui.Box().Style(stFill).Hidden(func() bool {
 				return a.activeNav.Get() != NavProxy
 			}).Children(func() {
@@ -633,12 +649,17 @@ func (a *App) mainAreaView() {
 			})
 
 			ui.Box().Style(stFill).Hidden(func() bool {
-				return a.activeNav.Get() == NavProxy
+				return a.activeNav.Get() != NavTerminal
+			}).Children(func() {
+				a.terminalView()
+			})
+
+			ui.Box().Style(stFill).Hidden(func() bool {
+				nav := a.activeNav.Get()
+				return nav == NavProxy || nav == NavTerminal
 			}).Children(func() {
 				ui.DynamicOn(a.activeNav.Get, func(nav string) {
 					switch nav {
-					case NavTerminal:
-						a.terminalView()
 					case NavLanShare:
 						a.lanShareView()
 					case NavDevTools:

@@ -122,7 +122,7 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 		{"开发工具", "开发工具与镜像加速"},
 		{"图片编辑", "画面描述 / 改图指令"},
 		{"代码编辑", "双击左侧文件打开"},
-		{"大模型设置", "大模型设置（OpenAI 兼容接口）"},
+		{"大模型与主题设置", "大模型设置（OpenAI 兼容接口）"},
 		{"代理", "代理工作台"},
 	} {
 		if err := tt.Click(tc.nav); err != nil {
@@ -160,12 +160,15 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 		t.Fatalf("expected diff stats after clicking 对比修改, texts=%q", tt.Texts())
 	}
 
-	// Test LLM Settings preset switch.
-	if err := tt.Click("大模型设置"); err != nil {
-		t.Fatalf("click 大模型设置: %v", err)
+	// Test LLM Settings preset switch & Dark/Custom Theme customization.
+	if err := tt.Click("大模型与主题设置"); err != nil {
+		t.Fatalf("click 大模型与主题设置: %v", err)
 	}
 	if err := tt.Click("DeepSeek"); err != nil {
 		t.Fatalf("click DeepSeek preset: %v", err)
+	}
+	if err := tt.Click("午夜深蓝"); err != nil {
+		t.Fatalf("click 午夜深蓝 theme preset: %v", err)
 	}
 	if err := tt.Click("保存设置"); err != nil {
 		t.Fatalf("click 保存设置: %v", err)
@@ -176,6 +179,9 @@ func TestNoLoginAndFiveModulesNavigation(t *testing.T) {
 	}
 	if reloadedCfg.BaseURL != "https://api.deepseek.com/v1" {
 		t.Fatalf("expected saved DeepSeek base URL, got %q", reloadedCfg.BaseURL)
+	}
+	if reloadedCfg.Theme != "dark" || reloadedCfg.ThemePreset != "midnight" {
+		t.Fatalf("expected saved dark midnight theme, got theme=%q preset=%q", reloadedCfg.Theme, reloadedCfg.ThemePreset)
 	}
 	if !tt.HasText("AI 终端与浏览器工具一键安装与配置（codex / agy / claude / ego-lite）") {
 		t.Fatalf("expected AI CLI & Ego Lite installer section in settings")

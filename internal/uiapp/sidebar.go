@@ -44,7 +44,19 @@ func (a *App) sidebarView() {
 				ui.Text("MCore").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-				ui.Badge("v0.1").Style(s.FontSize(10))
+				ui.Button(func() string {
+					switch a.setTheme.Get() {
+					case "dark":
+						return "暗色"
+					case "light":
+						return "浅色"
+					default:
+						return "自动"
+					}
+				}).
+					Tooltip("一键切换 暗色 / 浅色 / 跟随系统 主题（更多自定义配色请前往设置）").
+					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
+					OnClick(a.CycleThemeMode)
 				ui.Button("托盘").
 					Tooltip("隐藏到右下角系统托盘并在后台继续运行").
 					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
@@ -100,7 +112,7 @@ func (a *App) sidebarView() {
 				ui.SidebarItem(NavCode, nil, "代码编辑")
 			})
 			ui.SidebarSection("配置", nil, func() {
-				ui.SidebarItem(NavSettings, nil, "大模型设置")
+				ui.SidebarItem(NavSettings, nil, "大模型与主题设置")
 			})
 		}).Label("导航").Style(s.Width(s.Fill), s.Grow(1))
 
