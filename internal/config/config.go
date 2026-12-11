@@ -67,6 +67,9 @@ type Config struct {
 	// Update source (GitHub "owner/repo" or custom manifest URL).
 	UpdateSource string `json:"update_source,omitempty"`
 
+	// Manual DevTools executable path bindings (e.g. {"python": "D:\\ProgramData\\miniconda3\\python.exe"}).
+	DevToolPaths map[string]string `json:"dev_tool_paths,omitempty"`
+
 	// Workspace, Navigation Order, Tray & Theme customization.
 	WorkspaceDir   string   `json:"workspace_dir"`
 	NavOrder       []string `json:"nav_order,omitempty"`

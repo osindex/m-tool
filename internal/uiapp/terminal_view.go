@@ -217,16 +217,32 @@ func (a *App) BuildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 		}
 	}
 
-	// Ensure detected CLI tool directories (e.g. ~/.gemini/bin for agy) are on PATH inside the terminal.
+	// Ensure detected CLI tool directories (e.g. ~/.gemini/bin for agy) and manually bound DevTools
+	// directories (e.g. custom Python/Conda) are on PATH inside the terminal.
 	curPath := os.Getenv("PATH")
 	var extraDirs []string
 	lowerPath := strings.ToLower(curPath)
+	addExtraDir := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir != "" && !strings.Contains(lowerPath, strings.ToLower(dir)) {
+			extraDirs = append(extraDirs, dir)
+			lowerPath += string(os.PathListSeparator) + strings.ToLower(dir)
+		}
+	}
 	for _, st := range a.cliStatuses.Peek() {
 		if st.Installed && st.BinaryPath != "" {
-			dir := filepath.Dir(st.BinaryPath)
-			if dir != "" && !strings.Contains(lowerPath, strings.ToLower(dir)) {
-				extraDirs = append(extraDirs, dir)
-				lowerPath += string(os.PathListSeparator) + strings.ToLower(dir)
+			addExtraDir(filepath.Dir(st.BinaryPath))
+		}
+	}
+	for _, boundPath := range a.devToolOverrides() {
+		if boundPath == "" {
+			continue
+		}
+		if info, err := os.Stat(boundPath); err == nil {
+			if info.IsDir() {
+				addExtraDir(boundPath)
+			} else {
+				addExtraDir(filepath.Dir(boundPath))
 			}
 		}
 	}

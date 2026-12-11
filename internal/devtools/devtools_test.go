@@ -61,3 +61,22 @@ func TestDetectAllHostTools(t *testing.T) {
 		t.Logf("devtool %-6s installed=%-5v inPATH=%-5v ver=%q path=%q", st.ID, st.Installed, st.InPATH, st.Version, st.BinaryPath)
 	}
 }
+
+func TestCustomBindingAndWindowsAliasSkip(t *testing.T) {
+	dir := t.TempDir()
+	fakePy := filepath.Join(dir, "python.exe")
+	if err := os.WriteFile(fakePy, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Binding by file path works.
+	st := DetectOneWithOverride(ToolPython, "", fakePy)
+	if !st.Installed || !st.CustomBound || st.BinaryPath != fakePy {
+		t.Fatalf("expected custom-bound python file, got %+v", st)
+	}
+
+	// Binding by directory also resolves python inside it.
+	if got := ResolveBoundBinary(dir, []string{"python", "python3"}); got != fakePy {
+		t.Fatalf("expected directory binding to resolve %q, got %q", fakePy, got)
+	}
+}

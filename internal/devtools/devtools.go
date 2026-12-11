@@ -42,6 +42,7 @@ type ToolStatus struct {
 	Description string
 	Installed   bool
 	InPATH      bool
+	CustomBound bool
 	BinaryPath  string
 	Version     string
 	InstallCmd  string
@@ -51,6 +52,11 @@ type ToolStatus struct {
 
 // DetectAll probes all supported developer tools and returns their status snapshot.
 func DetectAll(userHome string) []ToolStatus {
+	return DetectAllWithOverrides(userHome, nil)
+}
+
+// DetectAllWithOverrides probes all supported developer tools, preferring any user-bound executable paths.
+func DetectAllWithOverrides(userHome string, overrides map[string]string) []ToolStatus {
 	if userHome == "" {
 		userHome, _ = os.UserHomeDir()
 	}
@@ -59,10 +65,14 @@ func DetectAll(userHome string) []ToolStatus {
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
-		go func(idx int, tid ToolID) {
+		override := ""
+		if overrides != nil {
+			override = strings.TrimSpace(overrides[string(id)])
+		}
+		go func(idx int, tid ToolID, customPath string) {
 			defer wg.Done()
-			results[idx] = DetectOne(tid, userHome)
-		}(i, id)
+			results[idx] = DetectOneWithOverride(tid, userHome, customPath)
+		}(i, id, override)
 	}
 	wg.Wait()
 	return results
@@ -70,10 +80,16 @@ func DetectAll(userHome string) []ToolStatus {
 
 // DetectOne checks binary presence, PATH registration, and version for a single dev tool.
 func DetectOne(id ToolID, userHome string) ToolStatus {
+	return DetectOneWithOverride(id, userHome, "")
+}
+
+// DetectOneWithOverride checks a single dev tool, preferring customPath (a file or directory) when bound.
+func DetectOneWithOverride(id ToolID, userHome, customPath string) ToolStatus {
 	if userHome == "" {
 		userHome, _ = os.UserHomeDir()
 	}
 	st := ToolStatus{ID: id}
+	customPath = strings.TrimSpace(customPath)
 	switch id {
 	case ToolGit:
 		st.Name = "Git"
@@ -84,6 +100,9 @@ func DetectOne(id ToolID, userHome string) ToolStatus {
 			st.InstallCmd = "brew install git"
 		} else {
 			st.InstallCmd = "sudo apt install -y git"
+		}
+		if applyCustomBinding(&st, customPath, []string{"git"}, "--version") {
+			return st
 		}
 		bin, inPath := findToolBinary("git", userHome, gitExtraDirs(userHome))
 		if bin != "" {
@@ -102,6 +121,9 @@ func DetectOne(id ToolID, userHome string) ToolStatus {
 		} else {
 			st.InstallCmd = "curl -fsSL https://fnm.vercel.app/install | bash && fnm install --lts"
 		}
+		if applyCustomBinding(&st, customPath, []string{"node"}, "-v") {
+			return st
+		}
 		bin, inPath := findToolBinary("node", userHome, nodeExtraDirs(userHome))
 		if bin != "" {
 			st.Installed = true
@@ -113,6 +135,9 @@ func DetectOne(id ToolID, userHome string) ToolStatus {
 		st.Name = "pnpm"
 		st.Description = "高速磁盘友好 Node 包管理器"
 		st.InstallCmd = "npm install -g pnpm"
+		if applyCustomBinding(&st, customPath, []string{"pnpm"}, "-v") {
+			return st
+		}
 		bin, inPath := findToolBinary("pnpm", userHome, nodeExtraDirs(userHome))
 		if bin != "" {
 			st.Installed = true
@@ -129,6 +154,10 @@ func DetectOne(id ToolID, userHome string) ToolStatus {
 			st.InstallCmd = "wsl bash -c \"export HOMEBREW_BREW_GIT_REMOTE=https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/brew.git && /bin/bash -c \\\"$(curl -fsSL https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/install.git/raw/HEAD/install.sh)\\\"\""
 		} else {
 			st.InstallCmd = "HOMEBREW_BREW_GIT_REMOTE=https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/brew.git /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+		}
+		if applyCustomBinding(&st, customPath, []string{"brew"}, "--version") {
+			st.PlatformNA = false
+			return st
 		}
 		bin, inPath := findToolBinary("brew", userHome, []string{"/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"})
 		if bin != "" {
@@ -148,6 +177,9 @@ func DetectOne(id ToolID, userHome string) ToolStatus {
 		} else {
 			st.InstallCmd = "sudo apt install -y golang-go"
 		}
+		if applyCustomBinding(&st, customPath, []string{"go"}, "version") {
+			return st
+		}
 		bin, inPath := findToolBinary("go", userHome, goExtraDirs(userHome))
 		if bin != "" {
 			st.Installed = true
@@ -165,23 +197,25 @@ func DetectOne(id ToolID, userHome string) ToolStatus {
 		} else {
 			st.InstallCmd = "sudo apt install -y python3 python3-pip"
 		}
-		bin, inPath := findToolBinary("python3", userHome, nil)
-		if bin == "" {
-			bin, inPath = findToolBinary("python", userHome, nil)
+		if applyCustomBinding(&st, customPath, []string{"python", "python3"}, "--version") {
+			return st
 		}
-		if bin != "" {
-			// Skip Windows Store alias stub if --version fails.
-			if ver := quickVersion(bin, "--version"); ver != "" && strings.Contains(strings.ToLower(ver), "python") {
-				st.Installed = true
-				st.InPATH = inPath
-				st.BinaryPath = bin
-				st.Version = ver
-			}
+		if bin, ver, inPath := findRealPython(userHome); bin != "" {
+			st.Installed = true
+			st.InPATH = inPath
+			st.BinaryPath = bin
+			st.Version = ver
 		}
 	case ToolScoop:
 		st.Name = "Scoop (Windows)"
 		st.Description = "Windows 绿色命令行包管理器（Windows 版 Homebrew）"
 		st.InstallCmd = "irm get.scoop.sh | iex"
+		if applyCustomBinding(&st, customPath, []string{"scoop"}, "") {
+			if st.Version == "" {
+				st.Version = "已就绪"
+			}
+			return st
+		}
 		bin, inPath := findToolBinary("scoop", userHome, []string{filepath.Join(userHome, "scoop", "shims")})
 		if bin != "" {
 			st.Installed = true
@@ -439,6 +473,190 @@ func goExtraDirs(userHome string) []string {
 		for i := len(ents) - 1; i >= 0; i-- {
 			if ents[i].IsDir() && strings.HasPrefix(ents[i].Name(), "go") {
 				dirs = append(dirs, filepath.Join(sdkRoot, ents[i].Name(), "bin"))
+			}
+		}
+	}
+	return dirs
+}
+
+// ResolveBoundBinary resolves a user-supplied executable path or directory to an actual executable file.
+func ResolveBoundBinary(customPath string, names []string) string {
+	customPath = strings.TrimSpace(strings.Trim(customPath, `"`))
+	if customPath == "" {
+		return ""
+	}
+	info, err := os.Stat(customPath)
+	if err != nil {
+		return ""
+	}
+	if !info.IsDir() {
+		return customPath
+	}
+	// If user selected a directory (e.g. D:\ProgramData\miniconda3 or C:\Python312), search root and bin/cmd subdirs.
+	dirs := []string{customPath, filepath.Join(customPath, "bin"), filepath.Join(customPath, "cmd"), filepath.Join(customPath, "Scripts")}
+	for _, name := range names {
+		if bin := searchInDirs(name, dirs); bin != "" {
+			return bin
+		}
+	}
+	return ""
+}
+
+func applyCustomBinding(st *ToolStatus, customPath string, names []string, verArg string) bool {
+	if customPath == "" {
+		return false
+	}
+	bin := ResolveBoundBinary(customPath, names)
+	if bin == "" {
+		return false
+	}
+	st.Installed = true
+	st.CustomBound = true
+	st.BinaryPath = bin
+	st.InPATH = dirInLivePATH(filepath.Dir(bin))
+	if verArg != "" {
+		st.Version = quickVersion(bin, verArg)
+	}
+	return true
+}
+
+func dirInLivePATH(dir string) bool {
+	target := strings.ToLower(filepath.Clean(strings.TrimSpace(dir)))
+	if target == "" {
+		return false
+	}
+	check := func(list []string) bool {
+		for _, d := range list {
+			if d == "" {
+				continue
+			}
+			if strings.ToLower(filepath.Clean(strings.TrimSpace(d))) == target {
+				return true
+			}
+		}
+		return false
+	}
+	if check(filepath.SplitList(os.Getenv("PATH"))) {
+		return true
+	}
+	return check(livePathDirs())
+}
+
+func isWindowsAppAlias(p string) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	norm := strings.ToLower(filepath.Clean(p))
+	return strings.Contains(norm, `\microsoft\windowsapps\`)
+}
+
+// findRealPython scans PATH, live Registry PATH, and common Conda/Python/pyenv/uv directories,
+// skipping Windows Store App Execution Alias stubs (WindowsApps\python3.exe) that fail --version.
+func findRealPython(userHome string) (bin, ver string, inPATH bool) {
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		// On Windows, real installations (CPython, Miniconda, Anaconda, Scoop) install python.exe,
+		// while python3.exe is frequently only a Windows Store redirect stub.
+		names = []string{"python", "python3"}
+	}
+
+	seen := map[string]bool{}
+	tryCandidate := func(cand string, fromPATH bool) bool {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || isWindowsAppAlias(cand) {
+			return false
+		}
+		key := strings.ToLower(filepath.Clean(cand))
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() {
+			return false
+		}
+		v := quickVersion(cand, "--version")
+		if v == "" || !strings.Contains(strings.ToLower(v), "python") {
+			return false
+		}
+		bin, ver, inPATH = cand, v, fromPATH
+		return true
+	}
+
+	// 1. Check all directories in current process PATH and live OS PATH.
+	pathDirs := append(filepath.SplitList(os.Getenv("PATH")), livePathDirs()...)
+	exts := []string{""}
+	if runtime.GOOS == "windows" {
+		exts = []string{".exe", ".cmd", ".bat"}
+	}
+	for _, name := range names {
+		for _, d := range pathDirs {
+			d = strings.TrimSpace(d)
+			if d == "" {
+				continue
+			}
+			for _, ext := range exts {
+				if tryCandidate(filepath.Join(d, name+ext), true) {
+					return bin, ver, inPATH
+				}
+			}
+		}
+	}
+
+	// 2. Fallback to well-known Python / Conda / pyenv / uv / Scoop directories.
+	for _, name := range names {
+		for _, d := range pythonExtraDirs(userHome) {
+			d = strings.TrimSpace(d)
+			if d == "" {
+				continue
+			}
+			for _, ext := range exts {
+				if tryCandidate(filepath.Join(d, name+ext), false) {
+					return bin, ver, inPATH
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func pythonExtraDirs(userHome string) []string {
+	if runtime.GOOS != "windows" {
+		return []string{
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			"/usr/bin",
+			filepath.Join(userHome, ".pyenv", "shims"),
+			filepath.Join(userHome, "miniconda3", "bin"),
+			filepath.Join(userHome, "anaconda3", "bin"),
+			filepath.Join(userHome, "miniforge3", "bin"),
+		}
+	}
+	dirs := []string{
+		filepath.Join(userHome, "miniconda3"),
+		filepath.Join(userHome, "anaconda3"),
+		filepath.Join(userHome, "miniforge3"),
+		`C:\ProgramData\miniconda3`,
+		`C:\ProgramData\anaconda3`,
+		`D:\ProgramData\miniconda3`,
+		`D:\ProgramData\anaconda3`,
+		`C:\miniconda3`,
+		`D:\miniconda3`,
+		filepath.Join(userHome, "scoop", "shims"),
+		filepath.Join(userHome, ".pyenv", "pyenv-win", "shims"),
+		filepath.Join(userHome, ".local", "bin"),
+	}
+	// Scan %LOCALAPPDATA%\Programs\Python\Python3xx and C:\Python3xx / D:\envs\python*
+	for _, root := range []string{
+		filepath.Join(userHome, "AppData", "Local", "Programs", "Python"),
+		`C:\Program Files`,
+		`D:\envs`,
+	} {
+		if ents, err := os.ReadDir(root); err == nil {
+			for i := len(ents) - 1; i >= 0; i-- {
+				if ents[i].IsDir() && strings.Contains(strings.ToLower(ents[i].Name()), "python") {
+					dirs = append(dirs, filepath.Join(root, ents[i].Name()))
+				}
 			}
 		}
 	}

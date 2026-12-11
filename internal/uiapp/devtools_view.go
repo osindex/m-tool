@@ -4,14 +4,88 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/config"
 	"mcore/internal/devtools"
 )
+
+func (a *App) devToolOverrides() map[string]string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return copyStringMap(a.cfg.DevToolPaths)
+}
+
+// BindDevToolPath binds a custom executable file (or directory) for id, persists it to config.json, and refreshes detection.
+func (a *App) BindDevToolPath(id devtools.ToolID, path string) {
+	path = strings.TrimSpace(strings.Trim(path, `"`))
+	if path == "" {
+		return
+	}
+	a.cfgMu.Lock()
+	if a.cfg.DevToolPaths == nil {
+		a.cfg.DevToolPaths = map[string]string{}
+	}
+	a.cfg.DevToolPaths[string(id)] = path
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
+	a.appendDevToolLog(fmt.Sprintf("已绑定 %s 路径: %s", id, path))
+	a.toast(fmt.Sprintf("已绑定 %s 路径", id))
+	a.refreshDevTools()
+}
+
+// ClearDevToolPath removes the manual path binding for id and falls back to auto-detection.
+func (a *App) ClearDevToolPath(id devtools.ToolID) {
+	a.cfgMu.Lock()
+	if a.cfg.DevToolPaths != nil {
+		delete(a.cfg.DevToolPaths, string(id))
+	}
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
+	a.appendDevToolLog(fmt.Sprintf("已取消 %s 的手动绑定，恢复自动检测", id))
+	a.toast(fmt.Sprintf("已恢复 %s 自动检测", id))
+	a.refreshDevTools()
+}
+
+func (a *App) pickAndBindDevTool(st devtools.ToolStatus) {
+	defaultPath := ""
+	if st.BinaryPath != "" {
+		defaultPath = filepath.Dir(st.BinaryPath)
+	}
+	var filters []mygo.FileFilter
+	if runtime.GOOS == "windows" {
+		filters = []mygo.FileFilter{
+			{Name: "可执行文件", Extensions: []string{"exe", "cmd", "bat", "ps1"}},
+			{Name: "所有文件", Extensions: []string{"*"}},
+		}
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.Window,
+			Title:       "选择本机 " + st.Name + " 可执行文件",
+			DefaultPath: defaultPath,
+			Filters:     filters,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		chosen := strings.TrimSpace(paths[0])
+		if chosen == "" {
+			return
+		}
+		a.post(func() {
+			a.BindDevToolPath(st.ID, chosen)
+		})
+	}()
+}
 
 func (a *App) appendDevToolLog(line string) {
 	stamp := time.Now().Format("15:04:05")
@@ -30,8 +104,9 @@ func (a *App) refreshDevTools() {
 	}
 	a.devScanning.Set(true)
 	home := a.cliUserHome
+	overrides := a.devToolOverrides()
 	go func() {
-		tools := devtools.DetectAll(home)
+		tools := devtools.DetectAllWithOverrides(home, overrides)
 		mirrors := devtools.DetectMirrors(home)
 		a.post(func() {
 			a.devTools.Set(tools)
@@ -71,7 +146,7 @@ func (a *App) installDevTool(id devtools.ToolID) {
 		err := devtools.Install(ctx, id, proxyEnv, func(line string) {
 			a.post(func() { a.appendDevToolLog(line) })
 		})
-		tools := devtools.DetectAll(home)
+		tools := devtools.DetectAllWithOverrides(home, a.devToolOverrides())
 		mirrors := devtools.DetectMirrors(home)
 		a.post(func() {
 			a.devInstalling.Set("")
@@ -221,7 +296,7 @@ func (a *App) devPackagesPane() {
 			ui.DynamicOn(func() string {
 				var b strings.Builder
 				for _, st := range a.devTools.Get() {
-					fmt.Fprintf(&b, "%s:%v:%v:%s|", st.ID, st.Installed, st.InPATH, st.Version)
+					fmt.Fprintf(&b, "%s:%v:%v:%v:%s:%s|", st.ID, st.Installed, st.InPATH, st.CustomBound, st.BinaryPath, st.Version)
 				}
 				b.WriteString(a.devInstalling.Get())
 				return b.String()
@@ -244,6 +319,9 @@ func (a *App) devPackagesPane() {
 									default:
 										ui.Badge("未安装").Style(stBadgeWarning)
 									}
+									if st.CustomBound {
+										ui.Badge("手动绑定").Style(stBadgeAccent)
+									}
 									if st.Version != "" {
 										ui.Badge(st.Version)
 									}
@@ -258,12 +336,28 @@ func (a *App) devPackagesPane() {
 								}
 							})
 
-							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 								if st.Installed && !st.InPATH {
 									ui.PrimaryButton("一键写入 PATH").
 										Tooltip("将该工具目录永久添加到用户 PATH 环境变量").
 										Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
 										OnClick(func() { a.fixDevToolPATH(st) })
+								}
+								if !st.PlatformNA {
+									bindLabel := "绑定路径"
+									if st.CustomBound {
+										bindLabel = "更换路径"
+									}
+									ui.Button(bindLabel).
+										Tooltip("手动选择本机已安装的 " + st.Name + " 可执行文件（支持 Conda / 虚拟环境 / 自定义目录）").
+										Style(stRowBtn).
+										OnClick(func() { a.pickAndBindDevTool(st) })
+									if st.CustomBound {
+										ui.Button("解绑").
+											Tooltip("取消手动绑定并恢复自动检测").
+											Style(stGhostBtn).
+											OnClick(func() { a.ClearDevToolPath(st.ID) })
+									}
 								}
 								if !st.Installed && !st.PlatformNA {
 									btnText := "一键安装"
