@@ -6,11 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"mcore/internal/clitools"
@@ -165,6 +168,159 @@ func (a *App) focusActiveTerminal() {
 	tab := a.peekActiveTerminalTab()
 	if tab != nil && tab.viewEl.Valid() {
 		tab.viewEl.Focus()
+	}
+}
+
+func quotePathForTerminal(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if !strings.ContainsAny(p, " \t'\"&|<>()^;$`") {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		return "'" + strings.ReplaceAll(p, "'", "''") + "'"
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
+
+func (a *App) saveClipboardPNG(pngBytes []byte) (string, error) {
+	dir := filepath.Join(a.HomeDir, "clipboard")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("clip-%s.png", time.Now().Format("20060102-150405.000"))
+	name = strings.ReplaceAll(name, ".", "-")
+	name = strings.TrimSuffix(name, "-png") + ".png"
+	outPath := filepath.Join(dir, name)
+	if err := os.WriteFile(outPath, pngBytes, 0o600); err != nil {
+		return "", err
+	}
+	// Prune old clipboard captures beyond 60 files so disk stays tidy.
+	if ents, err := os.ReadDir(dir); err == nil && len(ents) > 60 {
+		type fi struct {
+			name string
+			mod  time.Time
+		}
+		var list []fi
+		for _, e := range ents {
+			if e.IsDir() {
+				continue
+			}
+			if info, ierr := e.Info(); ierr == nil {
+				list = append(list, fi{name: e.Name(), mod: info.ModTime()})
+			}
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].mod.Before(list[j].mod) })
+		for i := 0; i < len(list)-60; i++ {
+			_ = os.Remove(filepath.Join(dir, list[i].name))
+		}
+	}
+	return outPath, nil
+}
+
+// ResolveClipboardPastePayload inspects clipboard transfer.Data (copied files, text, screenshot PNG, or URLs)
+// and returns the pasteable payload:
+//   - kind: "files" | "text" | "image" | "urls" | ""
+//   - payload: formatted text or saved screenshot path ready for terminal input
+func (a *App) ResolveClipboardPastePayload(d transfer.Data) (kind string, payload string, err error) {
+	// 1. Copied files from Explorer / Finder (CF_HDROP / FileList)
+	if files, ferr := d.Files(); ferr == nil && len(files) > 0 {
+		parts := make([]string, 0, len(files))
+		for _, f := range files {
+			if q := quotePathForTerminal(f); q != "" {
+				parts = append(parts, q)
+			}
+		}
+		if len(parts) > 0 {
+			return "files", strings.Join(parts, " "), nil
+		}
+	}
+
+	// 2. Plain text
+	if rawText, terr := d.Read(transfer.Text); terr == nil && len(rawText) > 0 {
+		return "text", string(rawText), nil
+	}
+
+	// 3. Screenshot / copied image (PNG / DIB converted to PNG by MyGo) -> save locally and paste path
+	if pngBytes, perr := d.Read(transfer.PNG); perr == nil && len(pngBytes) > 0 {
+		savedPath, serr := a.saveClipboardPNG(pngBytes)
+		if serr != nil {
+			return "", "", fmt.Errorf("保存剪贴板截图失败: %w", serr)
+		}
+		return "image", quotePathForTerminal(savedPath), nil
+	}
+
+	// 4. URLs fallback
+	if urls, uerr := d.URLs(); uerr == nil && len(urls) > 0 {
+		return "urls", strings.Join(urls, " "), nil
+	}
+	return "", "", nil
+}
+
+// handleTerminalPaste intercepts Ctrl+V / Ctrl+Shift+V / Right-click Paste so copied files and
+// clipboard screenshots are automatically recognized and pasted as paths into agy/claude/codex/shell,
+// while plain text flows through MyGo's native bracketed paste.
+func (a *App) handleTerminalPaste(tab *TerminalTab, d transfer.Data) bool {
+	kind, payload, err := a.ResolveClipboardPastePayload(d)
+	if err != nil {
+		a.toast(err.Error())
+		return true
+	}
+	if kind == "" || kind == "text" {
+		// Let MyGo's built-in paste handle plain text (with bracketed paste mode 2004).
+		return false
+	}
+	t := tab.Term.Peek()
+	if t == nil {
+		return false
+	}
+	t.Paste(payload)
+	switch kind {
+	case "image":
+		a.toast("已识别剪贴板截图并粘贴路径: " + filepath.Base(strings.Trim(payload, `'"`)))
+	case "files":
+		a.toast("已识别剪贴板文件并粘贴路径到终端")
+	case "urls":
+		a.toast("已粘贴剪贴板链接到终端")
+	}
+	return true
+}
+
+// PasteClipboardToActiveTerminal reads the OS clipboard (text / screenshot / copied files)
+// and pastes it directly into the currently active embedded terminal.
+func (a *App) PasteClipboardToActiveTerminal() {
+	tab := a.ensureActiveTerminal()
+	if tab == nil {
+		return
+	}
+	t := tab.Term.Peek()
+	if t == nil {
+		return
+	}
+	if a.uiCtx == nil {
+		return
+	}
+	d := a.uiCtx.Clipboard().Data()
+	kind, payload, err := a.ResolveClipboardPastePayload(d)
+	if err != nil {
+		a.toast(err.Error())
+		return
+	}
+	if kind == "" || payload == "" {
+		a.toast("当前剪贴板为空（支持文本、截图图片与文件）")
+		return
+	}
+	t.Paste(payload)
+	a.focusActiveTerminal()
+	switch kind {
+	case "image":
+		a.toast("已识别剪贴板截图并粘贴路径: " + filepath.Base(strings.Trim(payload, `'"`)))
+	case "files":
+		a.toast("已识别剪贴板文件并粘贴路径到终端")
+	default:
+		a.toast("已粘贴剪贴板内容到终端")
 	}
 }
 
@@ -330,10 +486,14 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 	}
 
 	t, err := terminal.New(terminal.Options{
-		Dir:    dir,
-		Env:    env,
-		Font:   a.currentTerminalFont(),
-		OnZoom: a.handleTerminalZoom,
+		Dir:           dir,
+		Env:           env,
+		Font:          a.currentTerminalFont(),
+		ClipboardRead: terminal.ClipboardAllow,
+		OnZoom:        a.handleTerminalZoom,
+		OnPaste: func(d transfer.Data) bool {
+			return a.handleTerminalPaste(tab, d)
+		},
 	})
 	if err != nil {
 		tab.Err.Set(err.Error())
@@ -497,10 +657,14 @@ func (a *App) restartActiveTerminal() {
 		dir = a.activeWorkspaceDir()
 	}
 	t, err := terminal.New(terminal.Options{
-		Dir:    dir,
-		Env:    env,
-		Font:   a.currentTerminalFont(),
-		OnZoom: a.handleTerminalZoom,
+		Dir:           dir,
+		Env:           env,
+		Font:          a.currentTerminalFont(),
+		ClipboardRead: terminal.ClipboardAllow,
+		OnZoom:        a.handleTerminalZoom,
+		OnPaste: func(d transfer.Data) bool {
+			return a.handleTerminalPaste(tab, d)
+		},
 	})
 	if err != nil {
 		tab.Err.Set(err.Error())
@@ -647,6 +811,11 @@ func (a *App) terminalView() {
 				Tooltip("仅重启当前选中的终端标签页").
 				Style(stRowBtn).
 				OnClick(a.restartActiveTerminal)
+
+			ui.Button("📋 粘贴剪贴板").
+				Tooltip("自动识别系统剪贴板中的文本、截图图片或复制的文件并粘贴到当前终端（也支持直接按 Ctrl+V / Ctrl+Shift+V）").
+				Style(stRowBtn).
+				OnClick(a.PasteClipboardToActiveTerminal)
 
 			// Live terminal font size zoom & font settings quick controls.
 			ui.Row().Style(s.Gap(3), s.Align(s.Center)).Children(func() {

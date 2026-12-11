@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"mcore/internal/clitools"
@@ -870,6 +871,63 @@ func TestGlobalToggleHotkeySettings(t *testing.T) {
 	}
 	if !tt.HasText("全局一键打开/最小化面板快捷键") || !tt.HasText("Alt+M（推荐）") || !tt.HasText("应用快捷键") {
 		t.Fatalf("expected global hotkey settings UI, texts=%q", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestTerminalSmartClipboardPaste(t *testing.T) {
+	home := t.TempDir()
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	// 1. Plain text clipboard payload
+	kind, payload, err := app.ResolveClipboardPastePayload(transfer.TextData("hello mcore"))
+	if err != nil || kind != "text" || payload != "hello mcore" {
+		t.Fatalf("expected text payload, got kind=%q payload=%q err=%v", kind, payload, err)
+	}
+
+	// 2. Copied files payload (path with spaces gets quoted cleanly)
+	fPath := filepath.Join(t.TempDir(), "my file.txt")
+	if err := os.WriteFile(fPath, []byte("demo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileData, err := transfer.FileData(fPath)
+	if err != nil {
+		t.Fatalf("transfer.FileData: %v", err)
+	}
+	kind, payload, err = app.ResolveClipboardPastePayload(fileData)
+	if err != nil || kind != "files" || !strings.Contains(payload, "my file.txt") {
+		t.Fatalf("expected files payload containing path, got kind=%q payload=%q err=%v", kind, payload, err)
+	}
+
+	// 3. Screenshot PNG payload -> saved locally under <home>/clipboard/ and returned as path
+	pngBytes := makeTinyPNG(t)
+	imgData := transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, pngBytes)))
+	kind, payload, err = app.ResolveClipboardPastePayload(imgData)
+	if err != nil || kind != "image" {
+		t.Fatalf("expected image payload, got kind=%q payload=%q err=%v", kind, payload, err)
+	}
+	savedPath := strings.Trim(payload, `'"`)
+	rawSaved, err := os.ReadFile(savedPath)
+	if err != nil || !bytes.Equal(rawSaved, pngBytes) {
+		t.Fatalf("expected saved clipboard PNG at %q to match original bytes, err=%v", savedPath, err)
+	}
+
+	// 4. Verify terminal toolbar renders the one-click clipboard button cleanly
+	tt := ui.NewTester(app.View, 1220, 780)
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("📋 粘贴剪贴板") {
+		t.Fatalf("expected clipboard paste button in terminal toolbar, texts=%q", tt.Texts())
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked signal reads: %v", u)
