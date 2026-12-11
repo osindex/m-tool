@@ -6,7 +6,9 @@
 $ErrorActionPreference = "Stop"
 $appDir = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) {
-    $OutDir = Join-Path $appDir "build\MCore-v0.2.0-windows-amd64-portable\plugins\mihomo"
+    $manifestObj = Get-Content (Join-Path $appDir "mygo.json") -Raw | ConvertFrom-Json
+    $ver = $manifestObj.version
+    $OutDir = Join-Path $appDir "build\MCore-v$ver-windows-amd64-portable\plugins\mihomo"
 }
 
 $env:PATH = "C:\Users\os\sdk\go1.27.4\bin;$env:PATH"
