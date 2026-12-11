@@ -67,11 +67,13 @@ type App struct {
 	proxyMgr *proxy.Manager
 	uiCtx    *ui.Context
 
-	// System Tray & Close/Minimize lifecycle
-	trayMu   sync.Mutex
-	tray     *mygo.Tray
-	quitting atomic.Bool
-	closeOnce sync.Once
+	// System Tray, Global Hotkey & Close/Minimize lifecycle
+	trayMu          sync.Mutex
+	tray            *mygo.Tray
+	hotkeyMu        sync.Mutex
+	registeredKey   string
+	quitting        atomic.Bool
+	closeOnce       sync.Once
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
@@ -243,6 +245,9 @@ type App struct {
 	setTermFontSize   *ui.Signal[float32]
 	setMinimizeToTray *ui.Signal[bool]
 	setCloseToTray    *ui.Signal[bool]
+	setToggleHotkey   *ui.Signal[string]
+	hotkeyActive      *ui.Signal[string]
+	hotkeyErr         *ui.Signal[string]
 	setUpdateSource   *ui.Signal[string]
 
 	// One-Click Auto-Update signals (GitHub Releases: osindex/m-tool)
@@ -428,6 +433,9 @@ func New(homeDir string) (*App, error) {
 		setTermFontSize:   ui.NewSignal(cfg.TerminalFontSize),
 		setMinimizeToTray: ui.NewSignal(config.BoolOr(cfg.MinimizeToTray, true)),
 		setCloseToTray:    ui.NewSignal(config.BoolOr(cfg.CloseToTray, true)),
+		setToggleHotkey:   ui.NewSignal(config.StringOr(cfg.ToggleHotkey, "Alt+M")),
+		hotkeyActive:      ui.NewSignal(""),
+		hotkeyErr:         ui.NewSignal(""),
 		setUpdateSource:   ui.NewSignal(cfg.UpdateSource),
 		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
 		updateChecking:   ui.NewSignal(false),
@@ -493,6 +501,7 @@ func (a *App) Close() {
 			a.proxyMgr.Close()
 		}
 		a.closeAllTerminals()
+		a.UnregisterToggleHotkey()
 		a.destroyTray()
 	})
 }

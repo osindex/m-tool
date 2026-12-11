@@ -82,6 +82,18 @@ type Config struct {
 	ThemeDensity   string  `json:"theme_density,omitempty"` // compact | normal | roomy
 	MinimizeToTray *bool   `json:"minimize_to_tray,omitempty"`
 	CloseToTray    *bool   `json:"close_to_tray,omitempty"`
+	ToggleHotkey   *string `json:"toggle_hotkey,omitempty"`
+}
+
+// StringPtr returns a pointer to s.
+func StringPtr(s string) *string { return &s }
+
+// StringOr dereferences p, returning def when p is nil.
+func StringOr(p *string, def string) string {
+	if p == nil {
+		return def
+	}
+	return *p
 }
 
 // BoolPtr returns a pointer to v.
@@ -168,8 +180,9 @@ func DefaultConfig() Config {
 		ThemePreset:      "default",
 		ThemeRadius:      6,
 		ThemeDensity:     "normal",
-		MinimizeToTray:   BoolPtr(true),
-		CloseToTray:      BoolPtr(true),
+		MinimizeToTray:    BoolPtr(true),
+		CloseToTray:       BoolPtr(true),
+		ToggleHotkey:      StringPtr("Alt+M"),
 	}
 }
 
@@ -238,6 +251,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.CloseToTray == nil {
 		cfg.CloseToTray = BoolPtr(true)
+	}
+	if cfg.ToggleHotkey == nil {
+		cfg.ToggleHotkey = StringPtr("Alt+M")
 	}
 	if cfg.AutoReconnect == nil {
 		cfg.AutoReconnect = BoolPtr(true)

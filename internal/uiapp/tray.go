@@ -155,6 +155,9 @@ func (a *App) RefreshTray() {
 	if a.Window != nil && a.Window.IsVisible() && !a.Window.IsMinimized() {
 		showLabel = "隐藏到托盘"
 	}
+	if hk := FormatHotkeyDisplay(a.hotkeyActive.Peek()); hk != "" {
+		showLabel += " (" + hk + ")"
+	}
 
 	var toggleProxyItem *mygo.MenuItem
 	if snap.Running || snap.Connecting {

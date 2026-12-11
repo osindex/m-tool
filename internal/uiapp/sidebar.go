@@ -149,7 +149,12 @@ func (a *App) sidebarView() {
 					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
 					OnClick(a.CycleThemeMode)
 				ui.Button("托盘").
-					Tooltip("隐藏到右下角系统托盘并在后台继续运行").
+					Tooltip(func() string {
+						if hk := FormatHotkeyDisplay(a.setToggleHotkey.Get()); hk != "" {
+							return "隐藏到右下角系统托盘并在后台继续运行（全局快捷键: " + hk + "）"
+						}
+						return "隐藏到右下角系统托盘并在后台继续运行"
+					}).
 					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
 					OnClick(a.HideToTray)
 			})

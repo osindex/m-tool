@@ -827,3 +827,54 @@ func TestTerminalFontAndSizeCustomization(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestGlobalToggleHotkeySettings(t *testing.T) {
+	home := t.TempDir()
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	// Default hotkey is Alt+M.
+	cfg, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if config.StringOr(cfg.ToggleHotkey, "") != "Alt+M" {
+		t.Fatalf("expected default toggle hotkey Alt+M, got %q", config.StringOr(cfg.ToggleHotkey, ""))
+	}
+
+	// Applying a custom hotkey persists cleanly.
+	if err := app.ApplyToggleHotkey("CmdOrCtrl+Alt+M"); err != nil {
+		t.Fatalf("ApplyToggleHotkey: %v", err)
+	}
+	reloaded, err := config.Load(home)
+	if err != nil || config.StringOr(reloaded.ToggleHotkey, "") != "CmdOrCtrl+Alt+M" {
+		t.Fatalf("expected persisted hotkey CmdOrCtrl+Alt+M, got %q err=%v", config.StringOr(reloaded.ToggleHotkey, ""), err)
+	}
+
+	// Disabling hotkey persists empty string (does NOT revert to default Alt+M on reload).
+	if err := app.ApplyToggleHotkey(""); err != nil {
+		t.Fatalf("ApplyToggleHotkey disable: %v", err)
+	}
+	disabledCfg, err := config.Load(home)
+	if err != nil || disabledCfg.ToggleHotkey == nil || *disabledCfg.ToggleHotkey != "" {
+		t.Fatalf("expected persisted empty hotkey when disabled, got %+v err=%v", disabledCfg.ToggleHotkey, err)
+	}
+
+	// Verify UI renders the global hotkey controls cleanly.
+	tt := ui.NewTester(app.View, 1220, 780)
+	if err := tt.Click("大模型与主题设置"); err != nil {
+		t.Fatalf("click 大模型与主题设置: %v", err)
+	}
+	if !tt.HasText("全局一键打开/最小化面板快捷键") || !tt.HasText("Alt+M（推荐）") || !tt.HasText("应用快捷键") {
+		t.Fatalf("expected global hotkey settings UI, texts=%q", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

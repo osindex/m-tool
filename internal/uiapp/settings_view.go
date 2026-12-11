@@ -116,6 +116,7 @@ func (a *App) saveSettings() {
 	a.cfg.ThemeDensity = a.setThemeDensity.Peek()
 	a.cfg.MinimizeToTray = config.BoolPtr(a.setMinimizeToTray.Peek())
 	a.cfg.CloseToTray = config.BoolPtr(a.setCloseToTray.Peek())
+	a.cfg.ToggleHotkey = config.StringPtr(strings.TrimSpace(a.setToggleHotkey.Peek()))
 	a.cfg.UpdateSource = strings.TrimSpace(a.setUpdateSource.Peek())
 	snap := a.cfg
 	a.cfgMu.Unlock()
@@ -134,6 +135,7 @@ func (a *App) saveSettings() {
 	}
 	a.applyCurrentTheme()
 	a.syncAllTerminalFonts()
+	_ = a.ApplyToggleHotkey(a.setToggleHotkey.Peek())
 	if snap.WorkspaceDir != "" {
 		a.SetWorkspaceDir(snap.WorkspaceDir)
 	} else {
@@ -453,9 +455,9 @@ func (a *App) settingsView() {
 					})
 				})
 
-				// Card 3: Workspace, Sidebar Menu Order & System Tray
+				// Card 3: Workspace, Sidebar Menu Order, Global Hotkey & System Tray
 				ui.Column().Style(stCard, s.Gap(10)).Children(func() {
-					ui.Text("工作区、菜单顺序与系统托盘").Style(stSectionH)
+					ui.Text("工作区、菜单顺序、全局快捷键与系统托盘").Style(stSectionH)
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 							ui.Text("工作区目录（代码编辑器与终端默认目录）").Style(stMuted)
@@ -510,6 +512,80 @@ func (a *App) settingsView() {
 							ui.Text("点击右上角关闭时不中断代理与局域网服务，右键托盘菜单可彻底退出").Style(stMuted)
 						})
 						ui.Switch(a.setCloseToTray, "").Label("关闭时隐藏到托盘")
+					})
+
+					// Global Show / Hide Panel Hotkey (Boss Key)
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Gap(8),
+						s.Padding(10, 0, 0, 0),
+						s.BorderWidth(1, 0, 0, 0),
+						s.BorderColor(s.Palette.Border),
+					).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+									ui.Text("全局一键打开/最小化面板快捷键").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									ui.Badge(func() string {
+										if errMsg := a.hotkeyErr.Get(); errMsg != "" {
+											return "⚠ 注册冲突"
+										}
+										if cur := FormatHotkeyDisplay(a.setToggleHotkey.Get()); cur != "" {
+											return "● " + cur
+										}
+										return "已禁用"
+									}).Style(s.Dynamic(func() s.Attr {
+										if a.hotkeyErr.Get() != "" {
+											return stBadgeWarning
+										}
+										if strings.TrimSpace(a.setToggleHotkey.Get()) != "" {
+											return stBadgeSuccess
+										}
+										return s.Of()
+									}))
+								})
+								ui.Text("在任意软件界面按下即可唤出 MCore 主面板；MCore 在前台时再按一次自动最小化/隐藏到托盘").Style(stMuted)
+							})
+							ui.Button("禁用快捷键").
+								Style(stGhostBtn).
+								OnClick(func() { _ = a.ApplyToggleHotkey("") })
+						})
+
+						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+							for _, item := range toggleHotkeyPresets {
+								p := item
+								ui.Button(p.Label).
+									Style(
+										stPillBtn,
+										s.When(func() bool {
+											return strings.EqualFold(strings.TrimSpace(a.setToggleHotkey.Get()), p.Acc)
+										},
+											s.Background(s.Palette.Accent),
+											s.BorderColor(s.Palette.Accent),
+											s.TextColor(s.Palette.AccentText),
+											s.FontWeight(s.Semibold),
+										),
+									).
+									OnClick(func() { _ = a.ApplyToggleHotkey(p.Acc) })
+							}
+						})
+
+						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+								ui.Text("自定义快捷键（如 Alt+M、Ctrl+Alt+M、Ctrl+Shift+K、F12）").Style(stMuted)
+								ui.TextInput(a.setToggleHotkey).
+									Placeholder("Alt+M（留空禁用）").
+									Label("全局面板快捷键").
+									Style(s.Width(s.Fill))
+							})
+							ui.PrimaryButton("应用快捷键").
+								Style(s.Padding(5, 12), s.Radius(7), s.FontSize(12)).
+								OnClick(func() { _ = a.ApplyToggleHotkey(a.setToggleHotkey.Peek()) })
+						})
+
+						ui.Show(func() bool { return a.hotkeyErr.Get() != "" }, func() {
+							ui.Text(a.hotkeyErr).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+						})
 					})
 				})
 

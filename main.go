@@ -53,6 +53,9 @@ func main() {
 		if err := app.InitTray(); err != nil {
 			log.Printf("初始化系统托盘失败（将按普通窗口运行）: %v", err)
 		}
+		if err := app.InitToggleHotkey(); err != nil {
+			log.Printf("注册全局打开/隐藏快捷键失败: %v", err)
+		}
 
 		win.OnMinimize(func() {
 			if app.ShouldHideOnMinimize() {
