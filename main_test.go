@@ -936,3 +936,76 @@ func TestTerminalSmartClipboardPaste(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestRememberedTerminalsAndResumeArgs(t *testing.T) {
+	// 1. Verify ResumeArgs for all 3 AI CLIs
+	if got := strings.Join(clitools.ResumeArgs(clitools.ToolAgy, true), " "); got != "--continue --dangerously-skip-permissions" {
+		t.Fatalf("unexpected agy resume args: %q", got)
+	}
+	if got := strings.Join(clitools.ResumeArgs(clitools.ToolClaude, true), " "); got != "--continue --dangerously-skip-permissions" {
+		t.Fatalf("unexpected claude resume args: %q", got)
+	}
+	if got := strings.Join(clitools.ResumeArgs(clitools.ToolCodex, true), " "); got != "--dangerously-bypass-approvals-and-sandbox resume --last" {
+		t.Fatalf("unexpected codex resume args: %q", got)
+	}
+
+	// 2. Pin/remember a terminal tab, verify persistence across App restart, and reopen it cleanly
+	home := t.TempDir()
+	ws := filepath.Join(t.TempDir(), "my-project")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	tab := app.CreateTerminalTab(ws)
+	rec, ok := app.RememberTerminalTab(tab, "主力项目-AGY", string(clitools.ToolAgy))
+	if !ok || rec.ID == "" || rec.Name != "主力项目-AGY" || rec.CLITool != "agy" || !rec.Resume {
+		t.Fatalf("RememberTerminalTab failed: ok=%v rec=%+v", ok, rec)
+	}
+	app.Close()
+
+	// Reload from disk (simulating app/OS reboot)
+	reloadedCfg, err := config.Load(home)
+	if err != nil || len(reloadedCfg.SavedTerminals) != 1 || reloadedCfg.SavedTerminals[0].Name != "主力项目-AGY" {
+		t.Fatalf("expected 1 persisted SavedTerminal after reload, got %+v err=%v", reloadedCfg.SavedTerminals, err)
+	}
+
+	app2, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New (restarted): %v", err)
+	}
+	defer app2.Close()
+
+	tt := ui.NewTester(app2.View, 1220, 780)
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("★ 记忆终端 (1)") || !tt.HasText("★ 主力项目-AGY") || !tt.HasText("▶ 打开并续聊") {
+		t.Fatalf("expected remembered terminal picker UI after restart, texts=%q", tt.Texts())
+	}
+
+	// Reopen remembered terminal and verify deduplication on second click
+	opened := app2.OpenSavedTerminal(reloadedCfg.SavedTerminals[0], true)
+	if opened == nil || app2.TerminalTabCount() != 1 {
+		t.Fatalf("expected 1 reopened terminal tab, got count=%d", app2.TerminalTabCount())
+	}
+	openedAgain := app2.OpenSavedTerminal(reloadedCfg.SavedTerminals[0], true)
+	if openedAgain == nil || openedAgain.ID != opened.ID || app2.TerminalTabCount() != 1 {
+		t.Fatalf("expected reopening already-open remembered terminal to focus existing tab, count=%d", app2.TerminalTabCount())
+	}
+
+	// Delete remembered terminal and verify clean persistence
+	app2.DeleteSavedTerminal(rec.ID)
+	afterDel, _ := config.Load(home)
+	if len(afterDel.SavedTerminals) != 0 {
+		t.Fatalf("expected 0 saved terminals after delete, got %+v", afterDel.SavedTerminals)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

@@ -1,0 +1,468 @@
+package uiapp
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"mcore/internal/clitools"
+	"mcore/internal/config"
+)
+
+func (a *App) persistSavedTerminals(list []config.SavedTerminal) {
+	copied := append([]config.SavedTerminal(nil), list...)
+	a.savedTerminals.Set(copied)
+	a.cfgMu.Lock()
+	a.cfg.SavedTerminals = copied
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+}
+
+func (a *App) buildCLICommand(id clitools.ToolID, resume bool) string {
+	cmd := string(id)
+	for _, st := range a.cliStatuses.Peek() {
+		if st.ID == id && st.BinaryPath != "" {
+			if _, err := exec.LookPath(string(id)); err != nil {
+				cmd = fmt.Sprintf("& \"%s\"", st.BinaryPath)
+			}
+			break
+		}
+	}
+	autoApprove := a.cliAutoApprove.Peek()
+	var args []string
+	if resume {
+		args = clitools.ResumeArgs(id, autoApprove)
+	} else {
+		args = clitools.LaunchArgs(id, autoApprove)
+	}
+	if len(args) > 0 {
+		cmd = cmd + " " + strings.Join(args, " ")
+	}
+	return cmd
+}
+
+func cliToolBadgeLabel(cli string, resume bool) string {
+	switch strings.ToLower(strings.TrimSpace(cli)) {
+	case string(clitools.ToolAgy):
+		if resume {
+			return "agy 续聊"
+		}
+		return "agy"
+	case string(clitools.ToolClaude):
+		if resume {
+			return "claude 续聊"
+		}
+		return "claude"
+	case string(clitools.ToolCodex):
+		if resume {
+			return "codex 续聊"
+		}
+		return "codex"
+	default:
+		return "纯终端"
+	}
+}
+
+func defaultMemoryName(dir, cli string) string {
+	base := strings.TrimSpace(filepath.Base(strings.TrimSpace(dir)))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "终端"
+	}
+	if cli = strings.TrimSpace(cli); cli != "" {
+		return base + " · " + cli
+	}
+	return base
+}
+
+func (a *App) isTabRemembered(tab *TerminalTab) bool {
+	if tab == nil {
+		return false
+	}
+	memID := strings.TrimSpace(tab.MemoryID.Get())
+	if memID == "" {
+		return false
+	}
+	for _, rec := range a.savedTerminals.Get() {
+		if rec.ID == memID {
+			return true
+		}
+	}
+	return false
+}
+
+// RememberTerminalTab pins (or updates) tab into the persisted remembered-terminals list.
+func (a *App) RememberTerminalTab(tab *TerminalTab, customName, overrideCLI string) (config.SavedTerminal, bool) {
+	dir := a.activeWorkspaceDir()
+	useProxy := a.termUseProxy.Peek()
+	cli := strings.TrimSpace(overrideCLI)
+	memID := ""
+	if tab != nil {
+		if d := strings.TrimSpace(tab.Dir.Peek()); d != "" {
+			dir = d
+		}
+		useProxy = tab.UseProxy.Peek()
+		if cli == "" {
+			cli = strings.TrimSpace(tab.CLITool.Peek())
+		}
+		memID = strings.TrimSpace(tab.MemoryID.Peek())
+	}
+	if dir == "" {
+		a.toast("请先选择工作区目录或打开一个终端")
+		return config.SavedTerminal{}, false
+	}
+	name := strings.TrimSpace(customName)
+	if name == "" {
+		if tab != nil && strings.TrimSpace(tab.Title.Peek()) != "" {
+			name = strings.TrimSpace(tab.Title.Peek())
+			if cli != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(cli)) {
+				name = name + " · " + cli
+			}
+		} else {
+			name = defaultMemoryName(dir, cli)
+		}
+	}
+
+	list := append([]config.SavedTerminal(nil), a.savedTerminals.Peek()...)
+	now := time.Now().Format("01-02 15:04")
+
+	// Update existing linked record or same dir+cli entry in place.
+	idx := -1
+	if memID != "" {
+		for i, r := range list {
+			if r.ID == memID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		for i, r := range list {
+			if strings.EqualFold(filepath.Clean(r.Dir), filepath.Clean(dir)) &&
+				strings.EqualFold(strings.TrimSpace(r.CLITool), cli) {
+				idx = i
+				memID = r.ID
+				break
+			}
+		}
+	}
+
+	if memID == "" {
+		memID = fmt.Sprintf("mem-%d", time.Now().UnixNano())
+	}
+	rec := config.SavedTerminal{
+		ID:       memID,
+		Name:     name,
+		Dir:      dir,
+		UseProxy: useProxy,
+		CLITool:  cli,
+		Resume:   cli != "",
+		SavedAt:  now,
+	}
+	if idx >= 0 {
+		list[idx] = rec
+	} else {
+		list = append([]config.SavedTerminal{rec}, list...)
+	}
+
+	if tab != nil {
+		tab.MemoryID.Set(rec.ID)
+		if cli != "" {
+			tab.CLITool.Set(cli)
+		}
+		if strings.TrimSpace(customName) != "" {
+			tab.Title.Set(name)
+		}
+	}
+	a.persistSavedTerminals(list)
+	a.termMemoryNote.Set("")
+	a.toast("已标记记忆终端: " + rec.Name)
+	return rec, true
+}
+
+// ToggleRememberTerminalTab pins an unpinned terminal tab or unpins a remembered one.
+func (a *App) ToggleRememberTerminalTab(tab *TerminalTab) {
+	if tab == nil {
+		return
+	}
+	if memID := strings.TrimSpace(tab.MemoryID.Peek()); memID != "" {
+		a.DeleteSavedTerminal(memID)
+		return
+	}
+	a.RememberTerminalTab(tab, "", "")
+}
+
+// syncRememberedTab keeps a linked SavedTerminal entry aligned when its tab updates dir/proxy/CLI.
+func (a *App) syncRememberedTab(tab *TerminalTab) {
+	if tab == nil {
+		return
+	}
+	memID := strings.TrimSpace(tab.MemoryID.Peek())
+	if memID == "" {
+		return
+	}
+	list := append([]config.SavedTerminal(nil), a.savedTerminals.Peek()...)
+	changed := false
+	for i := range list {
+		if list[i].ID == memID {
+			if d := strings.TrimSpace(tab.Dir.Peek()); d != "" {
+				list[i].Dir = d
+			}
+			list[i].UseProxy = tab.UseProxy.Peek()
+			if c := strings.TrimSpace(tab.CLITool.Peek()); c != "" {
+				list[i].CLITool = c
+				list[i].Resume = true
+			}
+			list[i].SavedAt = time.Now().Format("01-02 15:04")
+			changed = true
+			break
+		}
+	}
+	if changed {
+		a.persistSavedTerminals(list)
+	}
+}
+
+// DeleteSavedTerminal removes a remembered terminal by ID and unlinks any live tab pointing to it.
+func (a *App) DeleteSavedTerminal(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	cur := a.savedTerminals.Peek()
+	next := make([]config.SavedTerminal, 0, len(cur))
+	removedName := ""
+	for _, r := range cur {
+		if r.ID == id {
+			removedName = r.Name
+			continue
+		}
+		next = append(next, r)
+	}
+	for _, tab := range a.termTabs.Peek() {
+		if tab != nil && tab.MemoryID.Peek() == id {
+			tab.MemoryID.Set("")
+		}
+	}
+	a.persistSavedTerminals(next)
+	if removedName != "" {
+		a.toast("已取消记忆终端: " + removedName)
+	}
+}
+
+// OpenSavedTerminal reopens a remembered terminal tab (or focuses it if already open)
+// and automatically runs the resume command for agy / claude / codex when resume is true.
+func (a *App) OpenSavedTerminal(rec config.SavedTerminal, resume bool) *TerminalTab {
+	a.activeNav.Set(NavTerminal)
+
+	// If already open, switch straight to it instead of spawning a duplicate.
+	for _, existing := range a.termTabs.Peek() {
+		if existing != nil && existing.MemoryID.Peek() == rec.ID && existing.Term.Peek() != nil {
+			a.activeTermID.Set(existing.ID)
+			if existing.viewEl.Valid() {
+				existing.viewEl.Focus()
+			}
+			a.toast("已切换到已打开的记忆终端: " + rec.Name)
+			return existing
+		}
+	}
+
+	tab := a.createTerminalTabWithOpts(rec.Dir, rec.UseProxy, rec.Name, rec.CLITool, rec.ID)
+	if tab == nil {
+		return nil
+	}
+
+	cliID := clitools.ToolID(strings.TrimSpace(rec.CLITool))
+	if cliID == clitools.ToolAgy || cliID == clitools.ToolClaude || cliID == clitools.ToolCodex {
+		cmd := a.buildCLICommand(cliID, resume)
+		go func(target *TerminalTab, launchCmd string) {
+			// Give the freshly spawned shell a brief moment to initialize before sending the resume command.
+			time.Sleep(900 * time.Millisecond)
+			a.post(func() {
+				if t := target.Term.Peek(); t != nil {
+					t.Send([]byte(launchCmd + "\r"))
+					if a.activeTermID.Peek() == target.ID && target.viewEl.Valid() {
+						target.viewEl.Focus()
+					}
+				}
+			})
+		}(tab, cmd)
+		if resume {
+			a.toast("已打开记忆终端并自动续聊 " + string(cliID) + ": " + rec.Name)
+		} else {
+			a.toast("已打开记忆终端并新建 " + string(cliID) + " 会话: " + rec.Name)
+		}
+		return tab
+	}
+
+	a.toast("已打开记忆终端: " + rec.Name)
+	return tab
+}
+
+// RestoreAllSavedTerminals opens every saved terminal that is not already running.
+func (a *App) RestoreAllSavedTerminals() {
+	list := a.savedTerminals.Peek()
+	if len(list) == 0 {
+		a.toast("暂无已保存的记忆终端")
+		return
+	}
+	opened := 0
+	for _, rec := range list {
+		already := false
+		for _, existing := range a.termTabs.Peek() {
+			if existing != nil && existing.MemoryID.Peek() == rec.ID && existing.Term.Peek() != nil {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		a.OpenSavedTerminal(rec, rec.Resume || rec.CLITool != "")
+		opened++
+	}
+	if opened == 0 {
+		a.toast("所有记忆终端均已处于打开状态")
+	} else {
+		a.toast(fmt.Sprintf("已一键恢复 %d 个记忆终端", opened))
+	}
+}
+
+func (a *App) terminalMemoryDrawer() {
+	ui.Show(a.showTermMemory, func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(10, 16),
+			s.Gap(8),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			// Header row
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Text("★ 记忆终端").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+					ui.Text("标记保存目录、代理模式与 AI 工具，重启后一键回到原对话框").Style(stMuted)
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Show(func() bool { return len(a.savedTerminals.Get()) > 0 }, func() {
+						ui.PrimaryButton("▶ 一键全部恢复").
+							Tooltip("打开所有已记忆的终端，并自动恢复各自目录与 AI 续聊会话").
+							Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+							OnClick(a.RestoreAllSavedTerminals)
+					})
+					ui.Button("收起").
+						Style(stGhostBtn).
+						OnClick(func() { a.showTermMemory.Set(false) })
+				})
+			})
+
+			// Quick save bar: remark name + resume CLI selector + save active terminal
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.TextInput(a.termMemoryNote).
+					Placeholder("输入记忆备注名（留空自动用目录名）").
+					Label("记忆终端备注").
+					Style(s.Width(220))
+
+				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
+					ui.Text("恢复后自动:").Style(stMuted)
+					for _, opt := range []struct {
+						ID    string
+						Label string
+					}{
+						{"", "自动/纯终端"},
+						{string(clitools.ToolAgy), "agy 续聊"},
+						{string(clitools.ToolClaude), "claude 续聊"},
+						{string(clitools.ToolCodex), "codex 续聊"},
+					} {
+						o := opt
+						ui.Button(o.Label).
+							Style(
+								stPillBtn,
+								s.When(func() bool { return a.termMemoryCLI.Get() == o.ID },
+									s.Background(s.Palette.Accent),
+									s.BorderColor(s.Palette.Accent),
+									s.TextColor(s.Palette.AccentText),
+									s.FontWeight(s.Semibold),
+								),
+							).
+							OnClick(func() { a.termMemoryCLI.Set(o.ID) })
+					}
+				})
+
+				ui.PrimaryButton("★ 标记记住当前终端").
+					Tooltip("保存当前激活终端的目录、直连/代理模式及 AI 对话工具到记忆框").
+					Style(s.Padding(4, 12), s.Radius(6), s.FontSize(11)).
+					OnClick(func() {
+						a.RememberTerminalTab(a.peekActiveTerminalTab(), a.termMemoryNote.Peek(), a.termMemoryCLI.Peek())
+					})
+			})
+
+			// Saved terminals selector list
+			ui.DynamicOn(func() string {
+				var b strings.Builder
+				for _, r := range a.savedTerminals.Get() {
+					fmt.Fprintf(&b, "%s|%s|%s|%v|%s|%v;", r.ID, r.Name, r.Dir, r.UseProxy, r.CLITool, r.Resume)
+				}
+				return b.String()
+			}, func(_ string) {
+				list := a.savedTerminals.Peek()
+				if len(list) == 0 {
+					ui.Text("还没有已记忆的终端：点上方「★ 标记记住当前终端」或点击任意标签页上的 ☆ 即可保存").Style(stMuted)
+					return
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
+					for _, item := range list {
+						rec := item
+						ui.Row().Style(
+							stToolRow,
+							s.Padding(6, 10),
+							s.Align(s.Center),
+							s.Gap(8),
+						).Children(func() {
+							ui.Column().Style(s.Gap(2)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+									ui.Text("★ "+rec.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+									ui.Badge(cliToolBadgeLabel(rec.CLITool, rec.Resume || rec.CLITool != "")).Style(stBadgeAccent)
+									if rec.UseProxy {
+										ui.Badge("代理").Style(stBadgeSuccess)
+									} else {
+										ui.Badge("直连")
+									}
+								})
+								ui.Text(rec.Dir).Style(stMuted, s.NoWrap(true))
+							})
+
+							ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+								openLabel := "▶ 打开"
+								if rec.CLITool != "" {
+									openLabel = "▶ 打开并续聊"
+								}
+								ui.PrimaryButton(openLabel).
+									Tooltip("打开此记忆终端；若绑定了 agy / claude / codex 将自动续接上次对话").
+									Style(s.Padding(3, 9), s.Radius(6), s.FontSize(11)).
+									OnClick(func() { a.OpenSavedTerminal(rec, true) })
+
+								if rec.CLITool != "" {
+									ui.Button("新对话").
+										Tooltip("以全新的 " + rec.CLITool + " 对话启动（不续聊）").
+										Style(stRowBtn).
+										OnClick(func() { a.OpenSavedTerminal(rec, false) })
+								}
+
+								ui.Button("×").
+									Tooltip("从记忆框中删除此终端").
+									Style(stGhostBtn).
+									OnClick(func() { a.DeleteSavedTerminal(rec.ID) })
+							})
+						})
+					}
+				})
+			})
+		})
+	})
+}

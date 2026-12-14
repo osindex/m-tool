@@ -97,12 +97,16 @@ type App struct {
 	proxyShowPorts    *ui.Signal[bool]
 	proxyBusy         *ui.Signal[bool]
 
-	// Multi-Terminal signals (multiple tabs with independent workspace dirs & direct/proxy state)
-	termMu       sync.Mutex
-	termCounter  int
-	termTabs     *ui.Signal[[]*TerminalTab]
-	activeTermID *ui.Signal[string]
-	termUseProxy *ui.Signal[bool] // default proxy mode for newly created terminal tabs
+	// Multi-Terminal signals (multiple tabs with independent workspace dirs, direct/proxy & memory)
+	termMu           sync.Mutex
+	termCounter      int
+	termTabs         *ui.Signal[[]*TerminalTab]
+	activeTermID     *ui.Signal[string]
+	termUseProxy     *ui.Signal[bool] // default proxy mode for newly created terminal tabs
+	savedTerminals   *ui.Signal[[]config.SavedTerminal]
+	showTermMemory   *ui.Signal[bool]
+	termMemoryNote   *ui.Signal[string]
+	termMemoryCLI    *ui.Signal[string] // "" | "agy" | "claude" | "codex"
 
 	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
 	cliStatuses    *ui.Signal[[]clitools.ToolStatus]
@@ -315,6 +319,10 @@ func New(homeDir string) (*App, error) {
 		termTabs:          ui.NewSignalFunc([]*TerminalTab(nil), nil),
 		activeTermID:      ui.NewSignal(""),
 		termUseProxy:      ui.NewSignal(cfg.TerminalUseProxy),
+		savedTerminals:    ui.NewSignalFunc(append([]config.SavedTerminal(nil), cfg.SavedTerminals...), nil),
+		showTermMemory:    ui.NewSignal(len(cfg.SavedTerminals) > 0),
+		termMemoryNote:    ui.NewSignal(""),
+		termMemoryCLI:     ui.NewSignal(""),
 		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
 		cliInstalling:     ui.NewSignal(""),
 		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),

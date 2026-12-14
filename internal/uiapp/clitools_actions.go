@@ -3,7 +3,6 @@ package uiapp
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -227,21 +226,14 @@ func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 	if t == nil {
 		return
 	}
-	cmd := string(id)
-	for _, st := range a.cliStatuses.Peek() {
-		if st.ID == id && st.BinaryPath != "" {
-			if _, err := exec.LookPath(string(id)); err != nil {
-				cmd = fmt.Sprintf("& \"%s\"", st.BinaryPath)
-			}
-			break
-		}
-	}
-	autoApprove := a.cliAutoApprove.Peek()
-	if args := clitools.LaunchArgs(id, autoApprove); len(args) > 0 {
-		cmd = cmd + " " + strings.Join(args, " ")
+	cmd := a.buildCLICommand(id, false)
+	if id == clitools.ToolAgy || id == clitools.ToolClaude || id == clitools.ToolCodex {
+		tab.CLITool.Set(string(id))
+		a.syncRememberedTab(tab)
 	}
 	t.Send([]byte(cmd + "\r"))
 	a.focusActiveTerminal()
+	autoApprove := a.cliAutoApprove.Peek()
 	if autoApprove && len(clitools.LaunchArgs(id, true)) > 0 {
 		a.toast("已以最高权限（免确认）在终端 [" + tab.Title.Peek() + "] 启动 " + string(id))
 		return

@@ -90,6 +90,8 @@ type TerminalTab struct {
 	Dir      *ui.Signal[string]
 	UseProxy *ui.Signal[bool]
 	HasProxy *ui.Signal[bool]
+	CLITool  *ui.Signal[string]
+	MemoryID *ui.Signal[string]
 	Term     *ui.Signal[*terminal.Terminal]
 	Err      *ui.Signal[string]
 	viewEl   ui.Element
@@ -456,6 +458,10 @@ func (a *App) makeTerminalTitle(dir string) string {
 
 // CreateTerminalTab spawns a new independent terminal tab in dir (defaults to global workspace).
 func (a *App) CreateTerminalTab(dir string) *TerminalTab {
+	return a.createTerminalTabWithOpts(dir, a.termUseProxy.Peek(), "", "", "")
+}
+
+func (a *App) createTerminalTabWithOpts(dir string, useProxy bool, customTitle, cliTool, memoryID string) *TerminalTab {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		dir = a.activeWorkspaceDir()
@@ -466,7 +472,6 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 		}
 	}
 
-	useProxy := a.termUseProxy.Peek()
 	env, injected := a.BuildTerminalEnv(useProxy)
 
 	a.termMu.Lock()
@@ -474,13 +479,18 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 	id := fmt.Sprintf("term-%d", a.termCounter)
 	a.termMu.Unlock()
 
-	title := a.makeTerminalTitle(dir)
+	title := strings.TrimSpace(customTitle)
+	if title == "" {
+		title = a.makeTerminalTitle(dir)
+	}
 	tab := &TerminalTab{
 		ID:       id,
 		Title:    ui.NewSignal(title),
 		Dir:      ui.NewSignal(dir),
 		UseProxy: ui.NewSignal(useProxy),
 		HasProxy: ui.NewSignal(injected),
+		CLITool:  ui.NewSignal(strings.TrimSpace(cliTool)),
+		MemoryID: ui.NewSignal(strings.TrimSpace(memoryID)),
 		Term:     ui.NewSignal[*terminal.Terminal](nil),
 		Err:      ui.NewSignal(""),
 	}
@@ -589,6 +599,7 @@ func (a *App) cdTabToDir(tab *TerminalTab, dir string) {
 			t.Send([]byte(fmt.Sprintf("cd %q\r", dir)))
 		}
 	}
+	a.syncRememberedTab(tab)
 	a.toast("当前终端已切换到目录: " + filepath.Base(dir))
 }
 
@@ -725,6 +736,7 @@ func (a *App) setTerminalProxyMode(useProxy bool) {
 	tab := a.peekActiveTerminalTab()
 	if tab != nil {
 		tab.UseProxy.Set(useProxy)
+		a.syncRememberedTab(tab)
 	}
 	hasRunningTerm := tab != nil && tab.Term.Peek() != nil
 	if useProxy {
@@ -907,6 +919,33 @@ func (a *App) terminalView() {
 							}
 						})
 
+					ui.Button(func() string {
+						if a.isTabRemembered(t) {
+							return "★"
+						}
+						return "☆"
+					}).
+						Tooltip(func() string {
+							if a.isTabRemembered(t) {
+								return "已标记记忆（点击取消记忆）"
+							}
+							return "标记记忆此终端（重启后可在记忆框一键恢复目录与对话）"
+						}).
+						Style(
+							s.Padding(0, 3),
+							s.Radius(4),
+							s.FontSize(12),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Dynamic(func() s.Attr {
+								if a.isTabRemembered(t) {
+									return s.TextColor(s.Palette.Warning)
+								}
+								return s.TextColor(s.Palette.TextMuted)
+							}),
+						).
+						OnClick(func() { a.ToggleRememberTerminalTab(t) })
+
 					ui.Button("×").
 						Tooltip("关闭此终端标签页").
 						Style(
@@ -929,12 +968,35 @@ func (a *App) terminalView() {
 					a.CreateTerminalTab(a.activeWorkspaceDir())
 				})
 
+			ui.Button(func() string {
+				n := len(a.savedTerminals.Get())
+				if n > 0 {
+					return fmt.Sprintf("★ 记忆终端 (%d)", n)
+				}
+				return "★ 记忆终端"
+			}).
+				Tooltip("打开/收起记忆终端选择框（重启后可一键回到标记保存的终端与 AI 对话）").
+				Style(
+					stRowBtn,
+					s.When(func() bool { return a.showTermMemory.Get() },
+						s.Background(s.Palette.Selection),
+						s.BorderColor(s.Palette.Accent),
+						s.FontWeight(s.Semibold),
+					),
+				).
+				OnClick(func() {
+					a.showTermMemory.Set(!a.showTermMemory.Peek())
+				})
+
 			ui.Show(func() bool { return len(a.termTabs.Get()) > 0 }, func() {
 				ui.Text(func() string {
 					return fmt.Sprintf("共 %d 个终端会话（支持多工作区并行）", len(a.termTabs.Get()))
 				}).Style(stMuted)
 			})
 		})
+
+		// Remembered Terminals Picker Box (pin, rename, reopen & auto-resume agy / claude / codex)
+		a.terminalMemoryDrawer()
 
 		// High-Visibility Direct / Proxy Environment Status Strip for the Active Tab.
 		ui.Row().Style(s.Dynamic(func() s.Attr {

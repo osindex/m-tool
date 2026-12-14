@@ -27,6 +27,18 @@ type RecentNode struct {
 	UsedAt     string `json:"used_at,omitempty"`
 }
 
+// SavedTerminal stores a user-pinned terminal workspace, network mode, and AI CLI tool
+// so the user can reopen it and resume the previous CLI conversation after restarting.
+type SavedTerminal struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Dir      string `json:"dir"`
+	UseProxy bool   `json:"use_proxy"`
+	CLITool  string `json:"cli_tool,omitempty"` // "" | "agy" | "claude" | "codex"
+	Resume   bool   `json:"resume,omitempty"`
+	SavedAt  string `json:"saved_at,omitempty"`
+}
+
 // Config holds persisted MCore configuration (no account login required).
 type Config struct {
 	// LLM & Image Studio settings.
@@ -49,9 +61,10 @@ type Config struct {
 	AutoStartOnDrop   bool         `json:"auto_start_on_drop"`
 	TerminalUseProxy  bool         `json:"terminal_use_proxy"`
 	TerminalInjectLLM bool         `json:"terminal_inject_llm,omitempty"`
-	TerminalFont      string       `json:"terminal_font,omitempty"`
-	TerminalFontSize  float32      `json:"terminal_font_size,omitempty"`
-	CLIAutoApprove    *bool        `json:"cli_auto_approve,omitempty"`
+	TerminalFont      string          `json:"terminal_font,omitempty"`
+	TerminalFontSize  float32         `json:"terminal_font_size,omitempty"`
+	SavedTerminals    []SavedTerminal `json:"saved_terminals,omitempty"`
+	CLIAutoApprove    *bool           `json:"cli_auto_approve,omitempty"`
 	ProxyDirs        []string     `json:"proxy_dirs,omitempty"`
 	ImportedFiles    []string     `json:"imported_files,omitempty"`
 	LastNodeID       string       `json:"last_node_id,omitempty"`

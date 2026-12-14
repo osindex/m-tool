@@ -49,6 +49,30 @@ func LaunchArgs(id ToolID, autoApprove bool) []string {
 	}
 }
 
+// ResumeArgs returns the CLI arguments to resume the most recent conversation in the
+// current workspace directory (used when reopening a remembered terminal after restart).
+func ResumeArgs(id ToolID, autoApprove bool) []string {
+	switch id {
+	case ToolCodex:
+		if autoApprove {
+			return []string{"--dangerously-bypass-approvals-and-sandbox", "resume", "--last"}
+		}
+		return []string{"resume", "--last"}
+	case ToolAgy:
+		if autoApprove {
+			return []string{"--continue", "--dangerously-skip-permissions"}
+		}
+		return []string{"--continue"}
+	case ToolClaude:
+		if autoApprove {
+			return []string{"--continue", "--dangerously-skip-permissions"}
+		}
+		return []string{"--continue"}
+	default:
+		return LaunchArgs(id, autoApprove)
+	}
+}
+
 // EgoDownloadURL is the official Ego Lite desktop browser download page.
 const EgoDownloadURL = "https://lite.ego.app/"
 
