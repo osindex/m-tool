@@ -615,7 +615,9 @@ func (a *App) toast(msg string) {
 }
 
 func (a *App) copyTextToClipboard(text string) {
-	if a.Window != nil {
+	if a.uiCtx != nil {
+		a.uiCtx.Clipboard().SetText(text)
+	} else if a.Window != nil {
 		mygo.Clipboard.WriteText(text)
 	}
 	a.toast("已复制到剪贴板")

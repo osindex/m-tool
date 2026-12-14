@@ -594,7 +594,7 @@ func (a *App) NotesWindowView() {
 									})
 								})
 							} else if n.Text != "" {
-								ui.Text(n.Text).Style(s.FontSize(13), s.TextColor(s.Palette.Text), s.Wrap(true))
+								ui.Text(n.Text).Selectable().Style(s.FontSize(13), s.TextColor(s.Palette.Text), s.Wrap(true))
 							}
 
 							if len(n.Images) > 0 {

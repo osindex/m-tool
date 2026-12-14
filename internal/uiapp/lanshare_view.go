@@ -827,6 +827,7 @@ func (a *App) lanChatAndTransferPane() {
 				}
 				for _, item := range filtered {
 					m := item
+					msgText := m.Text
 					timeStr := m.At.Local().Format("15:04:05")
 					if m.Self {
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
@@ -839,13 +840,19 @@ func (a *App) lanChatAndTransferPane() {
 								s.BorderWidth(1),
 								s.BorderColor(s.Palette.Accent),
 							).Children(func() {
-								ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Justify(s.End)).Children(func() {
-									if m.Kind == "file" {
-										ui.Badge("文件").Style(stBadgeSuccess)
-									}
-									ui.Text("我 ("+m.FromName+") · "+timeStr).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+								ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+										if m.Kind == "file" {
+											ui.Badge("文件").Style(stBadgeSuccess)
+										}
+										ui.Text("我 ("+m.FromName+") · "+timeStr).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+									})
+									ui.Button("复制").
+										Tooltip("复制这条消息内容").
+										Style(stGhostBtn, s.Padding(1, 5), s.FontSize(10)).
+										OnClick(func() { a.copyTextToClipboard(msgText) })
 								})
-								ui.Text(m.Text).Style(s.FontSize(13), s.TextColor(s.Palette.Text))
+								ui.Text(msgText).Selectable().Style(s.FontSize(13), s.TextColor(s.Palette.Text))
 							})
 						})
 						continue
@@ -853,13 +860,19 @@ func (a *App) lanChatAndTransferPane() {
 					sender := a.lanPeerDisplayNameReactive(m.FromPeer, m.FromName)
 					ui.Row().Style(s.Width(s.Fill), s.Justify(s.Start)).Children(func() {
 						ui.Column().Style(stUserBubble, s.MaxWidth(480)).Children(func() {
-							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-								if m.Kind == "file" {
-									ui.Badge("文件").Style(stBadgeSuccess)
-								}
-								ui.Text(sender+" · "+timeStr).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									if m.Kind == "file" {
+										ui.Badge("文件").Style(stBadgeSuccess)
+									}
+									ui.Text(sender+" · "+timeStr).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+								})
+								ui.Button("复制").
+									Tooltip("复制这条消息内容").
+									Style(stGhostBtn, s.Padding(1, 5), s.FontSize(10)).
+									OnClick(func() { a.copyTextToClipboard(msgText) })
 							})
-							ui.Text(m.Text).Style(s.FontSize(13), s.TextColor(s.Palette.Text))
+							ui.Text(msgText).Selectable().Style(s.FontSize(13), s.TextColor(s.Palette.Text))
 						})
 					})
 				}
