@@ -49,14 +49,26 @@ type Plugin struct {
 
 // PluginDirs returns the ordered directories scanned for external proxy plugins.
 func PluginDirs(homeDir string) []string {
+	exe, _ := os.Executable()
+	cwd, _ := os.Getwd()
+	return pluginDirsFor(homeDir, exe, cwd)
+}
+
+func pluginDirsFor(homeDir, exePath, cwd string) []string {
 	var candidates []string
 	if strings.TrimSpace(homeDir) != "" {
 		candidates = append(candidates, filepath.Join(homeDir, "plugins"))
 	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "plugins"))
+	if strings.TrimSpace(exePath) != "" {
+		exeDir := filepath.Dir(exePath)
+		candidates = append(candidates, filepath.Join(exeDir, "plugins"))
+		// macOS .app bundle stores bundled binaries/assets in Contents/Resources/plugins
+		// while the executable lives in Contents/MacOS/<name>.
+		if strings.EqualFold(filepath.Base(exeDir), "MacOS") {
+			candidates = append(candidates, filepath.Join(exeDir, "..", "Resources", "plugins"))
+		}
 	}
-	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+	if strings.TrimSpace(cwd) != "" {
 		candidates = append(candidates, filepath.Join(cwd, "plugins"))
 	}
 

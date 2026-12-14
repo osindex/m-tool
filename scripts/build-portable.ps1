@@ -49,12 +49,33 @@ $shaPath      = Join-Path $buildDir "SHA256SUMS.txt"
 if (Test-Path $stagingRoot) {
     Remove-Item -Recurse -Force $stagingRoot
 }
-New-Item -ItemType Directory -Force -Path $stagingDir, (Join-Path $stagingDir "data"), (Join-Path $stagingDir "proxies"), (Join-Path $stagingDir "plugins") | Out-Null
+$stagingPluginDir = Join-Path $stagingDir "plugins\mihomo"
+New-Item -ItemType Directory -Force -Path $stagingDir, (Join-Path $stagingDir "data"), (Join-Path $stagingDir "proxies"), $stagingPluginDir | Out-Null
 
 $items = Get-ChildItem -Path $winOut -Exclude "*-setup-*.exe","*.tar.gz","update-*.json","*.delta","install.ps1",".mygo-files"
 foreach ($it in $items) {
     Copy-Item -Path $it.FullName -Destination $stagingDir -Recurse -Force
 }
+
+Write-Host "==> Building universal proxy plugin (mcore-plugin-mihomo.exe)..."
+Push-Location $appDir
+try {
+    go build -ldflags="-s -w" -o (Join-Path $stagingPluginDir "mcore-plugin-mihomo.exe") ./cmd/mcore-plugin-mihomo
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+$pluginManifest = @{
+    id             = "mihomo"
+    name           = "Mihomo 通用内核"
+    version        = "1.0.0"
+    description    = "支持 VLESS-REALITY / XTLS-Vision / VMess / Trojan / Hysteria2 / TUIC / Clash JSON & YAML"
+    binary_windows = "mcore-plugin-mihomo.exe"
+    binary_darwin  = "mcore-plugin-mihomo"
+    binary_linux   = "mcore-plugin-mihomo"
+    extensions     = @(".json", ".yaml", ".yml", ".txt", ".uri", ".list", ".sub", ".conf")
+} | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText((Join-Path $stagingPluginDir "plugin.json"), $pluginManifest, [System.Text.UTF8Encoding]::new($false))
 
 if (Test-Path $zipPath) {
     Remove-Item -Force $zipPath

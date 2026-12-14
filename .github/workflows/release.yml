@@ -54,11 +54,27 @@ jobs:
 
           $name = "MCore-v$ver-windows-amd64-portable"
           $stage = Join-Path "dist-win" $name
-          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "data"), (Join-Path $stage "proxies"), (Join-Path $stage "plugins") | Out-Null
+          $pluginDir = Join-Path $stage "plugins\mihomo"
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "data"), (Join-Path $stage "proxies"), $pluginDir | Out-Null
           $items = Get-ChildItem "build/windows-amd64" -Exclude "*-setup-*.exe","*.tar.gz","update-*.json","*.delta","install.ps1",".mygo-files"
           foreach ($it in $items) {
             Copy-Item $it.FullName $stage -Recurse -Force
           }
+
+          # Bundle open-source universal proxy plugin (mcore-plugin-mihomo)
+          go build -ldflags="-s -w" -o (Join-Path $pluginDir "mcore-plugin-mihomo.exe") ./cmd/mcore-plugin-mihomo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pluginManifest = @{
+            id             = "mihomo"
+            name           = "Mihomo 通用内核"
+            version        = "1.0.0"
+            description    = "支持 VLESS-REALITY / XTLS-Vision / VMess / Trojan / Hysteria2 / TUIC / Clash JSON & YAML"
+            binary_windows = "mcore-plugin-mihomo.exe"
+            binary_darwin  = "mcore-plugin-mihomo"
+            binary_linux   = "mcore-plugin-mihomo"
+            extensions     = @(".json", ".yaml", ".yml", ".txt", ".uri", ".list", ".sub", ".conf")
+          } | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path $pluginDir "plugin.json"), $pluginManifest, [System.Text.UTF8Encoding]::new($false))
 
           $zipPath = "dist-win/$name.zip"
           Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal -Force
@@ -103,6 +119,32 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           fi
+          # Build universal (arm64 + amd64) mcore-plugin-mihomo into resources/darwin/plugins/mihomo/
+          # so mygo embeds and signs it directly inside MCore.app/Contents/Resources/plugins/mihomo/.
+          PLUGIN_DIR="resources/darwin/plugins/mihomo"
+          rm -rf "resources/darwin/plugins"
+          mkdir -p "${PLUGIN_DIR}"
+          trap 'rm -rf "resources/darwin/plugins"' EXIT
+
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o "${PLUGIN_DIR}/mcore-plugin-mihomo-arm64" ./cmd/mcore-plugin-mihomo
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o "${PLUGIN_DIR}/mcore-plugin-mihomo-amd64" ./cmd/mcore-plugin-mihomo
+          lipo -create -output "${PLUGIN_DIR}/mcore-plugin-mihomo" "${PLUGIN_DIR}/mcore-plugin-mihomo-arm64" "${PLUGIN_DIR}/mcore-plugin-mihomo-amd64"
+          rm -f "${PLUGIN_DIR}/mcore-plugin-mihomo-arm64" "${PLUGIN_DIR}/mcore-plugin-mihomo-amd64"
+          chmod +x "${PLUGIN_DIR}/mcore-plugin-mihomo"
+
+          cat > "${PLUGIN_DIR}/plugin.json" <<'EOF'
+          {
+            "id": "mihomo",
+            "name": "Mihomo 通用内核",
+            "version": "1.0.0",
+            "description": "支持 VLESS-REALITY / XTLS-Vision / VMess / Trojan / Hysteria2 / TUIC / Clash JSON & YAML",
+            "binary_windows": "mcore-plugin-mihomo.exe",
+            "binary_darwin": "mcore-plugin-mihomo",
+            "binary_linux": "mcore-plugin-mihomo",
+            "extensions": [".json", ".yaml", ".yml", ".txt", ".uri", ".list", ".sub", ".conf"]
+          }
+          EOF
+
           go tool mygo build -platform darwin/universal -version "${VER}" -skip-notarize
           mkdir -p dist-mac
           if ls build/darwin-universal/*.dmg >/dev/null 2>&1; then

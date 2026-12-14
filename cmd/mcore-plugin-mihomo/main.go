@@ -317,8 +317,10 @@ func findMihomoBinary() (string, error) {
 	} else {
 		cands = []string{
 			filepath.Join(home, ".mcore", "bin", "mihomo"),
-			"/usr/local/bin/mihomo",
+			filepath.Join(home, ".mcore", "plugins", "mihomo", "mihomo"),
+			filepath.Join(home, "Library", "Application Support", "MCore", "plugins", "mihomo", "mihomo"),
 			"/opt/homebrew/bin/mihomo",
+			"/usr/local/bin/mihomo",
 		}
 	}
 	for _, c := range cands {
@@ -328,6 +330,9 @@ func findMihomoBinary() (string, error) {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
 			return c, nil
 		}
+	}
+	if runtime.GOOS == "darwin" {
+		return "", fmt.Errorf("未找到 mihomo 内核（请执行 brew install mihomo，或将 mihomo 放入 MCore 插件目录 plugins/mihomo/）")
 	}
 	return "", fmt.Errorf("未找到 mihomo 可执行文件（请将 %s 放到 plugins/mihomo/ 目录或加入 PATH）", exeName)
 }

@@ -1,6 +1,9 @@
 # Build artifacts & portable packages
 build/
 dist/
+dist-win/
+dist-mac/
+resources/darwin/plugins/
 *.exe
 *.zip
 *.dmg

@@ -425,3 +425,27 @@ func TestStandardParserRejectsVLESSRealityForPluginDelegation(t *testing.T) {
 		t.Fatalf("expected built-in standard parser to reject Clash JSON VLESS REALITY node for plugin delegation")
 	}
 }
+
+func TestPluginDirsIncludesMacOSBundleResources(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	exe := filepath.Join(root, "MCore.app", "Contents", "MacOS", "MCore")
+	wantResources := filepath.Join(root, "MCore.app", "Contents", "Resources", "plugins")
+
+	dirs := pluginDirsFor(home, exe, root)
+	found := false
+	for _, d := range dirs {
+		if strings.EqualFold(filepath.Clean(d), filepath.Clean(wantResources)) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected macOS bundle Resources/plugins dir %q in %v", wantResources, dirs)
+	}
+	// User home plugins dir must still have higher priority than bundled Resources/plugins.
+	wantHome := filepath.Join(home, "plugins")
+	if len(dirs) == 0 || !strings.EqualFold(filepath.Clean(dirs[0]), filepath.Clean(wantHome)) {
+		t.Fatalf("expected home plugins dir %q first for user override priority, got %v", wantHome, dirs)
+	}
+}
