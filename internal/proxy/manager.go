@@ -515,6 +515,54 @@ func ProbeLatency(ctx context.Context, homeDir string, entry Entry, probeURL str
 	return elapsed, resp.StatusCode, nil
 }
 
+// ProbeActiveHTTPProxy checks end-to-end health through an already-running local HTTP proxy
+// (works identically for built-in standard gateways and external plugins without spawning new processes).
+func ProbeActiveHTTPProxy(ctx context.Context, httpAddr string, probeURL string) (time.Duration, int, error) {
+	httpAddr = strings.TrimSpace(httpAddr)
+	if httpAddr == "" {
+		return 0, 0, fmt.Errorf("本地 HTTP 代理地址为空")
+	}
+	if strings.TrimSpace(probeURL) == "" {
+		probeURL = "https://www.gstatic.com/generate_204"
+	}
+	proxyURL, err := url.Parse("http://" + httpAddr)
+	if err != nil {
+		return 0, 0, err
+	}
+	timeout := 5 * time.Second
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DialContext:           (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		DisableKeepAlives:     true,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return elapsed, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return elapsed, resp.StatusCode, nil
+}
+
 func (m *Manager) copySnapLocked() Snapshot {
 	cp := m.snap
 	if m.snap.ActiveEntry != nil {

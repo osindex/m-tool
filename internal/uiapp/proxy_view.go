@@ -103,9 +103,28 @@ func (a *App) startSelectedProxy() {
 }
 
 func (a *App) startProxyEntry(ent proxy.Entry) {
-	if a.proxyBusy.Peek() {
+	a.startProxyEntryInternal(ent, false, "")
+}
+
+// StartProxyEntry starts or switches the proxy engine to the specified entry.
+func (a *App) StartProxyEntry(ent proxy.Entry) {
+	a.startProxyEntry(ent)
+}
+
+// ProxyEntries returns a snapshot of the currently loaded proxy catalog entries.
+func (a *App) ProxyEntries() []proxy.Entry {
+	return append([]proxy.Entry(nil), a.proxyCatalog.Peek().Entries...)
+}
+
+func (a *App) startProxyEntryInternal(ent proxy.Entry, isFailover bool, failoverReason string) {
+	if a.proxyBusy.Peek() && !isFailover {
 		return
 	}
+	a.failoverMu.Lock()
+	a.userStoppedProxy = false
+	a.failoverFails = 0
+	a.failoverMu.Unlock()
+
 	a.selectedNodeID.Set(ent.ID)
 	a.proxyBusy.Set(true)
 
@@ -134,13 +153,40 @@ func (a *App) startProxyEntry(ent proxy.Entry) {
 	go func() {
 		err := a.proxyMgr.Start(ent, opts)
 		snap := a.proxyMgr.Snapshot()
+		if isFailover {
+			a.failoverMu.Lock()
+			a.failoverInFlight = false
+			a.failoverMu.Unlock()
+		}
 		a.post(func() {
 			a.proxyBusy.Set(false)
 			if err != nil {
+				if !isFailover {
+					entCopy := ent
+					if a.triggerFailoverToBackup(&entCopy, "启动失败: "+err.Error()) {
+						return
+					}
+				}
 				a.toast("启动代理失败: " + err.Error())
 				return
 			}
+			a.proxyFailoverActive.Set(isFailover)
+			if !isFailover {
+				a.proxyHealthStatus.Set("")
+				a.proxyFailoverPrimaryID.Set("")
+				a.proxyFailoverPrimaryName.Set("")
+			} else {
+				a.proxyHealthStatus.Set("备用代理接管中")
+			}
 			a.recordConnectedProxy(ent, opts.Mode)
+			if isFailover {
+				if failoverReason != "" {
+					a.toast(fmt.Sprintf("⚡ %s，已切换至备用代理: %s", failoverReason, ent.Node.Name))
+				} else {
+					a.toast("⚡ 已切换至备用代理: " + ent.Node.Name)
+				}
+				return
+			}
 			if snap.PortNotice != "" {
 				a.toast("代理已启动（" + snap.PortNotice + "）")
 				return
@@ -286,6 +332,14 @@ func (a *App) stopProxy() {
 	if a.proxyBusy.Peek() {
 		return
 	}
+	a.failoverMu.Lock()
+	a.userStoppedProxy = true
+	a.failoverFails = 0
+	a.failoverInFlight = false
+	a.failoverMu.Unlock()
+	a.proxyFailoverActive.Set(false)
+	a.proxyHealthStatus.Set("")
+
 	// Explicit user disconnect: clear LastConnected so next launch stays in Direct mode.
 	a.cfgMu.Lock()
 	a.cfg.LastConnected = false
@@ -776,6 +830,9 @@ func (a *App) proxyView() {
 						})
 					})
 
+					// Backup Proxy & Auto-Failover bar.
+					a.proxyFailoverBar()
+
 					// Recent connected VPN/proxy nodes quick-reconnect bar.
 					ui.Show(func() bool { return len(a.proxyRecentNodes.Get()) > 0 }, func() {
 						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
@@ -923,6 +980,11 @@ func (a *App) proxyView() {
 												}, func() {
 													ui.Badge("当前运行").Style(stBadgeSuccess)
 												})
+												ui.Show(func() bool {
+													return a.proxyBackupNodeID.Get() == ent.ID
+												}, func() {
+													ui.Badge("备用").Style(stBadgeWarning)
+												})
 											})
 											ui.Text(ent.DisplaySubtitle()).Style(stMuted, s.NoWrap(true))
 										})
@@ -956,6 +1018,28 @@ func (a *App) proxyView() {
 												}
 												return stMuted
 											}))
+
+											ui.Button(func() string {
+												if a.proxyBackupNodeID.Get() == ent.ID {
+													return "取消备用"
+												}
+												return "设为备用"
+											}).
+												Tooltip("将该节点设为备用代理，当主代理不可用时自动切换").
+												Style(
+													stRowBtn,
+													s.When(func() bool { return a.proxyBackupNodeID.Get() == ent.ID },
+														s.BorderColor(s.Palette.Warning),
+														s.TextColor(s.Palette.Warning),
+													),
+												).
+												OnClick(func() {
+													if a.proxyBackupNodeID.Peek() == ent.ID {
+														a.ClearBackupProxyNode()
+													} else {
+														a.SetBackupProxyNode(ent)
+													}
+												})
 
 											ui.Button("测速").
 												Tooltip("测试该节点真实连通延迟").

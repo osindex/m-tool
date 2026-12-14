@@ -243,7 +243,22 @@ func (a *App) RefreshTray() {
 			Disabled: true,
 		},
 		toggleProxyItem,
-		{
+	}
+	if backup, ok := a.peekBackupProxyEntry(); ok {
+		isBackupActive := snap.Running && snap.ActiveEntry != nil && snap.ActiveEntry.ID == backup.ID
+		if !isBackupActive {
+			b := backup
+			items = append(items, &mygo.MenuItem{
+				ID:    "proxy-switch-backup",
+				Label: "⚡ 切换至备用: " + b.Node.Name,
+				Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+					a.post(func() { a.SwitchToBackupProxy() })
+				},
+			})
+		}
+	}
+	items = append(items,
+		&mygo.MenuItem{
 			ID:    "proxy-mode",
 			Label: "代理模式",
 			Submenu: []*mygo.MenuItem{
@@ -252,7 +267,7 @@ func (a *App) RefreshTray() {
 				modeItem(proxy.ModeLocal, "仅本地端口"),
 			},
 		},
-	}
+	)
 	if len(recentSub) > 0 {
 		items = append(items, &mygo.MenuItem{
 			ID:      "recent-nodes",

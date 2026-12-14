@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -1211,6 +1212,109 @@ func TestCLIMeshRegistrationAndTerminalDrawer(t *testing.T) {
 	if afterUnreg.FullyRegistered() || afterUnreg.AgyMCP || afterUnreg.ClaudeMCP || afterUnreg.CodexMCP {
 		t.Fatalf("expected CLI Mesh unregistered across all 3 CLIs, got %+v", afterUnreg)
 	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestBackupProxyAutoFailover(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	proxiesDir := filepath.Join(ws, "proxies")
+	if err := os.MkdirAll(proxiesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	listText := "# Primary and Backup test nodes\n" +
+		"socks5://127.0.0.1:19101#主节点A\n" +
+		"socks5://127.0.0.1:19102#备用节点B\n"
+	if err := os.WriteFile(filepath.Join(proxiesDir, "failover.txt"), []byte(listText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.ProxyMode = string(proxy.ModeLocal)
+	cfg.SOCKSListen = freeLoopbackAddr(t)
+	cfg.HTTPListen = freeLoopbackAddr(t)
+	cfg.PACListen = freeLoopbackAddr(t)
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	entries := app.ProxyEntries()
+	var primary, backup proxy.Entry
+	for _, e := range entries {
+		if e.Node.Name == "主节点A" {
+			primary = e
+		}
+		if e.Node.Name == "备用节点B" {
+			backup = e
+		}
+	}
+	if primary.ID == "" || backup.ID == "" {
+		t.Fatalf("expected primary & backup entries discovered, got %+v", entries)
+	}
+
+	// 1. Set backup proxy node -> auto-enables BackupAutoFailover and persists to config.json.
+	app.SetBackupProxyNode(backup)
+	app.SetBackupCheckInterval(15)
+	savedCfg, err := config.Load(home)
+	if err != nil || savedCfg.BackupNodeID != backup.ID || !savedCfg.BackupAutoFailover || savedCfg.BackupCheckIntervalSec != 15 {
+		t.Fatalf("expected persisted backup proxy settings, got %+v err=%v", savedCfg, err)
+	}
+
+	// 2. Start primary proxy node in local mode.
+	app.StartProxyEntry(primary)
+	waitForActive := func(wantID string) {
+		t.Helper()
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := app.ProxyManager().Snapshot()
+			if snap.Running && snap.ActiveEntry != nil && snap.ActiveEntry.ID == wantID {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for active proxy %q, current=%+v", wantID, app.ProxyManager().Snapshot())
+	}
+	waitForActive(primary.ID)
+
+	// 3. Inject failing probe: 1st failure does NOT flap, 2nd consecutive failure triggers automatic failover to backup!
+	app.SetProxyHealthProbe(func(_ context.Context, _ string) (time.Duration, int, error) {
+		return 0, 0, errors.New("dial timeout")
+	})
+	healthy, switched := app.CheckActiveProxyHealthNow()
+	if healthy || switched {
+		t.Fatalf("expected 1st failed probe not to switch yet (anti-flap), got healthy=%v switched=%v", healthy, switched)
+	}
+	healthy, switched = app.CheckActiveProxyHealthNow()
+	if healthy || !switched {
+		t.Fatalf("expected 2nd consecutive failed probe to trigger auto-failover, got healthy=%v switched=%v", healthy, switched)
+	}
+	waitForActive(backup.ID)
+
+	// 4. Verify UI renders backup proxy controls & active failover banner cleanly.
+	tt := ui.NewTester(app.View, 1220, 780)
+	if !tt.HasText("备用代理") || !tt.HasText("主代理不可用时自动切换") || !tt.HasText("切回主代理") || !tt.HasText("取消备用") {
+		t.Fatalf("expected backup proxy & active failover banner in proxy view, texts=%q", tt.Texts())
+	}
+
+	// 5. One-click switch back to primary node works cleanly.
+	app.SetProxyHealthProbe(func(_ context.Context, _ string) (time.Duration, int, error) {
+		return 42 * time.Millisecond, 204, nil
+	})
+	app.SwitchBackToPrimaryProxy()
+	waitForActive(primary.ID)
 
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked signal reads: %v", u)

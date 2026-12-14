@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -107,15 +108,28 @@ type App struct {
 	sidebarWidth *ui.Signal[float32]
 
 	// Proxy Workbench signals
-	proxyCatalog       *ui.Signal[proxy.Catalog]
-	proxySourceFilter  *ui.Signal[string] // "" means all sources
-	proxySearch        *ui.Signal[string]
-	selectedNodeID     *ui.Signal[string]
-	proxySnap          *ui.Signal[proxy.Snapshot]
-	proxyMode          *ui.Signal[string]
-	proxyAutoStart     *ui.Signal[bool]
-	proxyAutoReconnect *ui.Signal[bool]
-	proxyRecentNodes   *ui.Signal[[]config.RecentNode]
+	proxyCatalog             *ui.Signal[proxy.Catalog]
+	proxySourceFilter        *ui.Signal[string] // "" means all sources
+	proxySearch              *ui.Signal[string]
+	selectedNodeID           *ui.Signal[string]
+	proxySnap                *ui.Signal[proxy.Snapshot]
+	proxyMode                *ui.Signal[string]
+	proxyAutoStart           *ui.Signal[bool]
+	proxyAutoReconnect       *ui.Signal[bool]
+	proxyBackupNodeID        *ui.Signal[string]
+	proxyBackupAutoFailover  *ui.Signal[bool]
+	proxyBackupIntervalSec   *ui.Signal[int]
+	proxyFailoverActive      *ui.Signal[bool]
+	proxyFailoverPrimaryID   *ui.Signal[string]
+	proxyFailoverPrimaryName *ui.Signal[string]
+	proxyHealthStatus        *ui.Signal[string]
+	failoverMu               sync.Mutex
+	failoverCancel           context.CancelFunc
+	failoverFails            int
+	failoverInFlight         bool
+	userStoppedProxy         bool
+	proxyHealthProbe         func(ctx context.Context, httpAddr string) (time.Duration, int, error)
+	proxyRecentNodes         *ui.Signal[[]config.RecentNode]
 	proxyDragOver      *ui.Signal[bool]
 	proxyLatencies    *ui.Signal[map[string]ProbeResult]
 	proxyLogs         *ui.Signal[[]string]
@@ -338,10 +352,17 @@ func New(homeDir string) (*App, error) {
 		proxySearch:       ui.NewSignal(""),
 		selectedNodeID:    ui.NewSignal(cfg.LastNodeID),
 		proxySnap:         ui.NewSignalFunc(proxy.Snapshot{State: "未连接", Mode: proxy.Mode(cfg.ProxyMode)}, nil),
-		proxyMode:          ui.NewSignal(cfg.ProxyMode),
-		proxyAutoStart:     ui.NewSignal(cfg.AutoStartOnDrop),
-		proxyAutoReconnect: ui.NewSignal(config.BoolOr(cfg.AutoReconnect, true)),
-		proxyRecentNodes:   ui.NewSignalFunc(append([]config.RecentNode(nil), cfg.RecentNodes...), nil),
+		proxyMode:                ui.NewSignal(cfg.ProxyMode),
+		proxyAutoStart:           ui.NewSignal(cfg.AutoStartOnDrop),
+		proxyAutoReconnect:       ui.NewSignal(config.BoolOr(cfg.AutoReconnect, true)),
+		proxyBackupNodeID:        ui.NewSignal(cfg.BackupNodeID),
+		proxyBackupAutoFailover:  ui.NewSignal(cfg.BackupAutoFailover),
+		proxyBackupIntervalSec:   ui.NewSignal(normalizeBackupInterval(cfg.BackupCheckIntervalSec)),
+		proxyFailoverActive:      ui.NewSignal(false),
+		proxyFailoverPrimaryID:   ui.NewSignal(""),
+		proxyFailoverPrimaryName: ui.NewSignal(""),
+		proxyHealthStatus:        ui.NewSignal(""),
+		proxyRecentNodes:         ui.NewSignalFunc(append([]config.RecentNode(nil), cfg.RecentNodes...), nil),
 		proxyDragOver:      ui.NewSignal(false),
 		proxyLatencies:    ui.NewSignalFunc(map[string]ProbeResult{}, nil),
 		proxyLogs:         ui.NewSignalFunc([]string(nil), slices.Equal),
@@ -515,6 +536,7 @@ func New(homeDir string) (*App, error) {
 			a.proxySnap.Set(snap)
 			a.RefreshTray()
 		})
+		a.handleUnexpectedProxyExit(snap)
 	}, func(line string) {
 		a.post(func() {
 			a.appendProxyLog(line)
@@ -529,6 +551,7 @@ func New(homeDir string) (*App, error) {
 	a.refreshCLIMesh()
 	a.refreshDevTools()
 	a.startLanShareEngine()
+	a.startProxyHealthWatchdog()
 	return a, nil
 }
 
@@ -564,6 +587,7 @@ func (a *App) Close() {
 	a.closeOnce.Do(func() {
 		a.StopChatRun()
 		a.cancelStudioGenerate()
+		a.stopProxyHealthWatchdog()
 		a.stopLanShareEngine()
 		if a.proxyMgr != nil {
 			a.proxyMgr.Close()
@@ -718,6 +742,22 @@ func (a *App) View() {
 		a.cfg.AutoReconnect = config.BoolPtr(on)
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
+	})
+
+	// Persist backup proxy auto-failover toggle.
+	ui.Watch(a.proxyBackupAutoFailover.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.BackupAutoFailover = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+		a.resetFailoverCounters()
+		if !on {
+			a.proxyHealthStatus.Set("")
+		}
+		a.RefreshTray()
 	})
 
 	// Persist terminal proxy injection toggle.

@@ -67,10 +67,13 @@ type Config struct {
 	CLIAutoApprove    *bool           `json:"cli_auto_approve,omitempty"`
 	ProxyDirs        []string     `json:"proxy_dirs,omitempty"`
 	ImportedFiles    []string     `json:"imported_files,omitempty"`
-	LastNodeID       string       `json:"last_node_id,omitempty"`
-	LastConnected    bool         `json:"last_connected,omitempty"`
-	AutoReconnect    *bool        `json:"auto_reconnect,omitempty"`
-	RecentNodes      []RecentNode `json:"recent_nodes,omitempty"`
+	LastNodeID             string       `json:"last_node_id,omitempty"`
+	LastConnected          bool         `json:"last_connected,omitempty"`
+	AutoReconnect          *bool        `json:"auto_reconnect,omitempty"`
+	BackupNodeID           string       `json:"backup_node_id,omitempty"`
+	BackupAutoFailover     bool         `json:"backup_auto_failover,omitempty"`
+	BackupCheckIntervalSec int          `json:"backup_check_interval_sec,omitempty"`
+	RecentNodes            []RecentNode `json:"recent_nodes,omitempty"`
 
 	// LAN Share & Chat settings.
 	LanDeviceName  string            `json:"lan_device_name,omitempty"`
@@ -181,8 +184,9 @@ func DefaultConfig() Config {
 		HTTPListen:       "127.0.0.1:10809",
 		PACListen:        "127.0.0.1:10810",
 		RemoteDNS:        "1.1.1.1:53",
-		AutoStartOnDrop:  true,
-		AutoReconnect:     BoolPtr(true),
+		AutoStartOnDrop:        true,
+		AutoReconnect:          BoolPtr(true),
+		BackupCheckIntervalSec: 30,
 		TerminalUseProxy:  true,
 		TerminalInjectLLM: false,
 		TerminalFont:      "",
@@ -239,6 +243,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.HTTPListen == "" {
 		cfg.HTTPListen = def.HTTPListen
+	}
+	if cfg.BackupCheckIntervalSec <= 0 {
+		cfg.BackupCheckIntervalSec = def.BackupCheckIntervalSec
 	}
 	if cfg.PACListen == "" {
 		cfg.PACListen = def.PACListen
