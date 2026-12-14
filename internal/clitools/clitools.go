@@ -564,12 +564,46 @@ func configureEgo(userHome, proxyHTTP string) (string, error) {
 	return cfgPath, nil
 }
 
+func hasCodexOAuth(userHome string) bool {
+	raw, err := os.ReadFile(filepath.Join(userHome, ".codex", "auth.json"))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	if mode, _ := m["auth_mode"].(string); strings.EqualFold(strings.TrimSpace(mode), "chatgpt") {
+		return true
+	}
+	if toks, ok := m["tokens"].(map[string]any); ok && len(toks) > 0 {
+		return true
+	}
+	return false
+}
+
+func hasClaudeOAuth(userHome string) bool {
+	info, err := os.Stat(filepath.Join(userHome, ".claude", ".credentials.json"))
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func isClaudeModelName(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude")
+}
+
 func configureCodex(userHome, baseURL, apiKey, model string) (string, error) {
 	dir := filepath.Join(userHome, ".codex")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	cfgPath := filepath.Join(dir, "config.toml")
+
+	// Protect existing ChatGPT OAuth login: never overwrite ~/.codex/config.toml with a
+	// custom provider that requires OPENAI_API_KEY and breaks native OAuth sessions.
+	if hasCodexOAuth(userHome) {
+		return cfgPath, nil
+	}
+
 	// Backup existing config once if not managed by MCore.
 	if raw, err := os.ReadFile(cfgPath); err == nil && len(raw) > 0 && !strings.Contains(string(raw), "# Managed by MCore") {
 		_ = os.WriteFile(cfgPath+".bak", raw, 0o600)
@@ -588,7 +622,9 @@ func configureCodex(userHome, baseURL, apiKey, model string) (string, error) {
 	b.WriteString("[model_providers.mcore_custom]\n")
 	b.WriteString("name = \"MCore Provider\"\n")
 	fmt.Fprintf(&b, "base_url = %q\n", baseURL)
-	b.WriteString("env_key = \"OPENAI_API_KEY\"\n")
+	// Use requires_openai_auth = true so Codex reads OPENAI_API_KEY from ~/.codex/auth.json
+	// without failing with "Missing environment variable: OPENAI_API_KEY" in shells.
+	b.WriteString("requires_openai_auth = true\n")
 	b.WriteString("wire_api = \"responses\"\n")
 
 	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
@@ -623,16 +659,21 @@ func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string) (string
 	if !ok || envMap == nil {
 		envMap = map[string]any{}
 	}
-	if baseURL != "" {
-		// Anthropic SDK appends /v1/messages automatically; strip trailing /v1 if present.
-		anthBase := strings.TrimSuffix(baseURL, "/v1")
-		envMap["ANTHROPIC_BASE_URL"] = anthBase
-	}
-	if apiKey != "" {
-		envMap["ANTHROPIC_AUTH_TOKEN"] = apiKey
-	}
-	if model != "" {
-		envMap["ANTHROPIC_MODEL"] = model
+	// Protect native Claude OAuth (~/.claude/.credentials.json): never hijack ANTHROPIC_*
+	// to an OpenAI-compatible relay or override the user's Claude subscription model.
+	if !hasClaudeOAuth(userHome) {
+		if baseURL != "" {
+			// Anthropic SDK appends /v1/messages automatically; strip trailing /v1 if present.
+			anthBase := strings.TrimSuffix(baseURL, "/v1")
+			envMap["ANTHROPIC_BASE_URL"] = anthBase
+		}
+		if apiKey != "" {
+			envMap["ANTHROPIC_AUTH_TOKEN"] = apiKey
+		}
+		// Never write non-Claude model names (e.g. gpt-6.2-sol / deepseek-chat) into ANTHROPIC_MODEL.
+		if isClaudeModelName(model) {
+			envMap["ANTHROPIC_MODEL"] = model
+		}
 	}
 	if proxyHTTP != "" {
 		envMap["HTTP_PROXY"] = proxyHTTP
