@@ -524,6 +524,77 @@ func (a *App) TerminalTabCount() int {
 	return len(a.termTabs.Peek())
 }
 
+// TerminalTabTitles returns the ordered list of open terminal tab titles (exported for tests).
+func (a *App) TerminalTabTitles() []string {
+	tabs := a.termTabs.Peek()
+	out := make([]string, 0, len(tabs))
+	for _, t := range tabs {
+		if t != nil {
+			out = append(out, t.Title.Peek())
+		}
+	}
+	return out
+}
+
+// RenameTerminalTab renames an open terminal tab and syncs its linked remembered entry if pinned.
+func (a *App) RenameTerminalTab(id, newName string) {
+	newName = strings.TrimSpace(newName)
+	a.editingTermID.Set("")
+	a.editingTermName.Set("")
+	if id == "" || newName == "" {
+		return
+	}
+	for _, tab := range a.termTabs.Peek() {
+		if tab != nil && tab.ID == id {
+			tab.Title.Set(newName)
+			if memID := strings.TrimSpace(tab.MemoryID.Peek()); memID != "" {
+				a.RenameSavedTerminal(memID, newName)
+			}
+			a.toast("已重命名终端: " + newName)
+			if tab.viewEl.Valid() {
+				tab.viewEl.Focus()
+			}
+			return
+		}
+	}
+}
+
+// MoveTerminalTab moves an open terminal tab left (delta=-1) or right (delta=+1) without interrupting its PTY.
+func (a *App) MoveTerminalTab(id string, delta int) {
+	if id == "" || delta == 0 {
+		return
+	}
+	cur := a.termTabs.Peek()
+	idx := -1
+	for i, t := range cur {
+		if t != nil && t.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	target := idx + delta
+	if target < 0 || target >= len(cur) {
+		return
+	}
+	next := append([]*TerminalTab(nil), cur...)
+	next[idx], next[target] = next[target], next[idx]
+	a.termTabs.Set(next)
+}
+
+func (a *App) terminalTabIndex(id string) (idx, total int) {
+	tabs := a.termTabs.Get()
+	total = len(tabs)
+	for i, t := range tabs {
+		if t != nil && t.ID == id {
+			return i, total
+		}
+	}
+	return -1, total
+}
+
 // ensureActiveTerminal returns the currently active tab, creating one if none exist yet.
 func (a *App) ensureActiveTerminal() *TerminalTab {
 	if tab := a.peekActiveTerminalTab(); tab != nil {
@@ -886,78 +957,154 @@ func (a *App) terminalView() {
 						)
 					}),
 				).Children(func() {
-					ui.Button(func() string {
-						dot := "○"
-						if t.UseProxy.Get() {
-							if a.proxySnap.Get().Running && t.HasProxy.Get() {
-								dot = "●"
-							} else {
-								dot = "◐"
-							}
-						}
-						return dot + " " + t.Title.Get()
-					}).
-						Tooltip(func() string {
-							mode := "直连"
+					ui.Show(func() bool { return a.editingTermID.Get() == t.ID }, func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+							ui.TextInput(a.editingTermName).
+								Placeholder("终端名称").
+								OnSubmit(func() { a.RenameTerminalTab(t.ID, a.editingTermName.Peek()) }).
+								Label("重命名终端").
+								Style(s.Width(120))
+							ui.Button("✓").
+								Tooltip("确认重命名").
+								Style(stRowBtn, s.Padding(1, 5)).
+								OnClick(func() { a.RenameTerminalTab(t.ID, a.editingTermName.Peek()) })
+							ui.Button("×").
+								Tooltip("取消重命名").
+								Style(stGhostBtn, s.Padding(1, 4)).
+								OnClick(func() {
+									a.editingTermID.Set("")
+									a.editingTermName.Set("")
+								})
+						})
+					}, func() {
+						ui.Button(func() string {
+							dot := "○"
 							if t.UseProxy.Get() {
-								mode = "代理"
+								if a.proxySnap.Get().Running && t.HasProxy.Get() {
+									dot = "●"
+								} else {
+									dot = "◐"
+								}
 							}
-							return fmt.Sprintf("目录: %s  |  模式: %s", t.Dir.Get(), mode)
+							return dot + " " + t.Title.Get()
 						}).
-						Style(
-							s.Padding(1, 4),
-							s.Background(s.Transparent),
-							s.BorderWidth(0),
-							s.FontSize(12),
-							s.TextColor(s.Palette.Text),
-							s.When(func() bool { return a.activeTermID.Get() == t.ID }, s.FontWeight(s.Semibold)),
-						).
-						OnClick(func() {
-							a.activeTermID.Set(t.ID)
-							if t.viewEl.Valid() {
-								t.viewEl.Focus()
-							}
+							Tooltip(func() string {
+								mode := "直连"
+								if t.UseProxy.Get() {
+									mode = "代理"
+								}
+								return fmt.Sprintf("目录: %s  |  模式: %s", t.Dir.Get(), mode)
+							}).
+							Style(
+								s.Padding(1, 4),
+								s.Background(s.Transparent),
+								s.BorderWidth(0),
+								s.FontSize(12),
+								s.TextColor(s.Palette.Text),
+								s.When(func() bool { return a.activeTermID.Get() == t.ID }, s.FontWeight(s.Semibold)),
+							).
+							OnClick(func() {
+								a.activeTermID.Set(t.ID)
+								if t.viewEl.Valid() {
+									t.viewEl.Focus()
+								}
+							})
+
+						ui.Show(func() bool { return a.activeTermID.Get() == t.ID }, func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(1)).Children(func() {
+								ui.Show(func() bool { return len(a.termTabs.Get()) > 1 }, func() {
+									ui.Button("←").
+										Tooltip("将当前终端标签左移一位").
+										Disabled(func() bool {
+											idx, _ := a.terminalTabIndex(t.ID)
+											return idx <= 0
+										}).
+										Style(
+											s.Padding(0, 3),
+											s.Radius(4),
+											s.FontSize(11),
+											s.Background(s.Transparent),
+											s.BorderWidth(0),
+											s.TextColor(s.Palette.TextMuted),
+											s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+										).
+										OnClick(func() { a.MoveTerminalTab(t.ID, -1) })
+									ui.Button("→").
+										Tooltip("将当前终端标签右移一位").
+										Disabled(func() bool {
+											idx, total := a.terminalTabIndex(t.ID)
+											return idx < 0 || idx >= total-1
+										}).
+										Style(
+											s.Padding(0, 3),
+											s.Radius(4),
+											s.FontSize(11),
+											s.Background(s.Transparent),
+											s.BorderWidth(0),
+											s.TextColor(s.Palette.TextMuted),
+											s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+										).
+										OnClick(func() { a.MoveTerminalTab(t.ID, 1) })
+								})
+
+								ui.Button("✎").
+									Tooltip("快速重命名此终端标签页").
+									Style(
+										s.Padding(0, 3),
+										s.Radius(4),
+										s.FontSize(11),
+										s.Background(s.Transparent),
+										s.BorderWidth(0),
+										s.TextColor(s.Palette.TextMuted),
+										s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Accent)),
+									).
+									OnClick(func() {
+										a.editingTermName.Set(t.Title.Peek())
+										a.editingTermID.Set(t.ID)
+									})
+							})
 						})
 
-					ui.Button(func() string {
-						if a.isTabRemembered(t) {
-							return "★"
-						}
-						return "☆"
-					}).
-						Tooltip(func() string {
+						ui.Button(func() string {
 							if a.isTabRemembered(t) {
-								return "已标记记忆（点击取消记忆）"
+								return "★"
 							}
-							return "标记记忆此终端（重启后可在记忆框一键恢复目录与对话）"
+							return "☆"
 						}).
-						Style(
-							s.Padding(0, 3),
-							s.Radius(4),
-							s.FontSize(12),
-							s.Background(s.Transparent),
-							s.BorderWidth(0),
-							s.Dynamic(func() s.Attr {
+							Tooltip(func() string {
 								if a.isTabRemembered(t) {
-									return s.TextColor(s.Palette.Warning)
+									return "已标记记忆（点击取消记忆）"
 								}
-								return s.TextColor(s.Palette.TextMuted)
-							}),
-						).
-						OnClick(func() { a.ToggleRememberTerminalTab(t) })
+								return "标记记忆此终端（重启后可在记忆框一键恢复目录与对话）"
+							}).
+							Style(
+								s.Padding(0, 3),
+								s.Radius(4),
+								s.FontSize(12),
+								s.Background(s.Transparent),
+								s.BorderWidth(0),
+								s.Dynamic(func() s.Attr {
+									if a.isTabRemembered(t) {
+										return s.TextColor(s.Palette.Warning)
+									}
+									return s.TextColor(s.Palette.TextMuted)
+								}),
+							).
+							OnClick(func() { a.ToggleRememberTerminalTab(t) })
 
-					ui.Button("×").
-						Tooltip("关闭此终端标签页").
-						Style(
-							s.Padding(0, 4),
-							s.Radius(4),
-							s.FontSize(11),
-							s.Background(s.Transparent),
-							s.BorderWidth(0),
-							s.TextColor(s.Palette.TextMuted),
-							s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Danger)),
-						).
-						OnClick(func() { a.closeTerminalTab(t.ID) })
+						ui.Button("×").
+							Tooltip("关闭此终端标签页").
+							Style(
+								s.Padding(0, 4),
+								s.Radius(4),
+								s.FontSize(11),
+								s.Background(s.Transparent),
+								s.BorderWidth(0),
+								s.TextColor(s.Palette.TextMuted),
+								s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Danger)),
+							).
+							OnClick(func() { a.closeTerminalTab(t.ID) })
+					})
 				})
 			})
 

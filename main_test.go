@@ -1009,3 +1009,78 @@ func TestRememberedTerminalsAndResumeArgs(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestTerminalRenameAndReorder(t *testing.T) {
+	home := t.TempDir()
+	wsA := filepath.Join(t.TempDir(), "alpha")
+	wsB := filepath.Join(t.TempDir(), "beta")
+	_ = os.MkdirAll(wsA, 0o755)
+	_ = os.MkdirAll(wsB, 0o755)
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	tabA := app.CreateTerminalTab(wsA)
+	tabB := app.CreateTerminalTab(wsB)
+
+	// Remember both tabs so rename & reorder sync can also be verified
+	recA, okA := app.RememberTerminalTab(tabA, "后端A", string(clitools.ToolAgy))
+	recB, okB := app.RememberTerminalTab(tabB, "前端B", string(clitools.ToolClaude))
+	if !okA || !okB {
+		t.Fatalf("expected both tabs remembered")
+	}
+
+	// 1. Live tab quick rename -> syncs remembered terminal name too
+	app.RenameTerminalTab(tabA.ID, "主力后端A")
+	if tabA.Title.Peek() != "主力后端A" {
+		t.Fatalf("expected live tab renamed to 主力后端A, got %q", tabA.Title.Peek())
+	}
+	cfg1, _ := config.Load(home)
+	foundRenamed := false
+	for _, r := range cfg1.SavedTerminals {
+		if r.ID == recA.ID && r.Name == "主力后端A" {
+			foundRenamed = true
+		}
+	}
+	if !foundRenamed {
+		t.Fatalf("expected linked remembered terminal synced to 主力后端A, got %+v", cfg1.SavedTerminals)
+	}
+
+	// 2. Live tab reorder (move tabB left -> [tabB, tabA])
+	app.MoveTerminalTab(tabB.ID, -1)
+	titles := app.TerminalTabTitles()
+	if len(titles) != 2 || titles[0] != "前端B" || titles[1] != "主力后端A" {
+		t.Fatalf("expected reordered live tabs [前端B 主力后端A], got %+v", titles)
+	}
+
+	// 3. Remembered terminal rename -> syncs open live tab too
+	app.RenameSavedTerminal(recB.ID, "主控前端B")
+	if tabB.Title.Peek() != "主控前端B" {
+		t.Fatalf("expected open tab synced to 主控前端B, got %q", tabB.Title.Peek())
+	}
+
+	// 4. Remembered terminal reorder persists to config.json (order was [recB, recA], move recA left -> [recA, recB])
+	app.MoveSavedTerminal(recA.ID, -1)
+	cfg2, _ := config.Load(home)
+	if len(cfg2.SavedTerminals) != 2 || cfg2.SavedTerminals[0].ID != recA.ID || cfg2.SavedTerminals[1].ID != recB.ID {
+		t.Fatalf("expected persisted remembered order [recA recB], got %+v", cfg2.SavedTerminals)
+	}
+
+	// 5. UI renders inline rename & move controls cleanly with no signal issues
+	tt := ui.NewTester(app.View, 1220, 780)
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("✎") || !tt.HasText("←") || !tt.HasText("→") {
+		t.Fatalf("expected rename & reorder controls in terminal view, texts=%q", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

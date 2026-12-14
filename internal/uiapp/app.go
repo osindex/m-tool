@@ -107,6 +107,10 @@ type App struct {
 	showTermMemory   *ui.Signal[bool]
 	termMemoryNote   *ui.Signal[string]
 	termMemoryCLI    *ui.Signal[string] // "" | "agy" | "claude" | "codex"
+	editingTermID    *ui.Signal[string]
+	editingTermName  *ui.Signal[string]
+	editingMemID     *ui.Signal[string]
+	editingMemName   *ui.Signal[string]
 
 	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
 	cliStatuses    *ui.Signal[[]clitools.ToolStatus]
@@ -323,6 +327,10 @@ func New(homeDir string) (*App, error) {
 		showTermMemory:    ui.NewSignal(len(cfg.SavedTerminals) > 0),
 		termMemoryNote:    ui.NewSignal(""),
 		termMemoryCLI:     ui.NewSignal(""),
+		editingTermID:     ui.NewSignal(""),
+		editingTermName:   ui.NewSignal(""),
+		editingMemID:      ui.NewSignal(""),
+		editingMemName:    ui.NewSignal(""),
 		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
 		cliInstalling:     ui.NewSignal(""),
 		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),

@@ -227,6 +227,61 @@ func (a *App) syncRememberedTab(tab *TerminalTab) {
 	}
 }
 
+// RenameSavedTerminal renames a remembered terminal, persists it, and syncs any open tab linked to it.
+func (a *App) RenameSavedTerminal(id, newName string) {
+	id = strings.TrimSpace(id)
+	newName = strings.TrimSpace(newName)
+	a.editingMemID.Set("")
+	a.editingMemName.Set("")
+	if id == "" || newName == "" {
+		return
+	}
+	list := append([]config.SavedTerminal(nil), a.savedTerminals.Peek()...)
+	changed := false
+	for i := range list {
+		if list[i].ID == id {
+			list[i].Name = newName
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	for _, tab := range a.termTabs.Peek() {
+		if tab != nil && tab.MemoryID.Peek() == id {
+			tab.Title.Set(newName)
+		}
+	}
+	a.persistSavedTerminals(list)
+	a.toast("已重命名记忆终端: " + newName)
+}
+
+// MoveSavedTerminal moves a remembered terminal left (delta=-1) or right (delta=+1) and persists the new order.
+func (a *App) MoveSavedTerminal(id string, delta int) {
+	id = strings.TrimSpace(id)
+	if id == "" || delta == 0 {
+		return
+	}
+	list := append([]config.SavedTerminal(nil), a.savedTerminals.Peek()...)
+	idx := -1
+	for i, r := range list {
+		if r.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	target := idx + delta
+	if target < 0 || target >= len(list) {
+		return
+	}
+	list[idx], list[target] = list[target], list[idx]
+	a.persistSavedTerminals(list)
+}
+
 // DeleteSavedTerminal removes a remembered terminal by ID and unlinks any live tab pointing to it.
 func (a *App) DeleteSavedTerminal(id string) {
 	id = strings.TrimSpace(id)
@@ -408,6 +463,7 @@ func (a *App) terminalMemoryDrawer() {
 				for _, r := range a.savedTerminals.Get() {
 					fmt.Fprintf(&b, "%s|%s|%s|%v|%s|%v;", r.ID, r.Name, r.Dir, r.UseProxy, r.CLITool, r.Resume)
 				}
+				b.WriteString("#edit:" + a.editingMemID.Get())
 				return b.String()
 			}, func(_ string) {
 				list := a.savedTerminals.Peek()
@@ -415,8 +471,10 @@ func (a *App) terminalMemoryDrawer() {
 					ui.Text("还没有已记忆的终端：点上方「★ 标记记住当前终端」或点击任意标签页上的 ☆ 即可保存").Style(stMuted)
 					return
 				}
+				editingID := a.editingMemID.Peek()
 				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
-					for _, item := range list {
+					for i, item := range list {
+						idx := i
 						rec := item
 						ui.Row().Style(
 							stToolRow,
@@ -425,19 +483,59 @@ func (a *App) terminalMemoryDrawer() {
 							s.Gap(8),
 						).Children(func() {
 							ui.Column().Style(s.Gap(2)).Children(func() {
-								ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
-									ui.Text("★ "+rec.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
-									ui.Badge(cliToolBadgeLabel(rec.CLITool, rec.Resume || rec.CLITool != "")).Style(stBadgeAccent)
-									if rec.UseProxy {
-										ui.Badge("代理").Style(stBadgeSuccess)
-									} else {
-										ui.Badge("直连")
-									}
-								})
+								if editingID == rec.ID {
+									ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+										ui.TextInput(a.editingMemName).
+											Placeholder("记忆终端名称").
+											OnSubmit(func() { a.RenameSavedTerminal(rec.ID, a.editingMemName.Peek()) }).
+											Label("重命名记忆终端").
+											Style(s.Width(160))
+										ui.PrimaryButton("保存").
+											Style(s.Padding(2, 8), s.Radius(5), s.FontSize(11)).
+											OnClick(func() { a.RenameSavedTerminal(rec.ID, a.editingMemName.Peek()) })
+										ui.Button("取消").
+											Style(stGhostBtn).
+											OnClick(func() {
+												a.editingMemID.Set("")
+												a.editingMemName.Set("")
+											})
+									})
+								} else {
+									ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+										ui.Text("★ "+rec.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+										ui.Badge(cliToolBadgeLabel(rec.CLITool, rec.Resume || rec.CLITool != "")).Style(stBadgeAccent)
+										if rec.UseProxy {
+											ui.Badge("代理").Style(stBadgeSuccess)
+										} else {
+											ui.Badge("直连")
+										}
+									})
+								}
 								ui.Text(rec.Dir).Style(stMuted, s.NoWrap(true))
 							})
 
 							ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+								if len(list) > 1 {
+									ui.Button("←").
+										Tooltip("前移一位").
+										Disabled(idx == 0).
+										Style(stRowBtn, s.Padding(2, 6)).
+										OnClick(func() { a.MoveSavedTerminal(rec.ID, -1) })
+									ui.Button("→").
+										Tooltip("后移一位").
+										Disabled(idx == len(list)-1).
+										Style(stRowBtn, s.Padding(2, 6)).
+										OnClick(func() { a.MoveSavedTerminal(rec.ID, 1) })
+								}
+
+								ui.Button("✎").
+									Tooltip("快速重命名此记忆终端").
+									Style(stRowBtn, s.Padding(2, 6)).
+									OnClick(func() {
+										a.editingMemName.Set(rec.Name)
+										a.editingMemID.Set(rec.ID)
+									})
+
 								openLabel := "▶ 打开"
 								if rec.CLITool != "" {
 									openLabel = "▶ 打开并续聊"
