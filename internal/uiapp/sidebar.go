@@ -135,6 +135,15 @@ func (a *App) sidebarView() {
 				ui.Text("MCore").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Button("📝 速记").
+					Tooltip(func() string {
+						if hk := FormatHotkeyDisplay(a.setNotesHotkey.Get()); hk != "" {
+							return "打开/隐藏纯本地置顶浮窗速记本（支持文字与图片粘贴，全局快捷键: " + hk + "）"
+						}
+						return "打开/隐藏纯本地置顶浮窗速记本（支持文字与图片粘贴）"
+					}).
+					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
+					OnClick(a.ToggleNotesWindow)
 				ui.Button(func() string {
 					switch a.setTheme.Get() {
 					case "dark":

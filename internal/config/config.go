@@ -96,6 +96,7 @@ type Config struct {
 	MinimizeToTray *bool   `json:"minimize_to_tray,omitempty"`
 	CloseToTray    *bool   `json:"close_to_tray,omitempty"`
 	ToggleHotkey   *string `json:"toggle_hotkey,omitempty"`
+	NotesHotkey    *string `json:"notes_hotkey,omitempty"`
 }
 
 // StringPtr returns a pointer to s.
@@ -196,6 +197,7 @@ func DefaultConfig() Config {
 		MinimizeToTray:    BoolPtr(true),
 		CloseToTray:       BoolPtr(true),
 		ToggleHotkey:      StringPtr("Alt+M"),
+		NotesHotkey:       StringPtr("Alt+N"),
 	}
 }
 
@@ -267,6 +269,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.ToggleHotkey == nil {
 		cfg.ToggleHotkey = StringPtr("Alt+M")
+	}
+	if cfg.NotesHotkey == nil {
+		cfg.NotesHotkey = StringPtr("Alt+N")
 	}
 	if cfg.AutoReconnect == nil {
 		cfg.AutoReconnect = BoolPtr(true)

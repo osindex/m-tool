@@ -20,10 +20,12 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
 	"mcore/internal/lanshare"
 	"mcore/internal/llm"
+	"mcore/internal/notes"
 	"mcore/internal/proxy"
 	"mcore/internal/studio"
 	"mcore/internal/uiapp"
@@ -1077,6 +1079,139 @@ func TestTerminalRenameAndReorder(t *testing.T) {
 	if !tt.HasText("✎") || !tt.HasText("←") || !tt.HasText("→") {
 		t.Fatalf("expected rename & reorder controls in terminal view, texts=%q", tt.Texts())
 	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestQuickNotesFloatingWindowAndClipboardPaste(t *testing.T) {
+	home := t.TempDir()
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	// 1. Default notes hotkey is Alt+N and custom hotkey persists cleanly.
+	cfg, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if config.StringOr(cfg.NotesHotkey, "") != "Alt+N" {
+		t.Fatalf("expected default notes hotkey Alt+N, got %q", config.StringOr(cfg.NotesHotkey, ""))
+	}
+	if err := app.ApplyNotesHotkey("CmdOrCtrl+Alt+N"); err != nil {
+		t.Fatalf("ApplyNotesHotkey: %v", err)
+	}
+	reloaded, err := config.Load(home)
+	if err != nil || config.StringOr(reloaded.NotesHotkey, "") != "CmdOrCtrl+Alt+N" {
+		t.Fatalf("expected persisted notes hotkey CmdOrCtrl+Alt+N, got %q err=%v", config.StringOr(reloaded.NotesHotkey, ""), err)
+	}
+
+	// 2. Paste both text and a screenshot PNG into the draft, then save locally.
+	kind, cnt, err := app.PasteClipboardToNotesDraft(transfer.TextData("灵感：支持文字和截图本地速记"))
+	if err != nil || kind != "text" || cnt != 1 {
+		t.Fatalf("PasteClipboardToNotesDraft(text) failed: kind=%q cnt=%d err=%v", kind, cnt, err)
+	}
+	pngBytes := makeTinyPNG(t)
+	imgData := transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, pngBytes)))
+	kind, cnt, err = app.PasteClipboardToNotesDraft(imgData)
+	if err != nil || kind != "image" || cnt != 1 {
+		t.Fatalf("PasteClipboardToNotesDraft(png) failed: kind=%q cnt=%d err=%v", kind, cnt, err)
+	}
+
+	note, err := app.SaveQuickNote()
+	if err != nil || note.ID == "" || note.Text != "灵感：支持文字和截图本地速记" || len(note.Images) != 1 {
+		t.Fatalf("SaveQuickNote failed: err=%v note=%+v", err, note)
+	}
+
+	// 3. Verify 100% local disk persistence under <home>/notes/ (notes.json + saved PNG bytes).
+	savedImgBytes, err := os.ReadFile(note.Images[0])
+	if err != nil || !bytes.Equal(savedImgBytes, pngBytes) {
+		t.Fatalf("expected locally saved note PNG at %q to match original bytes, err=%v", note.Images[0], err)
+	}
+	if !strings.HasPrefix(filepath.Clean(note.Images[0]), filepath.Clean(filepath.Join(home, "notes"))) {
+		t.Fatalf("expected note image strictly under local notes dir, got %q", note.Images[0])
+	}
+	diskNotes, err := notes.NewStore(home).Load()
+	if err != nil || len(diskNotes) != 1 || diskNotes[0].ID != note.ID {
+		t.Fatalf("expected 1 persisted local note, got %+v err=%v", diskNotes, err)
+	}
+
+	// 4. Verify the floating notes window view renders cleanly with zero signal issues.
+	nt := ui.NewTester(app.NotesWindowView, 430, 590)
+	if !nt.HasText("📝 速记浮窗") || !nt.HasText("📋 粘贴图文") || !nt.HasText("保存记忆") || !nt.HasText("灵感：支持文字和截图本地速记") {
+		t.Fatalf("expected quick notes floating UI elements and saved note, texts=%q", nt.Texts())
+	}
+	if u := nt.Untracked(); len(u) > 0 {
+		t.Errorf("notes window untracked signal reads: %v", u)
+	}
+	if se := nt.StaticEffects(); len(se) > 0 {
+		t.Errorf("notes window static effects: %v", se)
+	}
+
+	// 5. Verify main window sidebar exposes 📝 速记 button and settings exposes notes hotkey section.
+	mt := ui.NewTester(app.View, 1220, 780)
+	if !mt.HasText("📝 速记") {
+		t.Fatalf("expected sidebar quick notes button, texts=%q", mt.Texts())
+	}
+	if err := mt.Click("大模型与主题设置"); err != nil {
+		t.Fatalf("click 大模型与主题设置: %v", err)
+	}
+	if !mt.HasText("📝 浮窗速记本全局快捷键") || !mt.HasText("打开速记浮窗") {
+		t.Fatalf("expected notes hotkey settings block, texts=%q", mt.Texts())
+	}
+	if u := mt.Untracked(); len(u) > 0 {
+		t.Errorf("main window untracked signal reads: %v", u)
+	}
+	if se := mt.StaticEffects(); len(se) > 0 {
+		t.Errorf("main window static effects: %v", se)
+	}
+}
+
+func TestCLIMeshRegistrationAndTerminalDrawer(t *testing.T) {
+	home := t.TempDir()
+	fakeUserHome := t.TempDir()
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	app.SetCLIUserHome(fakeUserHome)
+
+	// 1. One-click register CLI Mesh (MCP + shared Skill) into agy, claude, codex configs.
+	app.RegisterCLIMesh()
+	reg := climesh.DetectRegistration(fakeUserHome)
+	if !reg.FullyRegistered() {
+		t.Fatalf("expected all 3 CLIs registered with MCP + Skill, got %+v", reg)
+	}
+
+	// 2. Verify Terminal toolbar shows 🔗 CLI 互调 and opening it renders the orchestration drawer cleanly.
+	tt := ui.NewTester(app.View, 1220, 780)
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("🔗 CLI 互调 ✓") {
+		t.Fatalf("expected registered CLI Mesh toggle badge in terminal toolbar, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("🔗 CLI 互调 ✓"); err != nil {
+		t.Fatalf("click 🔗 CLI 互调 ✓: %v", err)
+	}
+	if !tt.HasText("🔗 多模型 CLI 互调中心（MCP + Skill）") || !tt.HasText("一键启用三端互调") || !tt.HasText("▶ 派单") {
+		t.Fatalf("expected CLI Mesh drawer UI after clicking toggle, texts=%q", tt.Texts())
+	}
+
+	// 3. Unregister cleanly and confirm detection reflects removal.
+	app.UnregisterCLIMesh()
+	afterUnreg := climesh.DetectRegistration(fakeUserHome)
+	if afterUnreg.FullyRegistered() || afterUnreg.AgyMCP || afterUnreg.ClaudeMCP || afterUnreg.CodexMCP {
+		t.Fatalf("expected CLI Mesh unregistered across all 3 CLIs, got %+v", afterUnreg)
+	}
+
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked signal reads: %v", u)
 	}

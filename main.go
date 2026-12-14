@@ -2,15 +2,22 @@ package main
 
 import (
 	"log"
+	"os"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/climesh"
 	"mcore/internal/config"
 	"mcore/internal/uiapp"
 )
 
 func main() {
+	// Headless stdio MCP mode (`MCore.exe --mcp-cli-mesh --home <dir>`) for cross-CLI orchestration.
+	if climesh.ShouldRunMCPMode(os.Args[1:]) {
+		os.Exit(climesh.RunMCPStdioFromArgs(os.Args[1:]))
+	}
+
 	home := config.DefaultHomeDir()
 	app, err := uiapp.New(home)
 	if err != nil {
@@ -55,6 +62,9 @@ func main() {
 		}
 		if err := app.InitToggleHotkey(); err != nil {
 			log.Printf("注册全局打开/隐藏快捷键失败: %v", err)
+		}
+		if err := app.InitNotesHotkey(); err != nil {
+			log.Printf("注册全局速记浮窗快捷键失败: %v", err)
 		}
 
 		win.OnMinimize(func() {

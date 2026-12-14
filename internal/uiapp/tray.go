@@ -216,12 +216,24 @@ func (a *App) RefreshTray() {
 		})
 	}
 
+	notesLabel := "📝 速记浮窗"
+	if hk := FormatHotkeyDisplay(a.notesHotkeyActive.Peek()); hk != "" {
+		notesLabel += " (" + hk + ")"
+	}
+
 	items := []*mygo.MenuItem{
 		{
 			ID:    "toggle-window",
 			Label: showLabel,
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				a.ToggleWindowFromTray()
+			},
+		},
+		{
+			ID:    "toggle-notes",
+			Label: notesLabel,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				a.ToggleNotesWindow()
 			},
 		},
 		{Type: mygo.MenuItemSeparator},

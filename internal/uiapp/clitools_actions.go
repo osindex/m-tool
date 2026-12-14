@@ -8,13 +8,16 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 )
 
 // SetCLIUserHome overrides the home directory used for CLI detection/configuration (for tests).
 func (a *App) SetCLIUserHome(dir string) {
 	a.cliUserHome = dir
+	a.meshMgr = climesh.NewManager(a.HomeDir, dir)
 	a.refreshCLITools()
+	a.refreshCLIMesh()
 }
 
 func (a *App) appendCLILog(line string) {

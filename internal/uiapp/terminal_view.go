@@ -1322,6 +1322,34 @@ func (a *App) terminalView() {
 						Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
 						OnClick(a.InstallAllMissingCLITools)
 				})
+				ui.Button(func() string {
+					reg := a.meshReg.Get()
+					if reg.FullyRegistered() {
+						return "🔗 CLI 互调 ✓"
+					}
+					return "🔗 CLI 互调"
+				}).
+					Tooltip("多模型 CLI 互调中心：一键注册 MCP + 共享 Skill，让 codex / agy / claude 互相委派子任务").
+					Style(
+						stPillBtn,
+						s.When(func() bool { return a.showCLIMesh.Get() },
+							s.Background(s.Palette.Accent),
+							s.BorderColor(s.Palette.Accent),
+							s.TextColor(s.Palette.AccentText),
+							s.FontWeight(s.Semibold),
+						),
+						s.When(func() bool { return !a.showCLIMesh.Get() && a.meshReg.Get().FullyRegistered() },
+							s.BorderColor(s.Palette.Success),
+							s.TextColor(s.Palette.Success),
+						),
+					).
+					OnClick(func() {
+						next := !a.showCLIMesh.Peek()
+						a.showCLIMesh.Set(next)
+						if next {
+							a.refreshCLIMesh()
+						}
+					})
 				ui.Button("🌐 Ego Lite").
 					Tooltip("按当前直连/代理模式启动 Ego Lite 浏览器（未安装则打开官网下载页）").
 					Style(stGhostBtn).
@@ -1331,6 +1359,9 @@ func (a *App) terminalView() {
 					OnClick(func() { a.activeNav.Set(NavSettings) })
 			})
 		})
+
+		// Collapsible Multi-CLI Mesh Orchestration Drawer (MCP + Skill + Task Monitor).
+		a.cliMeshDrawer()
 
 		// Live CLI installation log strip when installing or when logs exist.
 		ui.Show(func() bool { return a.cliInstalling.Get() != "" || len(a.cliLogs.Get()) > 0 }, func() {

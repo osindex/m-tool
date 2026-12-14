@@ -163,3 +163,98 @@ func (a *App) UnregisterToggleHotkey() {
 		mygo.GlobalShortcut.Unregister(prev)
 	}
 }
+
+// InitNotesHotkey registers the global floating Quick Notes window toggle shortcut (default Alt+N).
+func (a *App) InitNotesHotkey() error {
+	acc := strings.TrimSpace(a.setNotesHotkey.Peek())
+	if acc == "" {
+		a.notesHotkeyActive.Set("")
+		a.notesHotkeyErr.Set("")
+		return nil
+	}
+	return a.registerNotesHotkeyOnly(acc)
+}
+
+// ApplyNotesHotkey updates, persists, and live-rebinds the global Quick Notes floating window hotkey.
+func (a *App) ApplyNotesHotkey(acc string) error {
+	acc = strings.TrimSpace(acc)
+	a.setNotesHotkey.Set(acc)
+
+	a.cfgMu.Lock()
+	a.cfg.NotesHotkey = config.StringPtr(acc)
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+
+	if a.Window == nil {
+		a.notesHotkeyErr.Set("")
+		a.notesHotkeyActive.Set(acc)
+		return nil
+	}
+
+	if acc == "" {
+		a.UnregisterNotesHotkey()
+		a.notesHotkeyActive.Set("")
+		a.notesHotkeyErr.Set("")
+		a.RefreshTray()
+		a.toast("已禁用浮窗速记快捷键")
+		return nil
+	}
+
+	if err := a.registerNotesHotkeyOnly(acc); err != nil {
+		a.RefreshTray()
+		a.toast("浮窗速记快捷键注册失败: " + err.Error())
+		return err
+	}
+	a.RefreshTray()
+	a.toast("浮窗速记快捷键已生效: " + FormatHotkeyDisplay(acc))
+	return nil
+}
+
+func (a *App) registerNotesHotkeyOnly(acc string) error {
+	a.hotkeyMu.Lock()
+	prev := a.registeredNotesKey
+	a.registeredNotesKey = ""
+	a.hotkeyMu.Unlock()
+
+	if prev != "" {
+		mygo.GlobalShortcut.Unregister(prev)
+	}
+
+	opts := mygo.GlobalShortcutOptions{
+		Description: "显示或隐藏 MCore 速记浮窗",
+		OnKeys: func(keys string) {
+			a.post(func() {
+				a.notesHotkeyActive.Set(strings.TrimSpace(keys))
+				a.RefreshTray()
+			})
+		},
+	}
+	err := mygo.GlobalShortcut.RegisterWith(acc, opts, func() {
+		a.ToggleNotesWindow()
+	})
+	if err != nil {
+		a.notesHotkeyActive.Set("")
+		a.notesHotkeyErr.Set(fmt.Sprintf("%s 注册失败（可能被占用）: %v", FormatHotkeyDisplay(acc), err))
+		return err
+	}
+
+	a.hotkeyMu.Lock()
+	a.registeredNotesKey = acc
+	a.hotkeyMu.Unlock()
+
+	a.notesHotkeyErr.Set("")
+	a.notesHotkeyActive.Set(acc)
+	return nil
+}
+
+// UnregisterNotesHotkey releases the floating Quick Notes global shortcut.
+func (a *App) UnregisterNotesHotkey() {
+	a.hotkeyMu.Lock()
+	prev := a.registeredNotesKey
+	a.registeredNotesKey = ""
+	a.hotkeyMu.Unlock()
+
+	if prev != "" && a.Window != nil {
+		mygo.GlobalShortcut.Unregister(prev)
+	}
+}

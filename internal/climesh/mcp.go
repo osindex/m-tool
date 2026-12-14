@@ -1,0 +1,312 @@
+package climesh
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"time"
+)
+
+// ShouldRunMCPMode reports whether argv asks MCore to run as a headless MCP stdio server.
+func ShouldRunMCPMode(args []string) bool {
+	return slices.Contains(args, "--mcp-cli-mesh")
+}
+
+// RunMCPStdioFromArgs parses --home and runs the MCP JSON-RPC 2.0 server over stdin/stdout.
+func RunMCPStdioFromArgs(args []string) int {
+	fs := flag.NewFlagSet("mcore-cli-mesh", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var mcpFlag bool
+	var homeDir string
+	fs.BoolVar(&mcpFlag, "mcp-cli-mesh", false, "run MCP CLI mesh server over stdio")
+	fs.StringVar(&homeDir, "home", "", "MCore home data directory")
+	_ = fs.Parse(args)
+
+	mgr := NewManager(homeDir, "")
+	if err := ServeMCPStdio(context.Background(), mgr, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "mcore-cli-mesh error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// ServeMCPStdio serves MCP JSON-RPC 2.0 line-delimited requests on r/w until EOF or ctx cancellation.
+func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+
+	for sc.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var req rpcRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+			})
+			continue
+		}
+		// JSON-RPC notifications have no id and require no reply.
+		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+			continue
+		}
+		resp := handleRPC(ctx, mgr, req)
+		if req.ID != nil {
+			if err := enc.Encode(resp); err != nil {
+				return err
+			}
+		}
+	}
+	return sc.Err()
+}
+
+func handleRPC(ctx context.Context, mgr *Manager, req rpcRequest) rpcResponse {
+	switch req.Method {
+	case "initialize":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities": map[string]any{
+					"tools": map[string]any{},
+				},
+				"serverInfo": map[string]any{
+					"name":    MCPServerName,
+					"version": "1.0.0",
+				},
+			},
+		}
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+	case "tools/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"tools": mcpToolDefinitions(),
+			},
+		}
+	case "tools/call":
+		return handleToolCall(ctx, mgr, req)
+	default:
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
+		}
+	}
+}
+
+func mcpToolDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "cli_run",
+			"description": "Synchronously delegate a task to another local AI CLI (agy, claude, or codex) and return a structured JSON result (summary, conversation_id, changed_files, duration_ms). Protected by hop-limit & cycle guardrails.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"agent", "prompt"},
+				"properties": map[string]any{
+					"agent":           map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Target local CLI agent"},
+					"prompt":          map[string]any{"type": "string", "description": "Clear task specification and acceptance criteria"},
+					"cwd":             map[string]any{"type": "string", "description": "Workspace directory (defaults to MCore workspace)"},
+					"caller":          map[string]any{"type": "string", "description": "Optional calling CLI name (e.g. codex, claude, agy)"},
+					"conversation_id": map[string]any{"type": "string", "description": "Optional conversation/session ID to continue"},
+					"model":           map[string]any{"type": "string", "description": "Optional model override"},
+					"worktree":        map[string]any{"type": "boolean", "description": "Run in an isolated git worktree branch to avoid file conflicts"},
+					"timeout_sec":     map[string]any{"type": "integer", "description": "Timeout in seconds (default 300, max 1800)"},
+				},
+			},
+		},
+		{
+			"name":        "cli_dispatch",
+			"description": "Asynchronously dispatch a task to agy, claude, or codex and immediately return its task_id so multiple agents can work in parallel (optionally in isolated git worktrees).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"agent", "prompt"},
+				"properties": map[string]any{
+					"agent":       map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+					"prompt":      map[string]any{"type": "string"},
+					"cwd":         map[string]any{"type": "string"},
+					"caller":      map[string]any{"type": "string"},
+					"model":       map[string]any{"type": "string"},
+					"worktree":    map[string]any{"type": "boolean"},
+					"timeout_sec": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "cli_status",
+			"description": "Query the status/result of a specific task_id or list recent MCore CLI Mesh tasks.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string", "description": "Optional specific task_id; omit to list recent tasks"},
+					"limit":   map[string]any{"type": "integer", "description": "Max recent tasks to return (default 10)"},
+				},
+			},
+		},
+		{
+			"name":        "cli_wait",
+			"description": "Wait for one or more async task_ids to finish and return their structured TaskRecord results.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"task_ids"},
+				"properties": map[string]any{
+					"task_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"timeout_sec": map[string]any{"type": "integer", "description": "Max wait seconds (default 300)"},
+				},
+			},
+		},
+		{
+			"name":        "cli_cancel",
+			"description": "Cancel a running async CLI Mesh task by task_id.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"task_id"},
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
+}
+
+func handleToolCall(ctx context.Context, mgr *Manager, req rpcRequest) rpcResponse {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return toolErrorResp(req.ID, "invalid tools/call params: "+err.Error())
+	}
+
+	switch params.Name {
+	case "cli_run":
+		var in RunRequest
+		if err := json.Unmarshal(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid cli_run arguments: "+err.Error())
+		}
+		rec, err := mgr.RunSync(ctx, in)
+		if err != nil {
+			return toolErrorResp(req.ID, err.Error())
+		}
+		return toolJSONResp(req.ID, rec, rec.Status == StatusFailed)
+
+	case "cli_dispatch":
+		var in RunRequest
+		if err := json.Unmarshal(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid cli_dispatch arguments: "+err.Error())
+		}
+		rec, err := mgr.DispatchAsync(in)
+		if err != nil {
+			return toolErrorResp(req.ID, err.Error())
+		}
+		return toolJSONResp(req.ID, rec, false)
+
+	case "cli_status":
+		var in struct {
+			TaskID string `json:"task_id"`
+			Limit  int    `json:"limit"`
+		}
+		_ = json.Unmarshal(params.Arguments, &in)
+		if strings.TrimSpace(in.TaskID) != "" {
+			rec, err := mgr.GetTask(strings.TrimSpace(in.TaskID))
+			if err != nil {
+				return toolErrorResp(req.ID, "未找到任务: "+err.Error())
+			}
+			return toolJSONResp(req.ID, rec, false)
+		}
+		if in.Limit <= 0 {
+			in.Limit = 10
+		}
+		return toolJSONResp(req.ID, map[string]any{"tasks": mgr.ListTasks(in.Limit)}, false)
+
+	case "cli_wait":
+		var in struct {
+			TaskIDs    []string `json:"task_ids"`
+			TimeoutSec int      `json:"timeout_sec"`
+		}
+		if err := json.Unmarshal(params.Arguments, &in); err != nil || len(in.TaskIDs) == 0 {
+			return toolErrorResp(req.ID, "必须提供 task_ids 数组")
+		}
+		timeout := time.Duration(in.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = 5 * time.Minute
+		}
+		recs := mgr.Wait(ctx, in.TaskIDs, timeout)
+		return toolJSONResp(req.ID, map[string]any{"tasks": recs}, false)
+
+	case "cli_cancel":
+		var in struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal(params.Arguments, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
+			return toolErrorResp(req.ID, "必须提供 task_id")
+		}
+		canceled := mgr.Cancel(in.TaskID)
+		return toolJSONResp(req.ID, map[string]any{"task_id": in.TaskID, "canceled": canceled}, false)
+
+	default:
+		return toolErrorResp(req.ID, "unknown tool: "+params.Name)
+	}
+}
+
+func toolJSONResp(id any, payload any, isErr bool) rpcResponse {
+	b, _ := json.MarshalIndent(payload, "", "  ")
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": string(b)},
+			},
+			"isError": isErr,
+		},
+	}
+}
+
+func toolErrorResp(id any, msg string) rpcResponse {
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": msg},
+			},
+			"isError": true,
+		},
+	}
+}

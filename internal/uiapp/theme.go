@@ -275,6 +275,8 @@ func (a *App) applyCurrentTheme() {
 		}
 	}
 
+	a.applyNotesTheme()
+
 	for _, tab := range a.termTabs.Peek() {
 		if tab != nil {
 			if t := tab.Term.Peek(); t != nil {

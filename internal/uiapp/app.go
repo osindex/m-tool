@@ -19,11 +19,13 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"mcore/internal/agent"
+	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
 	"mcore/internal/devtools"
 	"mcore/internal/lanshare"
 	"mcore/internal/llm"
+	"mcore/internal/notes"
 	"mcore/internal/proxy"
 	"mcore/internal/studio"
 	"mcore/internal/updater"
@@ -68,12 +70,36 @@ type App struct {
 	uiCtx    *ui.Context
 
 	// System Tray, Global Hotkey & Close/Minimize lifecycle
-	trayMu          sync.Mutex
-	tray            *mygo.Tray
-	hotkeyMu        sync.Mutex
-	registeredKey   string
-	quitting        atomic.Bool
-	closeOnce       sync.Once
+	trayMu              sync.Mutex
+	tray                *mygo.Tray
+	hotkeyMu            sync.Mutex
+	registeredKey       string
+	registeredNotesKey  string
+	quitting            atomic.Bool
+	closeOnce           sync.Once
+
+	// Floating Quick Notes Window (pure local text + image paste store)
+	notesWinMu     sync.Mutex
+	notesWin       *mygo.Window
+	notesCtx       *ui.Context
+	notesStore     *notes.Store
+	notesPinnedTop *ui.Signal[bool]
+	notesItems     *ui.Signal[[]notes.Note]
+	notesDraft     *ui.Signal[string]
+	notesDraftImgs *ui.Signal[[]string]
+	notesSearch    *ui.Signal[string]
+	notesEditingID *ui.Signal[string]
+	notesEditDraft *ui.Signal[string]
+	notesDragOver  *ui.Signal[bool]
+
+	// Multi-CLI Mesh (MCP Bridge + Shared Skill + Sync/Async Task Orchestration)
+	meshMgr         *climesh.Manager
+	meshReg         *ui.Signal[climesh.RegistrationStatus]
+	meshTasks       *ui.Signal[[]climesh.TaskRecord]
+	showCLIMesh     *ui.Signal[bool]
+	meshTargetAgent *ui.Signal[string]
+	meshPromptDraft *ui.Signal[string]
+	meshUseWorktree *ui.Signal[bool]
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
@@ -256,6 +282,9 @@ type App struct {
 	setToggleHotkey   *ui.Signal[string]
 	hotkeyActive      *ui.Signal[string]
 	hotkeyErr         *ui.Signal[string]
+	setNotesHotkey    *ui.Signal[string]
+	notesHotkeyActive *ui.Signal[string]
+	notesHotkeyErr    *ui.Signal[string]
 	setUpdateSource   *ui.Signal[string]
 
 	// One-Click Auto-Update signals (GitHub Releases: osindex/m-tool)
@@ -452,7 +481,28 @@ func New(homeDir string) (*App, error) {
 		setToggleHotkey:   ui.NewSignal(config.StringOr(cfg.ToggleHotkey, "Alt+M")),
 		hotkeyActive:      ui.NewSignal(""),
 		hotkeyErr:         ui.NewSignal(""),
+		setNotesHotkey:    ui.NewSignal(config.StringOr(cfg.NotesHotkey, "Alt+N")),
+		notesHotkeyActive: ui.NewSignal(""),
+		notesHotkeyErr:    ui.NewSignal(""),
 		setUpdateSource:   ui.NewSignal(cfg.UpdateSource),
+
+		notesStore:     notes.NewStore(homeDir),
+		notesPinnedTop: ui.NewSignal(true),
+		notesItems:     ui.NewSignalFunc([]notes.Note(nil), nil),
+		notesDraft:     ui.NewSignal(""),
+		notesDraftImgs: ui.NewSignalFunc([]string(nil), slices.Equal),
+		notesSearch:    ui.NewSignal(""),
+		notesEditingID: ui.NewSignal(""),
+		notesEditDraft: ui.NewSignal(""),
+		notesDragOver:  ui.NewSignal(false),
+
+		meshMgr:         climesh.NewManager(homeDir, ""),
+		meshReg:         ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
+		meshTasks:       ui.NewSignalFunc([]climesh.TaskRecord(nil), nil),
+		showCLIMesh:     ui.NewSignal(false),
+		meshTargetAgent: ui.NewSignal(string(clitools.ToolAgy)),
+		meshPromptDraft: ui.NewSignal(""),
+		meshUseWorktree: ui.NewSignal(false),
 		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
 		updateChecking:   ui.NewSignal(false),
 		updateInstalling: ui.NewSignal(false),
@@ -472,9 +522,11 @@ func New(homeDir string) (*App, error) {
 	})
 
 	a.initChatSessions()
+	a.reloadNotes()
 	a.reloadProxyCatalog()
 	a.reloadWorkspaceTree()
 	a.refreshCLITools()
+	a.refreshCLIMesh()
 	a.refreshDevTools()
 	a.startLanShareEngine()
 	return a, nil
@@ -518,6 +570,8 @@ func (a *App) Close() {
 		}
 		a.closeAllTerminals()
 		a.UnregisterToggleHotkey()
+		a.UnregisterNotesHotkey()
+		a.closeNotesWindow()
 		a.destroyTray()
 	})
 }

@@ -1,0 +1,286 @@
+package climesh
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	codexBlockStart = "# >>> MCore CLI Mesh MCP >>>"
+	codexBlockEnd   = "# <<< MCore CLI Mesh MCP <<<"
+)
+
+// SharedSkillMarkdown returns the thin coordination skill installed into agy, claude, and codex
+// so each CLI knows when and how to delegate work via the mcore-cli-mesh MCP tools.
+func SharedSkillMarkdown() string {
+	return `---
+name: cli-mesh
+description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-cli-mesh). Use whenever the user asks you to delegate a subtask to agy, claude, or codex, run parallel multi-agent work, or get a second opinion from another local AI CLI.
+---
+
+# MCore CLI Mesh — 多模型 CLI 互调协作规范
+
+你已接入本地 MCP 工具 **mcore-cli-mesh**，可以直接指挥本机其他已安装的 AI CLI（` + "`agy`" + ` / ` + "`claude`" + ` / ` + "`codex`" + `）并回收结构化结果。
+
+## 推荐分工
+- **agy (Antigravity CLI)**：超长上下文分析、前端/UI 工程、多模态与跨仓调研。
+- **claude (Claude Code)**：架构设计、复杂根因排查、严谨代码审查与重构。
+- **codex (Codex CLI)**：规格明确后的快速批量改码、补单元测试、自动化验证。
+
+## 工具选用（B+C 融合模式）
+1. **短任务同步直调（10 秒 ~ 3 分钟）**：调用 ` + "`cli_run`" + `
+   - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`conversation_id`" + `（续聊）与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
+   - 返回精简 JSON：` + "`{id, status, summary, conversation_id, changed_files, duration_ms}`" + `。
+2. **长任务 / 多 Agent 并行编排（3 ~ 30 分钟）**：
+   - 先用 ` + "`cli_dispatch`" + ` 并发派单（如同时派给 ` + "`agy`" + ` 与 ` + "`claude`" + `，并行写代码时务必传 ` + "`worktree: true`" + ` 避免文件冲突）；
+   - 用 ` + "`cli_status`" + ` 查看实时状态；
+   - 用 ` + "`cli_wait`" + ` 等待结果汇总；失控或超时用 ` + "`cli_cancel`" + ` 终止。
+
+## 协作纪律
+- 委派 prompt 必须写清：**目标、涉及文件路径、约束条件、期望输出格式**。
+- 严禁 A → B → A 循环互调（底层已强制 ` + "`MCORE_AGENT_HOP <= 2`" + ` 与环路拦截）。
+- 收到子 CLI 返回的 ` + "`summary`" + ` 与 ` + "`changed_files`" + ` 后，由你负责复核并在主对话中向用户交付最终结论。
+`
+}
+
+func agyMCPPath(userHome string) string {
+	return filepath.Join(userHome, ".gemini", "config", "mcp_config.json")
+}
+
+func claudeMCPPath(userHome string) string {
+	return filepath.Join(userHome, ".claude.json")
+}
+
+func codexConfigPath(userHome string) string {
+	return filepath.Join(userHome, ".codex", "config.toml")
+}
+
+func skillPaths(userHome string) (agyPath, claudePath, codexPath string) {
+	return filepath.Join(userHome, ".agents", "skills", SkillName, "SKILL.md"),
+		filepath.Join(userHome, ".claude", "skills", SkillName, "SKILL.md"),
+		filepath.Join(userHome, ".codex", "skills", SkillName, "SKILL.md")
+}
+
+// DetectRegistration checks whether mcore-cli-mesh MCP & cli-mesh SKILL.md are installed in all 3 CLIs.
+func DetectRegistration(userHome string) RegistrationStatus {
+	if strings.TrimSpace(userHome) == "" {
+		userHome, _ = os.UserHomeDir()
+	}
+	var st RegistrationStatus
+	if exe, err := os.Executable(); err == nil {
+		st.Executable = exe
+	}
+	st.AgyMCP = jsonHasMCPServer(agyMCPPath(userHome), MCPServerName)
+	st.ClaudeMCP = jsonHasMCPServer(claudeMCPPath(userHome), MCPServerName)
+	st.CodexMCP = tomlHasMCPServer(codexConfigPath(userHome), MCPServerName)
+
+	ap, cp, xp := skillPaths(userHome)
+	st.AgySkill = fileNonEmpty(ap)
+	st.ClaudeSkill = fileNonEmpty(cp)
+	st.CodexSkill = fileNonEmpty(xp)
+	return st
+}
+
+// RegisterAll registers the stdio MCP server (mcoreExe --mcp-cli-mesh --home homeDir) and writes
+// the shared cli-mesh SKILL.md into agy, claude, and codex without overwriting unrelated settings.
+func RegisterAll(userHome, mcoreExe, homeDir string) (RegistrationStatus, error) {
+	if strings.TrimSpace(userHome) == "" {
+		var err error
+		userHome, err = os.UserHomeDir()
+		if err != nil {
+			return RegistrationStatus{}, err
+		}
+	}
+	if strings.TrimSpace(mcoreExe) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return RegistrationStatus{}, fmt.Errorf("无法定位 MCore 可执行文件: %w", err)
+		}
+		mcoreExe = exe
+	}
+	args := []string{"--mcp-cli-mesh"}
+	if strings.TrimSpace(homeDir) != "" {
+		args = append(args, "--home", homeDir)
+	}
+
+	serverObj := map[string]any{
+		"command": mcoreExe,
+		"args":    args,
+	}
+
+	if err := upsertJSONMCPServer(agyMCPPath(userHome), MCPServerName, serverObj); err != nil {
+		return DetectRegistration(userHome), fmt.Errorf("注册 agy MCP 失败: %w", err)
+	}
+	if err := upsertJSONMCPServer(claudeMCPPath(userHome), MCPServerName, serverObj); err != nil {
+		return DetectRegistration(userHome), fmt.Errorf("注册 claude MCP 失败: %w", err)
+	}
+	if err := upsertCodexTOMLMCPServer(codexConfigPath(userHome), MCPServerName, mcoreExe, args); err != nil {
+		return DetectRegistration(userHome), fmt.Errorf("注册 codex MCP 失败: %w", err)
+	}
+
+	skillContent := []byte(SharedSkillMarkdown())
+	ap, cp, xp := skillPaths(userHome)
+	for _, p := range []string{ap, cp, xp} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return DetectRegistration(userHome), err
+		}
+		if err := os.WriteFile(p, skillContent, 0o600); err != nil {
+			return DetectRegistration(userHome), err
+		}
+	}
+	return DetectRegistration(userHome), nil
+}
+
+// UnregisterAll cleanly removes mcore-cli-mesh MCP entries and cli-mesh SKILL.md from all 3 CLIs.
+func UnregisterAll(userHome string) (RegistrationStatus, error) {
+	if strings.TrimSpace(userHome) == "" {
+		userHome, _ = os.UserHomeDir()
+	}
+	_ = removeJSONMCPServer(agyMCPPath(userHome), MCPServerName)
+	_ = removeJSONMCPServer(claudeMCPPath(userHome), MCPServerName)
+	_ = removeCodexTOMLMCPServer(codexConfigPath(userHome))
+
+	ap, cp, xp := skillPaths(userHome)
+	for _, p := range []string{ap, cp, xp} {
+		_ = os.RemoveAll(filepath.Dir(p))
+	}
+	return DetectRegistration(userHome), nil
+}
+
+func jsonHasMCPServer(path, name string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return false
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, exists := servers[name]
+	return exists
+}
+
+func upsertJSONMCPServer(path, name string, entry map[string]any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	root := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		_ = json.Unmarshal(raw, &root)
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok || servers == nil {
+		servers = map[string]any{}
+	}
+	servers[name] = entry
+	root["mcpServers"] = servers
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".mcore.tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func removeJSONMCPServer(path, name string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	delete(servers, name)
+	root["mcpServers"] = servers
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0o600)
+}
+
+func tomlHasMCPServer(path, name string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	s := string(raw)
+	return strings.Contains(s, "[mcp_servers."+name+"]") || strings.Contains(s, `[mcp_servers."`+name+`"]`)
+}
+
+func upsertCodexTOMLMCPServer(path, name, command string, args []string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	var existing string
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = stripManagedBlock(string(raw), codexBlockStart, codexBlockEnd)
+	}
+	quotedArgs := make([]string, len(args))
+	for i, a := range args {
+		b, _ := json.Marshal(a)
+		quotedArgs[i] = string(b)
+	}
+	cmdQuoted, _ := json.Marshal(command)
+	block := fmt.Sprintf("\n%s\n[mcp_servers.%s]\ncommand = %s\nargs = [%s]\n%s\n",
+		codexBlockStart, name, string(cmdQuoted), strings.Join(quotedArgs, ", "), codexBlockEnd)
+
+	content := strings.TrimRight(existing, "\r\n")
+	if content != "" {
+		content += "\n"
+	}
+	content += block
+	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+func removeCodexTOMLMCPServer(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	cleaned := strings.TrimRight(stripManagedBlock(string(raw), codexBlockStart, codexBlockEnd), "\r\n") + "\n"
+	return os.WriteFile(path, []byte(cleaned), 0o600)
+}
+
+func stripManagedBlock(content, startMarker, endMarker string) string {
+	for {
+		sIdx := strings.Index(content, startMarker)
+		if sIdx < 0 {
+			break
+		}
+		eIdx := strings.Index(content[sIdx:], endMarker)
+		if eIdx < 0 {
+			content = content[:sIdx]
+			break
+		}
+		after := sIdx + eIdx + len(endMarker)
+		if after < len(content) && content[after] == '\r' {
+			after++
+		}
+		if after < len(content) && content[after] == '\n' {
+			after++
+		}
+		content = content[:sIdx] + content[after:]
+	}
+	return content
+}
+
+func fileNonEmpty(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}

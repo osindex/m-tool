@@ -117,6 +117,7 @@ func (a *App) saveSettings() {
 	a.cfg.MinimizeToTray = config.BoolPtr(a.setMinimizeToTray.Peek())
 	a.cfg.CloseToTray = config.BoolPtr(a.setCloseToTray.Peek())
 	a.cfg.ToggleHotkey = config.StringPtr(strings.TrimSpace(a.setToggleHotkey.Peek()))
+	a.cfg.NotesHotkey = config.StringPtr(strings.TrimSpace(a.setNotesHotkey.Peek()))
 	a.cfg.UpdateSource = strings.TrimSpace(a.setUpdateSource.Peek())
 	snap := a.cfg
 	a.cfgMu.Unlock()
@@ -136,6 +137,7 @@ func (a *App) saveSettings() {
 	a.applyCurrentTheme()
 	a.syncAllTerminalFonts()
 	_ = a.ApplyToggleHotkey(a.setToggleHotkey.Peek())
+	_ = a.ApplyNotesHotkey(a.setNotesHotkey.Peek())
 	if snap.WorkspaceDir != "" {
 		a.SetWorkspaceDir(snap.WorkspaceDir)
 	} else {
@@ -388,6 +390,42 @@ func (a *App) settingsView() {
 						})
 					})
 
+					// Multi-CLI Mesh (MCP + Shared Skill) one-click registration strip
+					ui.Row().Style(stToolRow, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+								ui.Text("多模型 CLI 互调（MCP + 共享 Skill）").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+								ui.Badge(func() string {
+									if a.meshReg.Get().FullyRegistered() {
+										return "✓ 三端已就绪"
+									}
+									return "未完整启用"
+								}).Style(s.Dynamic(func() s.Attr {
+									if a.meshReg.Get().FullyRegistered() {
+										return stBadgeSuccess
+									}
+									return stBadgeWarning
+								}))
+							})
+							ui.Text("自动把 MCore 内置 stdio MCP（cli_run/cli_dispatch/cli_wait）和共享 cli-mesh Skill 写入 agy / claude / codex 配置，实现跨 CLI 互相调度与防死循环保护").Style(stMuted)
+						})
+						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+							ui.PrimaryButton("一键启用三端互调").
+								Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+								OnClick(a.RegisterCLIMesh)
+							ui.Button("卸载互调").
+								Style(stGhostBtn).
+								OnClick(a.UnregisterCLIMesh)
+							ui.Button("打开任务面板").
+								Style(stGhostBtn).
+								OnClick(func() {
+									a.showCLIMesh.Set(true)
+									a.refreshCLIMesh()
+									a.activeNav.Set(NavTerminal)
+								})
+						})
+					})
+
 					ui.Show(func() bool { return len(a.cliLogs.Get()) > 0 }, func() {
 						ui.Column().Style(stToolRow, s.MaxHeight(120), s.Gap(4)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -585,6 +623,87 @@ func (a *App) settingsView() {
 
 						ui.Show(func() bool { return a.hotkeyErr.Get() != "" }, func() {
 							ui.Text(a.hotkeyErr).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+						})
+					})
+
+					// Floating Quick Notes Global Hotkey (pure local text + image notes)
+					ui.Column().Style(stToolRow, s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text("📝 浮窗速记本全局快捷键").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									ui.Badge(func() string {
+										if act := FormatHotkeyDisplay(a.notesHotkeyActive.Get()); act != "" {
+											return "已生效: " + act
+										}
+										if strings.TrimSpace(a.setNotesHotkey.Get()) == "" {
+											return "已禁用"
+										}
+										return "未生效"
+									}).Style(s.Dynamic(func() s.Attr {
+										if a.notesHotkeyActive.Get() != "" {
+											return stBadgeSuccess
+										}
+										if a.notesHotkeyErr.Get() != "" {
+											return stBadgeWarning
+										}
+										return stBadgeAccent
+									}))
+								})
+								ui.Text("随时呼出置顶小浮窗快速记录文字与粘贴截图，数据 100% 仅保存在本地目录 data/notes/").Style(stMuted)
+							})
+							ui.Row().Style(s.Gap(6)).Children(func() {
+								ui.Button("打开速记浮窗").
+									Style(stGhostBtn).
+									OnClick(a.ShowNotesWindow)
+								ui.Button("禁用").
+									Style(stGhostBtn).
+									OnClick(func() { _ = a.ApplyNotesHotkey("") })
+							})
+						})
+
+						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+							for _, preset := range []struct {
+								Label string
+								Acc   string
+							}{
+								{"Alt+N（默认）", "Alt+N"},
+								{"Ctrl+Alt+N", "CmdOrCtrl+Alt+N"},
+								{"Ctrl+Shift+N", "CmdOrCtrl+Shift+N"},
+								{"Alt+Q", "Alt+Q"},
+							} {
+								p := preset
+								ui.Button(p.Label).
+									Style(
+										stPillBtn,
+										s.When(func() bool {
+											return strings.EqualFold(strings.TrimSpace(a.setNotesHotkey.Get()), p.Acc)
+										},
+											s.Background(s.Palette.Accent),
+											s.BorderColor(s.Palette.Accent),
+											s.TextColor(s.Palette.AccentText),
+											s.FontWeight(s.Semibold),
+										),
+									).
+									OnClick(func() { _ = a.ApplyNotesHotkey(p.Acc) })
+							}
+						})
+
+						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.End)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
+								ui.Text("自定义速记快捷键（如 Alt+N、Ctrl+Alt+N、Ctrl+Shift+N）").Style(stMuted)
+								ui.TextInput(a.setNotesHotkey).
+									Placeholder("Alt+N（留空禁用）").
+									Label("速记浮窗快捷键").
+									Style(s.Width(s.Fill))
+							})
+							ui.PrimaryButton("应用快捷键").
+								Style(s.Padding(5, 12), s.Radius(7), s.FontSize(12)).
+								OnClick(func() { _ = a.ApplyNotesHotkey(a.setNotesHotkey.Peek()) })
+						})
+
+						ui.Show(func() bool { return a.notesHotkeyErr.Get() != "" }, func() {
+							ui.Text(a.notesHotkeyErr).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
 						})
 					})
 				})
