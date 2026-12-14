@@ -70,7 +70,8 @@ func (a *App) buildCLISyncConfig() clitools.SyncConfig {
 	return sc
 }
 
-// ConfigureCLITool writes the current LLM & proxy config into the tool's native config file.
+// ConfigureCLITool writes the current LLM & proxy config into the tool's native config file
+// (preserving existing native OAuth unless InjectCLIRelayConfig is explicitly called).
 func (a *App) ConfigureCLITool(id clitools.ToolID) {
 	sc := a.buildCLISyncConfig()
 	path, err := clitools.Configure(id, a.cliUserHome, sc)
@@ -81,6 +82,39 @@ func (a *App) ConfigureCLITool(id clitools.ToolID) {
 	}
 	a.appendCLILog(fmt.Sprintf("已写入 %s 配置: %s", id, path))
 	a.toast(fmt.Sprintf("已一键配置 %s", id))
+	a.refreshCLITools()
+}
+
+// InjectCLIRelayConfig explicitly injects MCore's custom API BaseURL & Key into codex or claude
+// (backing up any existing native OAuth config first so the user can switch back with one click).
+func (a *App) InjectCLIRelayConfig(id clitools.ToolID) {
+	sc := a.buildCLISyncConfig()
+	sc.ForceInject = true
+	if strings.TrimSpace(sc.BaseURL) == "" && strings.TrimSpace(sc.APIKey) == "" {
+		a.toast("请先在上方「大模型设置」填写 API Base URL 与 API Key")
+		return
+	}
+	path, err := clitools.Configure(id, a.cliUserHome, sc)
+	if err != nil {
+		a.toast(fmt.Sprintf("注入 %s 中转配置失败: %v", id, err))
+		a.appendCLILog(fmt.Sprintf("注入 %s 中转配置失败: %v", id, err))
+		return
+	}
+	a.appendCLILog(fmt.Sprintf("已为 %s 注入自定义中转配置: %s（随时可点「还原 OAuth」切回原生登录）", id, path))
+	a.toast(fmt.Sprintf("已注入 %s 中转配置（可随时点击「还原 OAuth」恢复）", id))
+	a.refreshCLITools()
+}
+
+// RestoreCLIOAuthConfig removes MCore relay/API overrides from codex or claude so native OAuth login works cleanly.
+func (a *App) RestoreCLIOAuthConfig(id clitools.ToolID) {
+	path, summary, err := clitools.RestoreOAuthConfig(id, a.cliUserHome)
+	if err != nil {
+		a.toast(fmt.Sprintf("还原 %s OAuth 配置失败: %v", id, err))
+		a.appendCLILog(fmt.Sprintf("还原 %s OAuth 配置失败: %v", id, err))
+		return
+	}
+	a.appendCLILog(fmt.Sprintf("✓ %s（%s）", summary, path))
+	a.toast(summary)
 	a.refreshCLITools()
 }
 

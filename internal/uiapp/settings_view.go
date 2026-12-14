@@ -318,7 +318,7 @@ func (a *App) settingsView() {
 					ui.DynamicOn(func() string {
 						var b strings.Builder
 						for _, st := range a.cliStatuses.Get() {
-							fmt.Fprintf(&b, "%s:%v:%v:%s|", st.ID, st.Installed, st.Configured, st.BinaryPath)
+							fmt.Fprintf(&b, "%s:%v:%v:%s:%s:%s|", st.ID, st.Installed, st.Configured, st.AuthMode, st.AuthDetail, st.BinaryPath)
 						}
 						b.WriteString(a.cliInstalling.Get())
 						return b.String()
@@ -329,19 +329,35 @@ func (a *App) settingsView() {
 								st := item
 								ui.Row().Style(stToolRow, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10), s.Wrap(true)).Children(func() {
 									ui.Column().Style(s.Grow(1), s.Gap(3)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 											ui.Text(st.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											if st.Installed {
 												ui.Badge("已安装").Style(stBadgeSuccess)
 											} else {
 												ui.Badge("未安装").Style(stBadgeWarning)
 											}
-											if st.Configured {
-												ui.Badge("已配置").Style(stBadgeAccent)
+											switch st.AuthMode {
+											case "oauth":
+												ui.Badge("原生 OAuth").Style(stBadgeSuccess)
+											case "custom":
+												ui.Badge("自定义中转").Style(stBadgeAccent)
+											case "oauth+hijacked":
+												ui.Badge("⚠ 中转覆盖 OAuth").Style(stBadgeWarning)
+											default:
+												if st.Configured {
+													ui.Badge("已配置").Style(stBadgeAccent)
+												}
 											}
 										})
 										if st.Installed {
 											ui.Text("路径: "+st.BinaryPath+"  ·  配置: "+st.ConfigPath).Style(stMuted, s.NoWrap(true))
+											if st.AuthDetail != "" {
+												col := s.Palette.TextMuted
+												if st.AuthMode == "oauth+hijacked" {
+													col = s.Palette.Warning
+												}
+												ui.Text(st.AuthDetail).Style(s.FontSize(11), s.TextColor(col))
+											}
 										} else {
 											hint := st.Description + "  ·  命令: " + st.InstallCmd
 											if st.NeedsNode && !st.NodeFound {
@@ -351,7 +367,7 @@ func (a *App) settingsView() {
 										}
 									})
 
-									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 										if st.ID == clitools.ToolEgo {
 											ui.Button("官网下载").
 												Tooltip("打开 https://lite.ego.app/ 下载 Ego Lite 安装包").
@@ -368,10 +384,30 @@ func (a *App) settingsView() {
 												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
 												OnClick(func() { a.InstallAndConfigureCLITool(st.ID) })
 										} else {
-											ui.Button("写入配置").
-												Tooltip("将当前配置同步到 " + st.ConfigPath).
-												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
-												OnClick(func() { a.ConfigureCLITool(st.ID) })
+											if st.ID == clitools.ToolCodex || st.ID == clitools.ToolClaude {
+												ui.Button("注入中转").
+													Tooltip("显式将上方「大模型设置」的 BaseURL 与 API Key 写入 " + st.ConfigPath + "（自动备份原配置，不会把非 Claude 模型写入 Claude）").
+													Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+													OnClick(func() { a.InjectCLIRelayConfig(st.ID) })
+												ui.Button("还原 OAuth").
+													Tooltip("清除 MCore 注入的中转地址/Key/模型覆盖，恢复 " + st.Name + " 原生 OAuth 订阅登录").
+													Style(
+														s.Padding(4, 10),
+														s.Radius(6),
+														s.FontSize(11),
+														s.When(st.AuthMode == "oauth+hijacked" || st.AuthMode == "custom",
+															s.BorderColor(s.Palette.Warning),
+															s.TextColor(s.Palette.Warning),
+															s.FontWeight(s.Semibold),
+														),
+													).
+													OnClick(func() { a.RestoreCLIOAuthConfig(st.ID) })
+											} else {
+												ui.Button("写入配置").
+													Tooltip("将当前配置同步到 " + st.ConfigPath).
+													Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+													OnClick(func() { a.ConfigureCLITool(st.ID) })
+											}
 											ui.Button("重装/更新").
 												Disabled(func() bool { return a.cliInstalling.Get() != "" }).
 												Style(stGhostBtn).

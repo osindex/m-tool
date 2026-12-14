@@ -129,6 +129,51 @@ func TestConfigurePreservesOAuthAndAvoidsNonClaudeModelAndEnvKey(t *testing.T) {
 	if contains(string(afterClaude), "ANTHROPIC_BASE_URL") || contains(string(afterClaude), "ANTHROPIC_AUTH_TOKEN") || contains(string(afterClaude), "ANTHROPIC_MODEL") {
 		t.Fatalf("expected native Claude OAuth settings preserved without ANTHROPIC_* hijack, got: %s", string(afterClaude))
 	}
+
+	// 5. Explicit ForceInject -> detects "oauth+hijacked", then RestoreOAuthConfig -> restores clean "oauth" for both Codex & Claude!
+	if _, err := Configure(ToolCodex, h2, SyncConfig{
+		BaseURL:     "https://api.relay.test/v1",
+		APIKey:      "sk-relay",
+		Model:       "gpt-6.2-sol",
+		ForceInject: true,
+	}); err != nil {
+		t.Fatalf("ForceInject codex: %v", err)
+	}
+	if st := DetectOne(ToolCodex, h2, true); st.AuthMode != "oauth+hijacked" {
+		t.Fatalf("expected codex AuthMode=oauth+hijacked after ForceInject, got %q (%q)", st.AuthMode, st.AuthDetail)
+	}
+	if _, _, err := RestoreOAuthConfig(ToolCodex, h2); err != nil {
+		t.Fatalf("RestoreOAuthConfig codex: %v", err)
+	}
+	if st := DetectOne(ToolCodex, h2, true); st.AuthMode != "oauth" {
+		t.Fatalf("expected codex AuthMode=oauth after restore, got %q (%q)", st.AuthMode, st.AuthDetail)
+	}
+	restoredCodex, _ := os.ReadFile(filepath.Join(codexDir, "config.toml"))
+	if !contains(string(restoredCodex), `model = "gpt-6.2-astra"`) || contains(string(restoredCodex), "mcore_custom") {
+		t.Fatalf("expected original codex config.toml restored cleanly, got: %s", string(restoredCodex))
+	}
+
+	if _, err := Configure(ToolClaude, h2, SyncConfig{
+		BaseURL:     "https://api.relay.test/v1",
+		APIKey:      "sk-relay",
+		Model:       "gpt-6.2-sol",
+		ForceInject: true,
+	}); err != nil {
+		t.Fatalf("ForceInject claude: %v", err)
+	}
+	if st := DetectOne(ToolClaude, h2, true); st.AuthMode != "oauth+hijacked" {
+		t.Fatalf("expected claude AuthMode=oauth+hijacked after ForceInject, got %q (%q)", st.AuthMode, st.AuthDetail)
+	}
+	if _, _, err := RestoreOAuthConfig(ToolClaude, h2); err != nil {
+		t.Fatalf("RestoreOAuthConfig claude: %v", err)
+	}
+	if st := DetectOne(ToolClaude, h2, true); st.AuthMode != "oauth" {
+		t.Fatalf("expected claude AuthMode=oauth after restore, got %q (%q)", st.AuthMode, st.AuthDetail)
+	}
+	restoredClaude, _ := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
+	if contains(string(restoredClaude), "ANTHROPIC_BASE_URL") || contains(string(restoredClaude), "ANTHROPIC_AUTH_TOKEN") || !contains(string(restoredClaude), `"model": "opus"`) {
+		t.Fatalf("expected claude OAuth restored while preserving user model key, got: %s", string(restoredClaude))
+	}
 }
 
 func contains(s, sub string) bool {

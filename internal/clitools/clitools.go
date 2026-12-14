@@ -87,16 +87,19 @@ type ToolStatus struct {
 	Version     string
 	ConfigPath  string
 	Configured  bool
+	AuthMode    string // "" | "oauth" | "custom" | "oauth+hijacked"
+	AuthDetail  string
 	NeedsNode   bool
 	NodeFound   bool
 }
 
 // SyncConfig carries user LLM & proxy settings applied during one-click configuration.
 type SyncConfig struct {
-	BaseURL   string
-	APIKey    string
-	Model     string
-	ProxyHTTP string // e.g. "http://127.0.0.1:10809" when proxy should be written
+	BaseURL     string
+	APIKey      string
+	Model       string
+	ProxyHTTP   string // e.g. "http://127.0.0.1:10809" when proxy should be written
+	ForceInject bool   // when true, explicitly injects relay config even if OAuth exists (always backs up first)
 }
 
 // DetectAll probes local installation & config status for codex, agy, and claude.
@@ -190,7 +193,107 @@ func DetectOne(id ToolID, userHome string, nodeOK bool) ToolStatus {
 			st.Configured = true
 		}
 	}
+	st.AuthMode, st.AuthDetail = detectAuthMode(id, userHome)
 	return st
+}
+
+func detectAuthMode(id ToolID, userHome string) (mode string, detail string) {
+	switch id {
+	case ToolCodex:
+		oauth := hasCodexOAuth(userHome)
+		custom, baseURL, hasBadEnvKey := inspectCodexConfig(userHome)
+		switch {
+		case oauth && custom:
+			extra := ""
+			if hasBadEnvKey {
+				extra = "（且要求 OPENAI_API_KEY 环境变量）"
+			}
+			return "oauth+hijacked", fmt.Sprintf("检测到 ChatGPT OAuth，但被中转配置覆盖%s → 点「还原 OAuth」立即恢复", extra)
+		case oauth:
+			return "oauth", "当前使用原生 ChatGPT OAuth 登录（未被中转覆盖）"
+		case custom:
+			if baseURL != "" {
+				return "custom", "当前使用自定义中转: " + baseURL
+			}
+			return "custom", "当前使用自定义中转配置"
+		default:
+			return "", ""
+		}
+	case ToolClaude:
+		oauth := hasClaudeOAuth(userHome)
+		custom, baseURL, model := inspectClaudeConfig(userHome)
+		switch {
+		case oauth && custom:
+			desc := "检测到原生 Claude OAuth，但 settings.json 注入了中转"
+			if baseURL != "" {
+				desc += " (" + baseURL + ")"
+			}
+			if model != "" {
+				desc += " 模型=" + model
+			}
+			return "oauth+hijacked", desc + " → 点「还原 OAuth」立即恢复"
+		case oauth:
+			return "oauth", "当前使用原生 Claude OAuth 订阅登录（未被中转覆盖）"
+		case custom:
+			desc := "当前使用自定义中转"
+			if baseURL != "" {
+				desc += ": " + baseURL
+			}
+			if model != "" {
+				desc += " · 模型 " + model
+			}
+			return "custom", desc
+		default:
+			return "", ""
+		}
+	default:
+		return "", ""
+	}
+}
+
+func inspectCodexConfig(userHome string) (isCustom bool, baseURL string, hasEnvKey bool) {
+	raw, err := os.ReadFile(filepath.Join(userHome, ".codex", "config.toml"))
+	if err != nil || len(raw) == 0 {
+		return false, "", false
+	}
+	txt := string(raw)
+	if strings.Contains(txt, "model_provider") && (strings.Contains(txt, "mcore_custom") || strings.Contains(txt, "[model_providers.")) {
+		isCustom = true
+	}
+	if strings.Contains(txt, `env_key = "OPENAI_API_KEY"`) {
+		hasEnvKey = true
+	}
+	for _, line := range strings.Split(txt, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "base_url") {
+			if _, val, ok := strings.Cut(trim, "="); ok {
+				baseURL = strings.Trim(strings.TrimSpace(val), `"'`)
+				break
+			}
+		}
+	}
+	return isCustom, baseURL, hasEnvKey
+}
+
+func inspectClaudeConfig(userHome string) (isCustom bool, baseURL string, model string) {
+	raw, err := os.ReadFile(filepath.Join(userHome, ".claude", "settings.json"))
+	if err != nil || len(raw) == 0 {
+		return false, "", ""
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return false, "", ""
+	}
+	envMap, _ := root["env"].(map[string]any)
+	if envMap == nil {
+		return false, "", ""
+	}
+	baseURL, _ = envMap["ANTHROPIC_BASE_URL"].(string)
+	token, _ := envMap["ANTHROPIC_AUTH_TOKEN"].(string)
+	apiKey, _ := envMap["ANTHROPIC_API_KEY"].(string)
+	model, _ = envMap["ANTHROPIC_MODEL"].(string)
+	isCustom = strings.TrimSpace(baseURL) != "" || strings.TrimSpace(token) != "" || strings.TrimSpace(apiKey) != "" || strings.TrimSpace(model) != ""
+	return isCustom, strings.TrimSpace(baseURL), strings.TrimSpace(model)
 }
 
 // findBinary locates a CLI executable in PATH or well-known install directories.
@@ -389,15 +492,35 @@ func Configure(id ToolID, userHome string, cfg SyncConfig) (string, error) {
 
 	switch id {
 	case ToolCodex:
-		return configureCodex(userHome, baseURL, apiKey, model)
+		return configureCodex(userHome, baseURL, apiKey, model, cfg.ForceInject)
 	case ToolClaude:
-		return configureClaude(userHome, baseURL, apiKey, model, strings.TrimSpace(cfg.ProxyHTTP))
+		return configureClaude(userHome, baseURL, apiKey, model, strings.TrimSpace(cfg.ProxyHTTP), cfg.ForceInject)
 	case ToolAgy:
 		return configureAgy(userHome)
 	case ToolEgo:
 		return configureEgo(userHome, strings.TrimSpace(cfg.ProxyHTTP))
 	default:
 		return "", fmt.Errorf("不支持的工具: %s", id)
+	}
+}
+
+// RestoreOAuthConfig removes MCore-injected relay/API overrides from codex or claude
+// so the CLI returns cleanly to its native OAuth login (ChatGPT OAuth / Claude Max OAuth).
+func RestoreOAuthConfig(id ToolID, userHome string) (string, string, error) {
+	if userHome == "" {
+		var err error
+		userHome, err = os.UserHomeDir()
+		if err != nil {
+			return "", "", err
+		}
+	}
+	switch id {
+	case ToolCodex:
+		return restoreCodexOAuth(userHome)
+	case ToolClaude:
+		return restoreClaudeOAuth(userHome)
+	default:
+		return "", "", fmt.Errorf("%s 无需还原 OAuth 中转覆盖", id)
 	}
 }
 
@@ -591,23 +714,29 @@ func isClaudeModelName(model string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude")
 }
 
-func configureCodex(userHome, baseURL, apiKey, model string) (string, error) {
+func configureCodex(userHome, baseURL, apiKey, model string, forceInject bool) (string, error) {
 	dir := filepath.Join(userHome, ".codex")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	cfgPath := filepath.Join(dir, "config.toml")
 
-	// Protect existing ChatGPT OAuth login: never overwrite ~/.codex/config.toml with a
-	// custom provider that requires OPENAI_API_KEY and breaks native OAuth sessions.
-	if hasCodexOAuth(userHome) {
+	// Protect existing ChatGPT OAuth login unless the user explicitly chose "注入中转配置".
+	if !forceInject && hasCodexOAuth(userHome) {
 		return cfgPath, nil
 	}
 
-	// Backup existing config once if not managed by MCore.
-	if raw, err := os.ReadFile(cfgPath); err == nil && len(raw) > 0 && !strings.Contains(string(raw), "# Managed by MCore") {
-		_ = os.WriteFile(cfgPath+".bak", raw, 0o600)
+	// Backup existing non-MCore config once before injecting so "还原 OAuth" can restore it verbatim.
+	var existingRaw []byte
+	if raw, err := os.ReadFile(cfgPath); err == nil && len(raw) > 0 {
+		existingRaw = raw
+		if !strings.Contains(string(raw), "# Managed by MCore") {
+			_ = os.WriteFile(cfgPath+".bak", raw, 0o600)
+		}
 	}
+
+	// Preserve existing [mcp_servers.*] sections when switching to relay mode.
+	preservedMCP := extractCodexMCPSections(string(existingRaw))
 
 	if model == "" {
 		model = "gpt-5-codex"
@@ -626,11 +755,14 @@ func configureCodex(userHome, baseURL, apiKey, model string) (string, error) {
 	// without failing with "Missing environment variable: OPENAI_API_KEY" in shells.
 	b.WriteString("requires_openai_auth = true\n")
 	b.WriteString("wire_api = \"responses\"\n")
+	if preservedMCP != "" {
+		b.WriteString("\n" + preservedMCP + "\n")
+	}
 
 	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
 		return "", err
 	}
-	// Also sync auth.json when API key is provided.
+	// Also sync auth.json when API key is provided (preserving existing OAuth tokens).
 	if apiKey != "" {
 		authPath := filepath.Join(dir, "auth.json")
 		authMap := map[string]any{}
@@ -645,7 +777,99 @@ func configureCodex(userHome, baseURL, apiKey, model string) (string, error) {
 	return cfgPath, nil
 }
 
-func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string) (string, error) {
+func extractCodexMCPSections(content string) string {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	var out []string
+	capturing := false
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
+			capturing = strings.HasPrefix(trim, "[mcp_servers.")
+		}
+		if capturing {
+			out = append(out, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func stripCodexMCoreProvider(content string) string {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	var out []string
+	skippingProvider := false
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "# Managed by MCore") {
+			continue
+		}
+		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
+			if trim == "[model_providers.mcore_custom]" {
+				skippingProvider = true
+				continue
+			}
+			skippingProvider = false
+		}
+		if skippingProvider {
+			continue
+		}
+		if strings.HasPrefix(trim, "model_provider") && strings.Contains(trim, "mcore_custom") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func restoreCodexOAuth(userHome string) (string, string, error) {
+	dir := filepath.Join(userHome, ".codex")
+	cfgPath := filepath.Join(dir, "config.toml")
+	bakPath := cfgPath + ".bak"
+
+	var currentMCP string
+	if curRaw, err := os.ReadFile(cfgPath); err == nil {
+		currentMCP = extractCodexMCPSections(string(curRaw))
+	}
+
+	var restoredDesc string
+	if bakRaw, err := os.ReadFile(bakPath); err == nil && len(bakRaw) > 0 && !strings.Contains(string(bakRaw), "mcore_custom") {
+		content := strings.TrimRight(string(bakRaw), "\r\n")
+		if currentMCP != "" && !strings.Contains(content, "[mcp_servers.mcore-cli-mesh]") {
+			content += "\n\n" + currentMCP
+		}
+		if err := os.WriteFile(cfgPath, []byte(content+"\n"), 0o600); err != nil {
+			return cfgPath, "", err
+		}
+		restoredDesc = "已从 config.toml.bak 还原 Codex 原生 OAuth 配置"
+	} else if curRaw, err := os.ReadFile(cfgPath); err == nil {
+		cleaned := stripCodexMCoreProvider(string(curRaw))
+		if cleaned != "" {
+			cleaned += "\n"
+		}
+		if err := os.WriteFile(cfgPath, []byte(cleaned), 0o600); err != nil {
+			return cfgPath, "", err
+		}
+		restoredDesc = "已清除 Codex 的 mcore_custom 中转配置，恢复原生 OAuth 登录"
+	} else {
+		restoredDesc = "Codex 当前无中转覆盖，保持原生 OAuth 登录"
+	}
+
+	// If auth.json holds ChatGPT OAuth tokens, clear stale injected OPENAI_API_KEY so OAuth takes precedence cleanly.
+	authPath := filepath.Join(dir, "auth.json")
+	if raw, err := os.ReadFile(authPath); err == nil && len(raw) > 0 {
+		var authMap map[string]any
+		if json.Unmarshal(raw, &authMap) == nil {
+			if hasCodexOAuth(userHome) {
+				authMap["OPENAI_API_KEY"] = nil
+				if out, merr := json.MarshalIndent(authMap, "", "  "); merr == nil {
+					_ = os.WriteFile(authPath, out, 0o600)
+				}
+			}
+		}
+	}
+	return cfgPath, restoredDesc, nil
+}
+
+func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string, forceInject bool) (string, error) {
 	dir := filepath.Join(userHome, ".claude")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -659,9 +883,8 @@ func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string) (string
 	if !ok || envMap == nil {
 		envMap = map[string]any{}
 	}
-	// Protect native Claude OAuth (~/.claude/.credentials.json): never hijack ANTHROPIC_*
-	// to an OpenAI-compatible relay or override the user's Claude subscription model.
-	if !hasClaudeOAuth(userHome) {
+	// Protect native Claude OAuth (~/.claude/.credentials.json) unless user explicitly clicks "注入中转".
+	if forceInject || !hasClaudeOAuth(userHome) {
 		if baseURL != "" {
 			// Anthropic SDK appends /v1/messages automatically; strip trailing /v1 if present.
 			anthBase := strings.TrimSuffix(baseURL, "/v1")
@@ -673,6 +896,8 @@ func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string) (string
 		// Never write non-Claude model names (e.g. gpt-6.2-sol / deepseek-chat) into ANTHROPIC_MODEL.
 		if isClaudeModelName(model) {
 			envMap["ANTHROPIC_MODEL"] = model
+		} else {
+			delete(envMap, "ANTHROPIC_MODEL")
 		}
 	}
 	if proxyHTTP != "" {
@@ -688,6 +913,39 @@ func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string) (string
 		return "", err
 	}
 	return cfgPath, nil
+}
+
+func restoreClaudeOAuth(userHome string) (string, string, error) {
+	dir := filepath.Join(userHome, ".claude")
+	cfgPath := filepath.Join(dir, "settings.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfgPath, "Claude 当前无中转覆盖，保持原生 OAuth 登录", nil
+		}
+		return cfgPath, "", err
+	}
+	root := map[string]any{}
+	if len(raw) > 0 {
+		if uerr := json.Unmarshal(raw, &root); uerr != nil {
+			return cfgPath, "", uerr
+		}
+	}
+	if envMap, ok := root["env"].(map[string]any); ok && envMap != nil {
+		delete(envMap, "ANTHROPIC_BASE_URL")
+		delete(envMap, "ANTHROPIC_AUTH_TOKEN")
+		delete(envMap, "ANTHROPIC_API_KEY")
+		delete(envMap, "ANTHROPIC_MODEL")
+		root["env"] = envMap
+	}
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return cfgPath, "", err
+	}
+	if err := os.WriteFile(cfgPath, out, 0o600); err != nil {
+		return cfgPath, "", err
+	}
+	return cfgPath, "已清除 Claude 的 ANTHROPIC_BASE_URL / TOKEN / MODEL 覆盖，恢复原生 OAuth 登录", nil
 }
 
 func configureAgy(userHome string) (string, error) {
