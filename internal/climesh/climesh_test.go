@@ -140,3 +140,73 @@ func TestMCPStdioInitializeToolsListAndStatus(t *testing.T) {
 		t.Fatalf("expected 5 MCP tools, got %+v err=%v", listResp.Result.Tools, err)
 	}
 }
+
+func TestSecurityHardening_TaskIDTraversalAllowRepeatWorktreeAndConfigCorruption(t *testing.T) {
+	// 1. Task ID path traversal & invalid chars must be rejected
+	for _, bad := range []string{"", ".", "..", "../secret", `a\b`, "a/b", "mesh..1", "task with space", "-leading-dash"} {
+		if err := ValidateTaskID(bad); err == nil {
+			t.Fatalf("expected invalid task ID %q to be rejected", bad)
+		}
+	}
+	if err := ValidateTaskID("mesh-123456-abcdef12"); err != nil {
+		t.Fatalf("expected valid task ID to pass, err=%v", err)
+	}
+
+	home := t.TempDir()
+	mgr := NewManager(home, home)
+	defer mgr.Close()
+
+	if dir := mgr.TaskDir("../outside"); dir != "" {
+		t.Fatalf("expected empty TaskDir for traversal ID, got %q", dir)
+	}
+	if _, err := mgr.GetTask("../outside"); err == nil {
+		t.Fatalf("expected GetTask to reject traversal ID")
+	}
+	if mgr.Cancel("../outside") {
+		t.Fatalf("expected Cancel to reject traversal ID")
+	}
+
+	// 2. MCP tools/call rejects unknown allow_repeat field (cycle-bypass prevention)
+	input := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cli_run","arguments":{"agent":"agy","prompt":"hi","allow_repeat":true}}}` + "\n"
+	var out bytes.Buffer
+	if err := ServeMCPStdio(context.Background(), mgr, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeMCPStdio: %v", err)
+	}
+	if !strings.Contains(out.String(), `"isError":true`) {
+		t.Fatalf("expected MCP cli_run to reject allow_repeat unknown field, got: %s", out.String())
+	}
+
+	// 3. Worktree=true in a non-git directory must fail fast rather than silently mutating main dir
+	nonGit := t.TempDir()
+	_, err := mgr.DispatchAsync(RunRequest{
+		Agent:    "agy",
+		Prompt:   "hello",
+		Cwd:      nonGit,
+		Worktree: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "worktree") {
+		t.Fatalf("expected DispatchAsync with Worktree=true in non-git dir to fail fast, got err=%v", err)
+	}
+
+	// 4. Flag-like model / conversation_id injection must be rejected
+	if _, err := mgr.DispatchAsync(RunRequest{Agent: "agy", Prompt: "hi", Model: "--dangerously-skip-permissions"}); err == nil {
+		t.Fatalf("expected flag-like model to be rejected")
+	}
+	if _, err := mgr.DispatchAsync(RunRequest{Agent: "agy", Prompt: "hi", ConversationID: "-bad"}); err == nil {
+		t.Fatalf("expected flag-like conversation_id to be rejected")
+	}
+
+	// 5. RegisterAll refuses to overwrite corrupted JSON & unclosed TOML marker
+	badHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badHome, ".gemini", "config"), 0o700)
+	_ = os.WriteFile(filepath.Join(badHome, ".gemini", "config", "mcp_config.json"), []byte(`{corrupted`), 0o600)
+	if _, err := RegisterAll(badHome, "mcore.exe", home); err == nil {
+		t.Fatalf("expected RegisterAll to refuse corrupted mcp_config.json")
+	}
+	badCodexHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badCodexHome, ".codex"), 0o700)
+	_ = os.WriteFile(filepath.Join(badCodexHome, ".codex", "config.toml"), []byte("model = \"gpt-5\"\n"+codexBlockStart+"\n[mcp_servers.mcore-cli-mesh]\n"), 0o600)
+	if _, err := RegisterAll(badCodexHome, "mcore.exe", home); err == nil {
+		t.Fatalf("expected RegisterAll to refuse unclosed marker in config.toml")
+	}
+}

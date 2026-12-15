@@ -199,7 +199,21 @@ func cmdProbe(args []string) int {
 		writeProbeResult(false, 0, 0, "启动 mihomo 失败: "+err.Error())
 		return 0
 	}
-	defer killProcessTree(cmd)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	stopSig := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			killProcessTree(cmd)
+		case <-stopSig:
+		}
+	}()
+	defer func() {
+		signal.Stop(sigCh)
+		close(stopSig)
+		killProcessTree(cmd)
+	}()
 
 	doneCh := make(chan error, 1)
 	go func() { doneCh <- cmd.Wait() }()
@@ -226,6 +240,9 @@ func cmdProbe(args []string) int {
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   7 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	target := strings.TrimSpace(*probeURL)
 	if target == "" {
@@ -239,10 +256,14 @@ func cmdProbe(args []string) int {
 		writeProbeResult(false, elapsed, 0, err.Error())
 		return 0
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	_ = resp.Body.Close()
 	if elapsed < 1 {
 		elapsed = 1
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		writeProbeResult(false, elapsed, resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		return 0
 	}
 	writeProbeResult(true, elapsed, resp.StatusCode, "")
 	return 0
@@ -305,23 +326,24 @@ func findMihomoBinary() (string, error) {
 			return p, nil
 		}
 	}
-	home, _ := os.UserHomeDir()
+	home, homeErr := os.UserHomeDir()
 	var cands []string
-	if runtime.GOOS == "windows" {
-		cands = []string{
-			filepath.Join(home, ".mcore", "bin", "mihomo.exe"),
-			filepath.Join(home, ".mcore", "plugins", "mihomo", "mihomo.exe"),
-			`D:\envs\agy\mihomo.exe`,
-			`D:\envs\claude\mihomo.exe`,
+	if homeErr == nil && home != "" && filepath.IsAbs(home) {
+		if runtime.GOOS == "windows" {
+			cands = append(cands,
+				filepath.Join(home, ".mcore", "bin", "mihomo.exe"),
+				filepath.Join(home, ".mcore", "plugins", "mihomo", "mihomo.exe"),
+			)
+		} else {
+			cands = append(cands,
+				filepath.Join(home, ".mcore", "bin", "mihomo"),
+				filepath.Join(home, ".mcore", "plugins", "mihomo", "mihomo"),
+				filepath.Join(home, "Library", "Application Support", "MCore", "plugins", "mihomo", "mihomo"),
+			)
 		}
-	} else {
-		cands = []string{
-			filepath.Join(home, ".mcore", "bin", "mihomo"),
-			filepath.Join(home, ".mcore", "plugins", "mihomo", "mihomo"),
-			filepath.Join(home, "Library", "Application Support", "MCore", "plugins", "mihomo", "mihomo"),
-			"/opt/homebrew/bin/mihomo",
-			"/usr/local/bin/mihomo",
-		}
+	}
+	if runtime.GOOS != "windows" {
+		cands = append(cands, "/opt/homebrew/bin/mihomo", "/usr/local/bin/mihomo")
 	}
 	for _, c := range cands {
 		if c == "" {

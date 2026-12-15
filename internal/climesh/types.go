@@ -5,6 +5,7 @@ const (
 	MCPServerName = "mcore-cli-mesh"
 	SkillName     = "cli-mesh"
 	DefaultMaxHop = 2
+	MaxAllowedHop = 5
 	EnvHop        = "MCORE_AGENT_HOP"
 	EnvMaxHop     = "MCORE_AGENT_MAX_HOP"
 	EnvChain      = "MCORE_AGENT_CHAIN"
@@ -48,7 +49,9 @@ type TaskRecord struct {
 	WorktreeBranch string     `json:"worktree_branch,omitempty"`
 	Prompt         string     `json:"prompt"`
 	Status         TaskStatus `json:"status"`
-	PID            int        `json:"pid,omitempty"`
+	PID              int        `json:"pid,omitempty"`
+	ProcessName      string     `json:"process_name,omitempty"`
+	ProcessStartTime string     `json:"process_start_time,omitempty"`
 	LastEvent      string     `json:"last_event,omitempty"`
 	LogCount       int        `json:"log_count,omitempty"`
 	Summary        string     `json:"summary,omitempty"`

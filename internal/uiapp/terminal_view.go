@@ -301,10 +301,11 @@ func (a *App) PasteClipboardToActiveTerminal() {
 	if t == nil {
 		return
 	}
-	if a.uiCtx == nil {
+	ctx := a.uiCtxPtr.Load()
+	if ctx == nil {
 		return
 	}
-	d := a.uiCtx.Clipboard().Data()
+	d := ctx.Clipboard().Data()
 	kind, payload, err := a.ResolveClipboardPastePayload(d)
 	if err != nil {
 		a.toast(err.Error())

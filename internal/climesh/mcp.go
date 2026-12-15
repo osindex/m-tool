@@ -2,14 +2,17 @@ package climesh
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,15 +59,41 @@ type rpcError struct {
 }
 
 // ServeMCPStdio serves MCP JSON-RPC 2.0 line-delimited requests on r/w until EOF or ctx cancellation.
+// Long-running tool calls run concurrently so cli_cancel / cli_status remain responsive.
 func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) error {
+	serveCtx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		if mgr != nil {
+			mgr.Close()
+		}
+	}()
+
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
+	var encMu sync.Mutex
+	writeResp := func(resp rpcResponse) {
+		encMu.Lock()
+		_ = enc.Encode(resp)
+		encMu.Unlock()
+	}
 
+	sessionRoot, _ := os.Getwd()
+	if sessionRoot != "" {
+		if abs, err := filepath.Abs(sessionRoot); err == nil {
+			sessionRoot = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(sessionRoot); err == nil {
+			sessionRoot = resolved
+		}
+	}
+
+	var wg sync.WaitGroup
 	for sc.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if serveCtx.Err() != nil {
+			break
 		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -72,7 +101,7 @@ func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) 
 		}
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResponse{
+			writeResp(rpcResponse{
 				JSONRPC: "2.0",
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 			})
@@ -82,17 +111,31 @@ func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) 
 		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
 			continue
 		}
-		resp := handleRPC(ctx, mgr, req)
+		// Run tools/call concurrently so cli_run/cli_wait never block cli_cancel/cli_status.
+		if req.Method == "tools/call" {
+			rCopy := req
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resp := handleRPC(serveCtx, mgr, sessionRoot, rCopy)
+				if rCopy.ID != nil {
+					writeResp(resp)
+				}
+			}()
+			continue
+		}
+		resp := handleRPC(serveCtx, mgr, sessionRoot, req)
 		if req.ID != nil {
-			if err := enc.Encode(resp); err != nil {
-				return err
-			}
+			writeResp(resp)
 		}
 	}
+	// Cancel in-flight requests immediately on EOF/read error before waiting so host exit never hangs.
+	cancel()
+	wg.Wait()
 	return sc.Err()
 }
 
-func handleRPC(ctx context.Context, mgr *Manager, req rpcRequest) rpcResponse {
+func handleRPC(ctx context.Context, mgr *Manager, sessionRoot string, req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
 		return rpcResponse{
@@ -120,7 +163,7 @@ func handleRPC(ctx context.Context, mgr *Manager, req rpcRequest) rpcResponse {
 			},
 		}
 	case "tools/call":
-		return handleToolCall(ctx, mgr, req)
+		return handleToolCall(ctx, mgr, sessionRoot, req)
 	default:
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -204,7 +247,50 @@ func mcpToolDefinitions() []map[string]any {
 	}
 }
 
-func handleToolCall(ctx context.Context, mgr *Manager, req rpcRequest) rpcResponse {
+type mcpRunArgs struct {
+	Agent          string `json:"agent"`
+	Prompt         string `json:"prompt"`
+	Cwd            string `json:"cwd,omitempty"`
+	Caller         string `json:"caller,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Worktree       bool   `json:"worktree,omitempty"`
+	TimeoutSec     int    `json:"timeout_sec,omitempty"`
+}
+
+func decodeStrictJSON(raw json.RawMessage, dst any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func validateMCPCwd(rawCwd, sessionRoot string) (string, error) {
+	cwd := strings.TrimSpace(rawCwd)
+	if cwd == "" {
+		return sessionRoot, nil
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", fmt.Errorf("无效工作目录 %q: %w", cwd, err)
+	}
+	realCwd, err := filepath.EvalSymlinks(absCwd)
+	if err != nil {
+		return "", fmt.Errorf("工作目录不存在或不可访问 %q", cwd)
+	}
+	if sessionRoot == "" {
+		return "", fmt.Errorf("无法确定 MCP 会话根目录，拒绝指定外部工作目录 %q", cwd)
+	}
+	rel, rerr := filepath.Rel(sessionRoot, realCwd)
+	if rerr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("工作目录 %q 超出当前 MCP 会话授权根目录 %q", cwd, sessionRoot)
+	}
+	return realCwd, nil
+}
+
+func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req rpcRequest) rpcResponse {
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -215,22 +301,48 @@ func handleToolCall(ctx context.Context, mgr *Manager, req rpcRequest) rpcRespon
 
 	switch params.Name {
 	case "cli_run":
-		var in RunRequest
-		if err := json.Unmarshal(params.Arguments, &in); err != nil {
+		var in mcpRunArgs
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
 			return toolErrorResp(req.ID, "invalid cli_run arguments: "+err.Error())
 		}
-		rec, err := mgr.RunSync(ctx, in)
+		safeCwd, cerr := validateMCPCwd(in.Cwd, sessionRoot)
+		if cerr != nil {
+			return toolErrorResp(req.ID, cerr.Error())
+		}
+		rec, err := mgr.RunSync(ctx, RunRequest{
+			Agent:          in.Agent,
+			Prompt:         in.Prompt,
+			Cwd:            safeCwd,
+			Caller:         in.Caller,
+			ConversationID: in.ConversationID,
+			Model:          in.Model,
+			Worktree:       in.Worktree,
+			TimeoutSec:     in.TimeoutSec,
+		})
 		if err != nil {
 			return toolErrorResp(req.ID, err.Error())
 		}
 		return toolJSONResp(req.ID, rec, rec.Status == StatusFailed)
 
 	case "cli_dispatch":
-		var in RunRequest
-		if err := json.Unmarshal(params.Arguments, &in); err != nil {
+		var in mcpRunArgs
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
 			return toolErrorResp(req.ID, "invalid cli_dispatch arguments: "+err.Error())
 		}
-		rec, err := mgr.DispatchAsync(in)
+		safeCwd, cerr := validateMCPCwd(in.Cwd, sessionRoot)
+		if cerr != nil {
+			return toolErrorResp(req.ID, cerr.Error())
+		}
+		rec, err := mgr.DispatchAsync(RunRequest{
+			Agent:          in.Agent,
+			Prompt:         in.Prompt,
+			Cwd:            safeCwd,
+			Caller:         in.Caller,
+			ConversationID: in.ConversationID,
+			Model:          in.Model,
+			Worktree:       in.Worktree,
+			TimeoutSec:     in.TimeoutSec,
+		})
 		if err != nil {
 			return toolErrorResp(req.ID, err.Error())
 		}
@@ -241,9 +353,14 @@ func handleToolCall(ctx context.Context, mgr *Manager, req rpcRequest) rpcRespon
 			TaskID string `json:"task_id"`
 			Limit  int    `json:"limit"`
 		}
-		_ = json.Unmarshal(params.Arguments, &in)
-		if strings.TrimSpace(in.TaskID) != "" {
-			rec, err := mgr.GetTask(strings.TrimSpace(in.TaskID))
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid cli_status arguments: "+err.Error())
+		}
+		if tid := strings.TrimSpace(in.TaskID); tid != "" {
+			if err := ValidateTaskID(tid); err != nil {
+				return toolErrorResp(req.ID, "非法 task_id: "+err.Error())
+			}
+			rec, err := mgr.GetTask(tid)
 			if err != nil {
 				return toolErrorResp(req.ID, "未找到任务: "+err.Error())
 			}
@@ -252,15 +369,40 @@ func handleToolCall(ctx context.Context, mgr *Manager, req rpcRequest) rpcRespon
 		if in.Limit <= 0 {
 			in.Limit = 10
 		}
-		return toolJSONResp(req.ID, map[string]any{"tasks": mgr.ListTasks(in.Limit)}, false)
+		type taskBrief struct {
+			ID         string     `json:"id"`
+			Agent      string     `json:"agent"`
+			Chain      string     `json:"chain"`
+			Status     TaskStatus `json:"status"`
+			StartedAt  string     `json:"started_at"`
+			DurationMs int64      `json:"duration_ms"`
+		}
+		rawList := mgr.ListTasks(in.Limit)
+		briefs := make([]taskBrief, 0, len(rawList))
+		for _, t := range rawList {
+			briefs = append(briefs, taskBrief{
+				ID:         t.ID,
+				Agent:      t.Agent,
+				Chain:      t.Chain,
+				Status:     t.Status,
+				StartedAt:  t.StartedAt,
+				DurationMs: t.DurationMs,
+			})
+		}
+		return toolJSONResp(req.ID, map[string]any{"tasks": briefs}, false)
 
 	case "cli_wait":
 		var in struct {
 			TaskIDs    []string `json:"task_ids"`
 			TimeoutSec int      `json:"timeout_sec"`
 		}
-		if err := json.Unmarshal(params.Arguments, &in); err != nil || len(in.TaskIDs) == 0 {
-			return toolErrorResp(req.ID, "必须提供 task_ids 数组")
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil || len(in.TaskIDs) == 0 {
+			return toolErrorResp(req.ID, "必须提供有效的 task_ids 数组")
+		}
+		for _, tid := range in.TaskIDs {
+			if err := ValidateTaskID(tid); err != nil {
+				return toolErrorResp(req.ID, "非法 task_id: "+err.Error())
+			}
 		}
 		timeout := time.Duration(in.TimeoutSec) * time.Second
 		if timeout <= 0 {
@@ -273,11 +415,15 @@ func handleToolCall(ctx context.Context, mgr *Manager, req rpcRequest) rpcRespon
 		var in struct {
 			TaskID string `json:"task_id"`
 		}
-		if err := json.Unmarshal(params.Arguments, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
 			return toolErrorResp(req.ID, "必须提供 task_id")
 		}
-		canceled := mgr.Cancel(in.TaskID)
-		return toolJSONResp(req.ID, map[string]any{"task_id": in.TaskID, "canceled": canceled}, false)
+		tid := strings.TrimSpace(in.TaskID)
+		if err := ValidateTaskID(tid); err != nil {
+			return toolErrorResp(req.ID, "非法 task_id: "+err.Error())
+		}
+		canceled := mgr.Cancel(tid)
+		return toolJSONResp(req.ID, map[string]any{"task_id": tid, "canceled": canceled}, false)
 
 	default:
 		return toolErrorResp(req.ID, "unknown tool: "+params.Name)

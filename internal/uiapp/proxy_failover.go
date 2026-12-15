@@ -82,6 +82,7 @@ func (a *App) SetBackupProxyNode(ent proxy.Entry) {
 	_ = config.Save(a.HomeDir, a.cfg)
 	a.cfgMu.Unlock()
 
+	a.syncFailoverStateLocked()
 	a.resetFailoverCounters()
 	a.RefreshTray()
 	if enabledNow {
@@ -104,6 +105,7 @@ func (a *App) ClearBackupProxyNode() {
 	_ = config.Save(a.HomeDir, a.cfg)
 	a.cfgMu.Unlock()
 
+	a.syncFailoverStateLocked()
 	a.resetFailoverCounters()
 	a.RefreshTray()
 	a.toast("已清除备用代理设置")
@@ -116,6 +118,7 @@ func (a *App) SetBackupAutoFailover(on bool) {
 	a.cfg.BackupAutoFailover = on
 	_ = config.Save(a.HomeDir, a.cfg)
 	a.cfgMu.Unlock()
+	a.syncFailoverStateLocked()
 	a.resetFailoverCounters()
 	if !on {
 		a.proxyHealthStatus.Set("")
@@ -131,8 +134,23 @@ func (a *App) SetBackupCheckInterval(sec int) {
 	a.cfg.BackupCheckIntervalSec = sec
 	_ = config.Save(a.HomeDir, a.cfg)
 	a.cfgMu.Unlock()
+	a.syncFailoverStateLocked()
 	a.startProxyHealthWatchdog()
 	a.toast(fmt.Sprintf("主代理健康检测间隔已设为 %d 秒", sec))
+}
+
+func (a *App) syncFailoverStateLocked() {
+	backup, hasBackup := a.peekBackupProxyEntry()
+	a.failoverMu.Lock()
+	a.failoverEnabled = a.proxyBackupAutoFailover.Peek()
+	a.failoverIntervalSec = normalizeBackupInterval(a.proxyBackupIntervalSec.Peek())
+	if hasBackup {
+		cp := backup
+		a.failoverBackupEntry = &cp
+	} else {
+		a.failoverBackupEntry = nil
+	}
+	a.failoverMu.Unlock()
 }
 
 func (a *App) resetFailoverCounters() {
@@ -143,6 +161,9 @@ func (a *App) resetFailoverCounters() {
 
 // SwitchToBackupProxy manually switches the active proxy to the configured backup node.
 func (a *App) SwitchToBackupProxy() {
+	if a.proxyBusy.Peek() {
+		return
+	}
 	backup, ok := a.peekBackupProxyEntry()
 	if !ok {
 		a.toast("尚未设置可用的备用代理节点")
@@ -170,33 +191,29 @@ func (a *App) SwitchBackToPrimaryProxy() {
 }
 
 func (a *App) shouldAutoFailoverFrom(failedEntry *proxy.Entry) (proxy.Entry, bool) {
-	if !a.proxyBackupAutoFailover.Peek() {
-		return proxy.Entry{}, false
-	}
 	a.failoverMu.Lock()
+	enabled := a.failoverEnabled
 	stopped := a.userStoppedProxy
 	inFlight := a.failoverInFlight
+	backupPtr := a.failoverBackupEntry
 	a.failoverMu.Unlock()
-	if stopped || inFlight {
+	if !enabled || stopped || inFlight || backupPtr == nil {
 		return proxy.Entry{}, false
 	}
-	backup, ok := a.peekBackupProxyEntry()
-	if !ok {
-		return proxy.Entry{}, false
-	}
+	backup := *backupPtr
 	if failedEntry != nil && failedEntry.ID == backup.ID {
 		return proxy.Entry{}, false
 	}
 	return backup, true
 }
 
-func (a *App) triggerFailoverToBackup(primary *proxy.Entry, reason string) bool {
-	backup, ok := a.shouldAutoFailoverFrom(primary)
-	if !ok {
+func (a *App) triggerFailoverToBackup(primary *proxy.Entry, expectedStartedAt time.Time, reason string) bool {
+	a.failoverMu.Lock()
+	if !a.failoverEnabled || a.userStoppedProxy || a.failoverInFlight || a.failoverBackupEntry == nil {
+		a.failoverMu.Unlock()
 		return false
 	}
-	a.failoverMu.Lock()
-	if a.failoverInFlight {
+	if primary != nil && primary.ID == a.failoverBackupEntry.ID {
 		a.failoverMu.Unlock()
 		return false
 	}
@@ -212,6 +229,36 @@ func (a *App) triggerFailoverToBackup(primary *proxy.Entry, reason string) bool 
 	}
 
 	a.post(func() {
+		// Re-verify user intent, current backup entry, and active session identity on the UI thread
+		// so a stale queued probe callback can NEVER override a manual node/backup switch or Stop!
+		a.failoverMu.Lock()
+		stopped := a.userStoppedProxy
+		enabled := a.failoverEnabled
+		backupPtr := a.failoverBackupEntry
+		if stopped || !enabled || backupPtr == nil || (primaryID != "" && backupPtr.ID == primaryID) {
+			a.failoverInFlight = false
+			a.failoverMu.Unlock()
+			return
+		}
+		backup := *backupPtr
+		a.failoverMu.Unlock()
+
+		if a.proxyBusyFlag.Load() {
+			a.failoverMu.Lock()
+			a.failoverInFlight = false
+			a.failoverMu.Unlock()
+			return
+		}
+		if !expectedStartedAt.IsZero() && a.proxyMgr != nil {
+			live := a.proxyMgr.Snapshot()
+			if !live.Running || live.ActiveEntry == nil || live.ActiveEntry.ID != primaryID || !live.StartedAt.Equal(expectedStartedAt) {
+				a.failoverMu.Lock()
+				a.failoverInFlight = false
+				a.failoverMu.Unlock()
+				return
+			}
+		}
+
 		a.proxyFailoverPrimaryID.Set(primaryID)
 		a.proxyFailoverPrimaryName.Set(primaryName)
 		a.appendProxyLog(fmt.Sprintf("[%s] ⚡ 主代理 [%s] 不可用（%s），正在自动切换至备用代理 [%s]…",
@@ -221,19 +268,44 @@ func (a *App) triggerFailoverToBackup(primary *proxy.Entry, reason string) bool 
 	return true
 }
 
-// CheckActiveProxyHealthNow runs a single health check against the currently running primary proxy.
+// CheckActiveProxyHealthNow runs a single-flight health check against the currently running primary proxy.
+// Re-verifies active session identity after the probe finishes so stale probes never trigger failover.
 // Returns (healthy, failoverTriggered).
 func (a *App) CheckActiveProxyHealthNow() (bool, bool) {
+	a.failoverMu.Lock()
+	if a.failoverProbing {
+		a.failoverMu.Unlock()
+		return false, false
+	}
+	a.failoverProbing = true
+	enabled := a.failoverEnabled
+	backupPtr := a.failoverBackupEntry
+	a.failoverMu.Unlock()
+	defer func() {
+		a.failoverMu.Lock()
+		a.failoverProbing = false
+		a.failoverMu.Unlock()
+	}()
+
 	snap := a.proxyMgr.Snapshot()
 	if !snap.Running || snap.ActiveEntry == nil || snap.HTTPAddr == "" {
 		return false, false
 	}
-	backup, hasBackup := a.peekBackupProxyEntry()
-	isBackupActive := hasBackup && snap.ActiveEntry.ID == backup.ID
+	probedID := snap.ActiveEntry.ID
+	probedStartedAt := snap.StartedAt
+	hasBackup := backupPtr != nil
+	isBackupActive := hasBackup && probedID == backupPtr.ID
 
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	rtt, _, err := a.probeActiveProxyHealth(ctx, snap.HTTPAddr)
+
+	// Re-verify session hasn't been stopped or switched while the probe was in flight.
+	curSnap := a.proxyMgr.Snapshot()
+	if !curSnap.Running || curSnap.ActiveEntry == nil || curSnap.ActiveEntry.ID != probedID || !curSnap.StartedAt.Equal(probedStartedAt) {
+		return false, false
+	}
+
 	if err == nil {
 		a.resetFailoverCounters()
 		ms := max(rtt.Milliseconds(), int64(1))
@@ -243,7 +315,7 @@ func (a *App) CheckActiveProxyHealthNow() (bool, bool) {
 		return true, false
 	}
 
-	if isBackupActive || !a.proxyBackupAutoFailover.Peek() || !hasBackup {
+	if isBackupActive || !enabled || !hasBackup {
 		a.post(func() {
 			a.proxyHealthStatus.Set("探测失败: " + err.Error())
 		})
@@ -251,6 +323,10 @@ func (a *App) CheckActiveProxyHealthNow() (bool, bool) {
 	}
 
 	a.failoverMu.Lock()
+	if a.userStoppedProxy || !a.failoverEnabled {
+		a.failoverMu.Unlock()
+		return false, false
+	}
 	a.failoverFails++
 	fails := a.failoverFails
 	a.failoverMu.Unlock()
@@ -258,11 +334,11 @@ func (a *App) CheckActiveProxyHealthNow() (bool, bool) {
 	a.post(func() {
 		a.proxyHealthStatus.Set(fmt.Sprintf("主代理异常 (%d/%d): %s", fails, proxyFailoverThreshold, err.Error()))
 		a.appendProxyLog(fmt.Sprintf("[%s] [健康检测] 主代理 [%s] 探测失败 (%d/%d): %v",
-			time.Now().Format("15:04:05"), snap.ActiveEntry.Node.Name, fails, proxyFailoverThreshold, err))
+			time.Now().Format("15:04:05"), curSnap.ActiveEntry.Node.Name, fails, proxyFailoverThreshold, err))
 	})
 
 	if fails >= proxyFailoverThreshold {
-		triggered := a.triggerFailoverToBackup(snap.ActiveEntry, err.Error())
+		triggered := a.triggerFailoverToBackup(curSnap.ActiveEntry, probedStartedAt, err.Error())
 		return false, triggered
 	}
 	return false, false
@@ -275,9 +351,9 @@ func (a *App) startProxyHealthWatchdog() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.failoverCancel = cancel
+	intervalSec := normalizeBackupInterval(a.failoverIntervalSec)
 	a.failoverMu.Unlock()
 
-	intervalSec := normalizeBackupInterval(a.proxyBackupIntervalSec.Peek())
 	go func() {
 		ticker := time.NewTicker(time.Duration(intervalSec) * time.Second)
 		defer ticker.Stop()
@@ -286,18 +362,17 @@ func (a *App) startProxyHealthWatchdog() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if !a.proxyBackupAutoFailover.Peek() {
-					continue
-				}
-				if a.proxyBusy.Peek() {
-					continue
-				}
-				backup, ok := a.peekBackupProxyEntry()
-				if !ok {
+				a.failoverMu.Lock()
+				enabled := a.failoverEnabled
+				stopped := a.userStoppedProxy
+				inFlight := a.failoverInFlight
+				backupPtr := a.failoverBackupEntry
+				a.failoverMu.Unlock()
+				if !enabled || stopped || inFlight || backupPtr == nil || a.proxyBusyFlag.Load() {
 					continue
 				}
 				snap := a.proxyMgr.Snapshot()
-				if !snap.Running || snap.ActiveEntry == nil || snap.ActiveEntry.ID == backup.ID {
+				if !snap.Running || snap.ActiveEntry == nil || snap.ActiveEntry.ID == backupPtr.ID {
 					continue
 				}
 				_, _ = a.CheckActiveProxyHealthNow()
@@ -324,7 +399,7 @@ func (a *App) handleUnexpectedProxyExit(snap proxy.Snapshot) {
 	if reason == "" {
 		reason = "连接异常退出"
 	}
-	_ = a.triggerFailoverToBackup(snap.ActiveEntry, reason)
+	_ = a.triggerFailoverToBackup(snap.ActiveEntry, time.Time{}, reason)
 }
 
 func (a *App) proxyFailoverBar() {

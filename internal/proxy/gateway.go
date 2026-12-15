@@ -74,6 +74,26 @@ func (g *StandardGateway) Run(ctx context.Context) error {
 		g.Ready()
 	}
 
+	var connMu sync.Mutex
+	var closed bool
+	activeConns := map[net.Conn]struct{}{}
+	trackConn := func(c net.Conn) bool {
+		connMu.Lock()
+		if closed {
+			connMu.Unlock()
+			_ = c.Close()
+			return false
+		}
+		activeConns[c] = struct{}{}
+		connMu.Unlock()
+		return true
+	}
+	untrackConn := func(c net.Conn) {
+		connMu.Lock()
+		delete(activeConns, c)
+		connMu.Unlock()
+	}
+
 	go func() {
 		<-ctx.Done()
 		if socksLn != nil {
@@ -82,6 +102,12 @@ func (g *StandardGateway) Run(ctx context.Context) error {
 		if httpLn != nil {
 			_ = httpLn.Close()
 		}
+		connMu.Lock()
+		closed = true
+		for c := range activeConns {
+			_ = c.Close()
+		}
+		connMu.Unlock()
 	}()
 
 	var wg sync.WaitGroup
@@ -99,7 +125,15 @@ func (g *StandardGateway) Run(ctx context.Context) error {
 					}
 					return
 				}
-				go g.handleSOCKS5(ctx, conn)
+				if !trackConn(conn) {
+					return
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					defer untrackConn(c)
+					g.handleSOCKS5(ctx, c, trackConn, untrackConn)
+				}(conn)
 			}
 		}()
 	}
@@ -116,7 +150,15 @@ func (g *StandardGateway) Run(ctx context.Context) error {
 					}
 					return
 				}
-				go g.handleHTTP(ctx, conn)
+				if !trackConn(conn) {
+					return
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					defer untrackConn(c)
+					g.handleHTTP(ctx, c, trackConn, untrackConn)
+				}(conn)
 			}
 		}()
 	}
@@ -130,7 +172,7 @@ func (g *StandardGateway) Run(ctx context.Context) error {
 	}
 }
 
-func (g *StandardGateway) handleSOCKS5(ctx context.Context, client net.Conn) {
+func (g *StandardGateway) handleSOCKS5(ctx context.Context, client net.Conn, trackConn func(net.Conn) bool, untrackConn func(net.Conn)) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
@@ -163,6 +205,10 @@ func (g *StandardGateway) handleSOCKS5(ctx context.Context, client net.Conn) {
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
+	if !trackConn(up) {
+		return
+	}
+	defer untrackConn(up)
 	defer up.Close()
 
 	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -172,7 +218,7 @@ func (g *StandardGateway) handleSOCKS5(ctx context.Context, client net.Conn) {
 	relayBidirectional(client, up, g.IdleTimeout)
 }
 
-func (g *StandardGateway) handleHTTP(ctx context.Context, client net.Conn) {
+func (g *StandardGateway) handleHTTP(ctx context.Context, client net.Conn, trackConn func(net.Conn) bool, untrackConn func(net.Conn)) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
@@ -192,6 +238,10 @@ func (g *StandardGateway) handleHTTP(ctx context.Context, client net.Conn) {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 			return
 		}
+		if !trackConn(up) {
+			return
+		}
+		defer untrackConn(up)
 		defer up.Close()
 		if _, werr := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); werr != nil {
 			return
@@ -219,6 +269,10 @@ func (g *StandardGateway) handleHTTP(ctx context.Context, client net.Conn) {
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
+	if !trackConn(up) {
+		return
+	}
+	defer untrackConn(up)
 	defer up.Close()
 
 	req.RequestURI = ""

@@ -687,7 +687,7 @@ func (a *App) chatView() {
 		Children(func() {
 			a.topBar(a.activeChatSessionTitle, func() {
 				ui.Button("+ 新建对话").
-					Style(stRowBtn).
+					Style(stInkPillBtn).
 					OnClick(a.newChatSession)
 
 				ui.Show(func() bool { return len(a.chatChanges.Get()) > 0 || a.chatSplitDiff.Get() }, func() {
@@ -771,9 +771,9 @@ func (a *App) chatColumnBody() {
 	ui.Column().Style(stFill).Children(func() {
 		ui.ScrollView().
 			TrackScroll(a.chatScroll).
-			Style(s.Width(s.Fill), s.Grow(1), s.Padding(18, 22), s.Align(s.Center)).
+			Style(s.Width(s.Fill), s.Grow(1), s.Padding(20, 24), s.Align(s.Center)).
 			Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(780), s.Gap(16)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(820), s.Gap(18)).Children(func() {
 					// Clean welcoming empty state.
 					ui.Show(func() bool { return len(a.chatItems.Get()) == 0 }, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Padding(64, 0, 20, 0), s.Align(s.Center), s.Gap(16)).Children(func() {

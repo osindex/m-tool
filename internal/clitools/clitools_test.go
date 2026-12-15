@@ -176,6 +176,52 @@ func TestConfigurePreservesOAuthAndAvoidsNonClaudeModelAndEnvKey(t *testing.T) {
 	}
 }
 
+func TestSecurityHardening_OAuthIsolationCorruptJSONAndTOMLPreservation(t *testing.T) {
+	// 1. ForceInject with missing APIKey must be rejected when OAuth is present (Codex & Claude)
+	h := t.TempDir()
+	codexDir := filepath.Join(h, ".codex")
+	_ = os.MkdirAll(codexDir, 0o700)
+	_ = os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"tok"}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte("model = \"gpt-5\"\n\n[projects.\"/demo\"]\ntrust_level = \"trusted\"\n"), 0o600)
+
+	if _, err := Configure(ToolCodex, h, SyncConfig{BaseURL: "https://relay.test/v1", APIKey: "", ForceInject: true}); err == nil {
+		t.Fatalf("expected ForceInject Codex without APIKey to fail when ChatGPT OAuth exists")
+	}
+
+	// With explicit APIKey, ForceInject preserves user [projects.*] table and never overwrites original .bak
+	if _, err := Configure(ToolCodex, h, SyncConfig{BaseURL: "https://relay.test/v1", APIKey: "sk-1", Model: "gpt-5-codex", ForceInject: true}); err != nil {
+		t.Fatalf("ForceInject Codex with APIKey: %v", err)
+	}
+	rawCfg, _ := os.ReadFile(filepath.Join(codexDir, "config.toml"))
+	if !contains(string(rawCfg), `[projects."/demo"]`) || !contains(string(rawCfg), `trust_level = "trusted"`) {
+		t.Fatalf("expected user [projects] table preserved in config.toml, got: %s", string(rawCfg))
+	}
+
+	// 2. Claude ForceInject requires BOTH BaseURL and APIKey
+	claudeDir := filepath.Join(h, ".claude")
+	_ = os.MkdirAll(claudeDir, 0o700)
+	_ = os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"ok"}}`), 0o600)
+	if _, err := Configure(ToolClaude, h, SyncConfig{BaseURL: "https://relay.test/v1", APIKey: "", ForceInject: true}); err == nil {
+		t.Fatalf("expected ForceInject Claude without APIKey to fail")
+	}
+
+	// 3. Corrupted settings.json must not be silently overwritten
+	badHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badHome, ".claude"), 0o700)
+	_ = os.WriteFile(filepath.Join(badHome, ".claude", "settings.json"), []byte(`{invalid-json`), 0o600)
+	if _, err := Configure(ToolClaude, badHome, SyncConfig{BaseURL: "https://relay.test/v1", APIKey: "sk-1"}); err == nil {
+		t.Fatalf("expected Configure Claude to refuse corrupted settings.json")
+	}
+
+	// 4. Commented lines in config.toml must not trigger false-positive custom provider detection
+	commentHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(commentHome, ".codex"), 0o700)
+	_ = os.WriteFile(filepath.Join(commentHome, ".codex", "config.toml"), []byte("# model_provider = \"mcore_custom\"\n# [model_providers.mcore_custom]\n"), 0o600)
+	if custom, _, _ := inspectCodexConfig(commentHome); custom {
+		t.Fatalf("expected commented-out provider in config.toml not to trigger custom detection")
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }

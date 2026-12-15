@@ -135,7 +135,7 @@ func (a *App) registerToggleHotkeyOnly(acc string) error {
 		},
 	}
 	err := mygo.GlobalShortcut.RegisterWith(acc, opts, func() {
-		a.ToggleWindowByHotkey()
+		a.post(func() { a.ToggleWindowByHotkey() })
 	})
 	if err != nil {
 		a.hotkeyActive.Set("")
@@ -230,7 +230,7 @@ func (a *App) registerNotesHotkeyOnly(acc string) error {
 		},
 	}
 	err := mygo.GlobalShortcut.RegisterWith(acc, opts, func() {
-		a.ToggleNotesWindow()
+		a.post(func() { a.ToggleNotesWindow() })
 	})
 	if err != nil {
 		a.notesHotkeyActive.Set("")

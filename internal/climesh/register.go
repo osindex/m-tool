@@ -6,11 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"mcore/internal/fsutil"
 )
 
 const (
 	codexBlockStart = "# >>> MCore CLI Mesh MCP >>>"
 	codexBlockEnd   = "# <<< MCore CLI Mesh MCP <<<"
+	skillOwnerTag   = "<!-- managed-by: mcore-cli-mesh -->"
 )
 
 // SharedSkillMarkdown returns the thin coordination skill installed into agy, claude, and codex
@@ -20,6 +23,7 @@ func SharedSkillMarkdown() string {
 name: cli-mesh
 description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-cli-mesh). Use whenever the user asks you to delegate a subtask to agy, claude, or codex, run parallel multi-agent work, or get a second opinion from another local AI CLI.
 ---
+` + skillOwnerTag + `
 
 # MCore CLI Mesh — 多模型 CLI 互调协作规范
 
@@ -124,30 +128,63 @@ func RegisterAll(userHome, mcoreExe, homeDir string) (RegistrationStatus, error)
 	skillContent := []byte(SharedSkillMarkdown())
 	ap, cp, xp := skillPaths(userHome)
 	for _, p := range []string{ap, cp, xp} {
+		if raw, rerr := os.ReadFile(p); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 && !isManagedSkillBytes(raw) {
+			return DetectRegistration(userHome), fmt.Errorf("检测到用户自定义 %s（非 MCore 托管），已中止覆盖", p)
+		}
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			return DetectRegistration(userHome), err
 		}
-		if err := os.WriteFile(p, skillContent, 0o600); err != nil {
+		if err := writeFileAtomic(p, skillContent, 0o600); err != nil {
 			return DetectRegistration(userHome), err
 		}
 	}
 	return DetectRegistration(userHome), nil
 }
 
-// UnregisterAll cleanly removes mcore-cli-mesh MCP entries and cli-mesh SKILL.md from all 3 CLIs.
+func isManagedSkillBytes(raw []byte) bool {
+	return strings.Contains(string(raw), skillOwnerTag)
+}
+
+// UnregisterAll cleanly removes mcore-cli-mesh MCP entries and MCore-managed cli-mesh SKILL.md from all 3 CLIs
+// without deleting unrelated user files inside skill directories.
 func UnregisterAll(userHome string) (RegistrationStatus, error) {
 	if strings.TrimSpace(userHome) == "" {
 		userHome, _ = os.UserHomeDir()
 	}
-	_ = removeJSONMCPServer(agyMCPPath(userHome), MCPServerName)
-	_ = removeJSONMCPServer(claudeMCPPath(userHome), MCPServerName)
-	_ = removeCodexTOMLMCPServer(codexConfigPath(userHome))
+	var errs []string
+	if err := removeJSONMCPServer(agyMCPPath(userHome), MCPServerName); err != nil {
+		errs = append(errs, "agy: "+err.Error())
+	}
+	if err := removeJSONMCPServer(claudeMCPPath(userHome), MCPServerName); err != nil {
+		errs = append(errs, "claude: "+err.Error())
+	}
+	if err := removeCodexTOMLMCPServer(codexConfigPath(userHome)); err != nil {
+		errs = append(errs, "codex: "+err.Error())
+	}
 
 	ap, cp, xp := skillPaths(userHome)
 	for _, p := range []string{ap, cp, xp} {
-		_ = os.RemoveAll(filepath.Dir(p))
+		if raw, rerr := os.ReadFile(p); rerr == nil {
+			if !isManagedSkillBytes(raw) {
+				continue
+			}
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, p+": "+err.Error())
+			}
+		} else if !os.IsNotExist(rerr) {
+			errs = append(errs, p+": "+rerr.Error())
+		}
+		// Only remove the directory if it is now empty (never os.RemoveAll user files).
+		_ = os.Remove(filepath.Dir(p))
+	}
+	if len(errs) > 0 {
+		return DetectRegistration(userHome), fmt.Errorf("卸载部分失败: %s", strings.Join(errs, "; "))
 	}
 	return DetectRegistration(userHome), nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return fsutil.WriteFileAtomic(path, data, perm)
 }
 
 func jsonHasMCPServer(path, name string) bool {
@@ -156,7 +193,7 @@ func jsonHasMCPServer(path, name string) bool {
 		return false
 	}
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
+	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
 		return false
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
@@ -173,7 +210,12 @@ func upsertJSONMCPServer(path, name string, entry map[string]any) error {
 	}
 	root := map[string]any{}
 	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		_ = json.Unmarshal(raw, &root)
+		if uerr := json.Unmarshal(raw, &root); uerr != nil {
+			return fmt.Errorf("配置文件 %s JSON 格式损坏，已拒绝覆盖以防丢失原配置: %w", path, uerr)
+		}
+		if root == nil {
+			root = map[string]any{}
+		}
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
 	if !ok || servers == nil {
@@ -185,20 +227,25 @@ func upsertJSONMCPServer(path, name string, entry map[string]any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".mcore.tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, out, 0o600)
 }
 
 func removeJSONMCPServer(path, name string) error {
 	raw, err := os.ReadFile(path)
-	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil
 	}
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
+		return fmt.Errorf("配置文件 %s JSON 解析失败，已保留原文件: %w", path, err)
+	}
+	if root == nil {
 		return nil
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
@@ -211,7 +258,7 @@ func removeJSONMCPServer(path, name string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, out, 0o600)
+	return writeFileAtomic(path, out, 0o600)
 }
 
 func tomlHasMCPServer(path, name string) bool {
@@ -229,7 +276,15 @@ func upsertCodexTOMLMCPServer(path, name, command string, args []string) error {
 	}
 	var existing string
 	if raw, err := os.ReadFile(path); err == nil {
-		existing = stripManagedBlock(string(raw), codexBlockStart, codexBlockEnd)
+		cleaned, serr := stripManagedBlock(string(raw), codexBlockStart, codexBlockEnd)
+		if serr != nil {
+			return serr
+		}
+		existing = cleaned
+		// Also avoid duplicating an unmanaged [mcp_servers.<name>] section.
+		if strings.Contains(existing, "[mcp_servers."+name+"]") || strings.Contains(existing, `[mcp_servers."`+name+`"]`) {
+			return fmt.Errorf("config.toml 已存在手动配置的 [mcp_servers.%s]，请先移除或保留手动配置", name)
+		}
 	}
 	quotedArgs := make([]string, len(args))
 	for i, a := range args {
@@ -245,19 +300,29 @@ func upsertCodexTOMLMCPServer(path, name, command string, args []string) error {
 		content += "\n"
 	}
 	content += block
-	return os.WriteFile(path, []byte(content), 0o600)
+	return writeFileAtomic(path, []byte(content), 0o600)
 }
 
 func removeCodexTOMLMCPServer(path string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
-	cleaned := strings.TrimRight(stripManagedBlock(string(raw), codexBlockStart, codexBlockEnd), "\r\n") + "\n"
-	return os.WriteFile(path, []byte(cleaned), 0o600)
+	cleaned, serr := stripManagedBlock(string(raw), codexBlockStart, codexBlockEnd)
+	if serr != nil {
+		return serr
+	}
+	cleaned = strings.TrimRight(cleaned, "\r\n")
+	if cleaned != "" {
+		cleaned += "\n"
+	}
+	return writeFileAtomic(path, []byte(cleaned), 0o600)
 }
 
-func stripManagedBlock(content, startMarker, endMarker string) string {
+func stripManagedBlock(content, startMarker, endMarker string) (string, error) {
 	for {
 		sIdx := strings.Index(content, startMarker)
 		if sIdx < 0 {
@@ -265,8 +330,7 @@ func stripManagedBlock(content, startMarker, endMarker string) string {
 		}
 		eIdx := strings.Index(content[sIdx:], endMarker)
 		if eIdx < 0 {
-			content = content[:sIdx]
-			break
+			return "", fmt.Errorf("检测到未闭合的 MCore 托管标记 %q，已中止修改以防截断 config.toml", startMarker)
 		}
 		after := sIdx + eIdx + len(endMarker)
 		if after < len(content) && content[after] == '\r' {
@@ -277,7 +341,7 @@ func stripManagedBlock(content, startMarker, endMarker string) string {
 		}
 		content = content[:sIdx] + content[after:]
 	}
-	return content
+	return content, nil
 }
 
 func fileNonEmpty(path string) bool {

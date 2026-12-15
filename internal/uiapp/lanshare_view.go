@@ -85,11 +85,13 @@ func (a *App) startLanShareEngine() {
 	a.lanMu.Unlock()
 
 	if err := eng.Start(); err != nil {
-		a.lanErr.Set(err.Error())
+		a.post(func() { a.lanErr.Set(err.Error()) })
 		return
 	}
-	a.lanErr.Set("")
-	a.refreshLanShareSignals()
+	a.post(func() {
+		a.lanErr.Set("")
+		a.refreshLanShareSignals()
+	})
 }
 
 func (a *App) stopLanShareEngine() {
@@ -289,7 +291,9 @@ func (a *App) addManualLanPeer() {
 	}
 	a.lanErr.Set("")
 	go func() {
-		p, err := eng.AddManualPeer(context.Background(), addr)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		p, err := eng.AddManualPeer(ctx, addr)
 		a.post(func() {
 			if err != nil {
 				a.lanErr.Set(err.Error())
@@ -322,6 +326,11 @@ func (a *App) sendLanChatMessage() {
 		return
 	}
 	ch := a.lanActiveChannel.Peek()
+	var targetPeer lanshare.Peer
+	var peerFound bool
+	if ch != "" && ch != lanshare.ChannelAll {
+		targetPeer, peerFound = a.findLanPeerByID(ch)
+	}
 	a.lanChatInput.Set("")
 	a.lanErr.Set("")
 
@@ -331,8 +340,8 @@ func (a *App) sendLanChatMessage() {
 		var err error
 		if ch == "" || ch == lanshare.ChannelAll {
 			err = eng.BroadcastChat(ctx, text)
-		} else if peer, ok := a.findLanPeerByID(ch); ok {
-			err = eng.SendDirectChat(ctx, peer, text)
+		} else if peerFound {
+			err = eng.SendDirectChat(ctx, targetPeer, text)
 		} else {
 			err = fmt.Errorf("目标设备当前不在线")
 		}
@@ -382,7 +391,19 @@ func (a *App) sendStagedFilesToPeer(peer lanshare.Peer) {
 				a.toast("发送失败: " + err.Error())
 				return
 			}
-			a.lanStagedFiles.Set(nil)
+			sentSet := make(map[string]struct{}, len(files))
+			for _, f := range files {
+				sentSet[f] = struct{}{}
+			}
+			a.lanStagedFiles.Update(func(cur []string) []string {
+				out := make([]string, 0, len(cur))
+				for _, p := range cur {
+					if _, done := sentSet[p]; !done {
+						out = append(out, p)
+					}
+				}
+				return out
+			})
 			a.lanProgress.Set("传输完成（SHA-256 校验通过）")
 			a.toast("已发送给 " + targetName)
 		})

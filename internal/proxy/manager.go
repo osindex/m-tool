@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -66,6 +67,8 @@ type Snapshot struct {
 // Manager owns the running standard-protocol gateway or external plugin subprocess,
 // local PAC server, and OS system proxy restoration.
 type Manager struct {
+	opMu       sync.Mutex // serializes Start / Stop / Close lifecycle operations
+	sysMu      sync.Mutex // serializes OS system-proxy mutations
 	mu         sync.Mutex
 	homeDir    string
 	sysProxy   *sysproxy.Manager
@@ -102,6 +105,12 @@ func (m *Manager) Snapshot() Snapshot {
 
 // Start launches (or seamlessly switches to) the specified proxy entry.
 func (m *Manager) Start(entry Entry, opts StartOptions) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.startLocked(entry, opts)
+}
+
+func (m *Manager) startLocked(entry Entry, opts StartOptions) error {
 	switch opts.Mode {
 	case ModePAC, ModeGlobal, ModeLocal:
 	default:
@@ -140,7 +149,7 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 	}
 
 	// Stop any running session cleanly so previous listeners release their ports first.
-	_ = m.Stop()
+	_ = m.stopLocked()
 
 	// Automatically resolve occupied ports to nearby free ports so startup never fails on conflicts.
 	var notices []string
@@ -277,6 +286,10 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 
 		m.mu.Lock()
 		if m.generation == gen {
+			// Advance generation on exit and capture exitGen so a newer session started concurrently
+			// cannot have its OS system proxy torn down by this older exit goroutine.
+			m.generation++
+			exitGen := m.generation
 			m.cancel = nil
 			m.done = nil
 			m.snap.Running = false
@@ -288,12 +301,29 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 				m.snap.State = "未连接"
 				m.snap.LastError = ""
 			}
-			_ = m.sysProxy.Restore()
-			m.snap.SysProxyActive = m.sysProxy.Active()
-			m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
-			snapEnd := m.copySnapLocked()
 			m.mu.Unlock()
-			m.emitChange(snapEnd)
+
+			m.sysMu.Lock()
+			m.mu.Lock()
+			stillLatest := m.generation == exitGen
+			m.mu.Unlock()
+			if stillLatest {
+				_ = m.sysProxy.Restore()
+				sysActive := m.sysProxy.Active()
+				backupLbl := m.sysProxy.BackupSummary()
+				m.sysMu.Unlock()
+
+				m.mu.Lock()
+				if m.generation == exitGen {
+					m.snap.SysProxyActive = sysActive
+					m.snap.BackupProxyLabel = backupLbl
+				}
+				snapEnd := m.copySnapLocked()
+				m.mu.Unlock()
+				m.emitChange(snapEnd)
+			} else {
+				m.sysMu.Unlock()
+			}
 			if runErr != nil && ctx.Err() == nil {
 				m.logf("代理已停止（错误: %v）", runErr)
 			} else {
@@ -310,13 +340,28 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 		if err != nil {
 			return err
 		}
+		return fmt.Errorf("代理进程在就绪前提前退出")
 	case <-time.After(6 * time.Second):
 		cancel()
 		<-done
 		return fmt.Errorf("启动代理超时，请检查监听端口或插件状态")
 	}
 
+	// Atomically verify session generation under sysMu before enabling OS system proxy,
+	// preventing a plugin that crashes right after READY from leaving sysproxy pointing at a dead port.
 	var sysErr error
+	var sysActive bool
+	var backupLbl string
+	m.sysMu.Lock()
+	m.mu.Lock()
+	stillCurrent := m.generation == gen
+	m.mu.Unlock()
+	if !stillCurrent {
+		m.sysMu.Unlock()
+		cancel()
+		<-done
+		return fmt.Errorf("代理进程已提前退出或启动已被取消")
+	}
 	switch opts.Mode {
 	case ModeGlobal:
 		sysErr = m.sysProxy.Enable(httpAddr)
@@ -325,14 +370,17 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 	case ModeLocal:
 		_ = m.sysProxy.Restore()
 	}
+	sysActive = m.sysProxy.Active()
+	backupLbl = m.sysProxy.BackupSummary()
+	m.sysMu.Unlock()
 
 	m.mu.Lock()
 	if m.generation == gen {
 		m.snap.Running = true
 		m.snap.Connecting = false
 		m.snap.StartedAt = time.Now()
-		m.snap.SysProxyActive = m.sysProxy.Active()
-		m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
+		m.snap.SysProxyActive = sysActive
+		m.snap.BackupProxyLabel = backupLbl
 		if sysErr != nil {
 			m.snap.State = "本地端口已就绪（系统代理设置失败）"
 			m.snap.LastError = sysErr.Error()
@@ -345,6 +393,11 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 		m.emitChange(snapReady)
 	} else {
 		m.mu.Unlock()
+		// Plugin exited while sysProxy.Enable was running: restore immediately so no dead port remains active.
+		m.sysMu.Lock()
+		_ = m.sysProxy.Restore()
+		m.sysMu.Unlock()
+		return fmt.Errorf("代理进程在就绪后异常退出")
 	}
 
 	if sysErr != nil {
@@ -357,6 +410,12 @@ func (m *Manager) Start(entry Entry, opts StartOptions) error {
 
 // Stop terminates the active proxy session and restores system proxy settings.
 func (m *Manager) Stop() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.stopLocked()
+}
+
+func (m *Manager) stopLocked() error {
 	m.mu.Lock()
 	m.generation++
 	cancel := m.cancel
@@ -370,18 +429,25 @@ func (m *Manager) Stop() error {
 		cancel()
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
 	}
 
+	m.sysMu.Lock()
 	restoreErr := m.sysProxy.Restore()
+	sysActive := m.sysProxy.Active()
+	backupLbl := m.sysProxy.BackupSummary()
+	m.sysMu.Unlock()
 
 	m.mu.Lock()
 	m.snap.Running = false
 	m.snap.Connecting = false
 	m.snap.State = "未连接"
 	m.snap.LastError = ""
-	m.snap.SysProxyActive = m.sysProxy.Active()
-	m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
+	m.snap.SysProxyActive = sysActive
+	m.snap.BackupProxyLabel = backupLbl
 	m.snap.StartedAt = time.Time{}
 	snapNow := m.copySnapLocked()
 	m.mu.Unlock()
@@ -395,10 +461,14 @@ func (m *Manager) Stop() error {
 
 // RestoreSystemProxy explicitly restores any persisted system proxy snapshot.
 func (m *Manager) RestoreSystemProxy() error {
+	m.sysMu.Lock()
 	err := m.sysProxy.Restore()
+	sysActive := m.sysProxy.Active()
+	backupLbl := m.sysProxy.BackupSummary()
+	m.sysMu.Unlock()
 	m.mu.Lock()
-	m.snap.SysProxyActive = m.sysProxy.Active()
-	m.snap.BackupProxyLabel = m.sysProxy.BackupSummary()
+	m.snap.SysProxyActive = sysActive
+	m.snap.BackupProxyLabel = backupLbl
 	snapNow := m.copySnapLocked()
 	m.mu.Unlock()
 	m.emitChange(snapNow)
@@ -410,7 +480,9 @@ func (m *Manager) RestoreSystemProxy() error {
 
 // Close shuts down the active session, PAC server, and restores system proxy settings.
 func (m *Manager) Close() {
-	_ = m.Stop()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	_ = m.stopLocked()
 	m.mu.Lock()
 	if m.pacSrv != nil {
 		m.pacSrv.Close()
@@ -522,13 +594,22 @@ func ProbeActiveHTTPProxy(ctx context.Context, httpAddr string, probeURL string)
 	if httpAddr == "" {
 		return 0, 0, fmt.Errorf("本地 HTTP 代理地址为空")
 	}
+	host, port, err := net.SplitHostPort(httpAddr)
+	if err != nil {
+		return 0, 0, fmt.Errorf("无效代理地址 %q: %w", httpAddr, err)
+	}
+	dialAddr := httpAddr
+	if host == "" || host == "0.0.0.0" {
+		dialAddr = net.JoinHostPort("127.0.0.1", port)
+	} else if host == "::" {
+		dialAddr = net.JoinHostPort("::1", port)
+	} else if !isLocalInterfaceHost(host) {
+		return 0, 0, fmt.Errorf("拒绝探测非本机代理地址 %q", httpAddr)
+	}
 	if strings.TrimSpace(probeURL) == "" {
 		probeURL = "https://www.gstatic.com/generate_204"
 	}
-	proxyURL, err := url.Parse("http://" + httpAddr)
-	if err != nil {
-		return 0, 0, err
-	}
+	proxyURL := &url.URL{Scheme: "http", Host: dialAddr}
 	timeout := 5 * time.Second
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
@@ -557,10 +638,44 @@ func ProbeActiveHTTPProxy(ctx context.Context, httpAddr string, probeURL string)
 	}
 	_ = resp.Body.Close()
 	elapsed := time.Since(start)
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	// Reject 3xx redirects (captive portal / hijack) and 4xx/5xx failures.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return elapsed, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return elapsed, resp.StatusCode, nil
+}
+
+func isLocalInterfaceHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addrNoZone := addr.WithZone("")
+	if addrNoZone.IsLoopback() || addrNoZone.IsUnspecified() {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ifIP net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ifIP = v.IP
+		case *net.IPAddr:
+			ifIP = v.IP
+		}
+		if ifIP != nil {
+			if parsed, ok := netip.AddrFromSlice(ifIP); ok && parsed.Unmap() == addrNoZone.Unmap() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Manager) copySnapLocked() Snapshot {

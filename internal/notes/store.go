@@ -1,21 +1,29 @@
 package notes
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"mcore/internal/fsutil"
 )
+
+const maxNoteImageBytes = 25 * 1024 * 1024 // 25 MiB cap per local note image
 
 // Note represents a single locally stored quick note containing text and/or attached images.
 type Note struct {
 	ID        string   `json:"id"`
 	Text      string   `json:"text"`
-	Images    []string `json:"images,omitempty"` // local file paths under <homeDir>/notes/images
+	Images    []string `json:"images,omitempty"` // local file paths strictly under <homeDir>/notes/images
 	Pinned    bool     `json:"pinned,omitempty"`
 	CreatedAt string   `json:"created_at"`
 	UpdatedAt string   `json:"updated_at"`
@@ -23,11 +31,15 @@ type Note struct {
 
 // Store manages pure-local persistence of quick notes and pasted images under <homeDir>/notes/.
 type Store struct {
+	mu      sync.Mutex
 	homeDir string
 }
 
-// NewStore creates a local notes store anchored at <homeDir>/notes.
+// NewStore creates a local notes store anchored at an absolute <homeDir>/notes path.
 func NewStore(homeDir string) *Store {
+	if abs, err := filepath.Abs(homeDir); err == nil {
+		homeDir = abs
+	}
 	return &Store{homeDir: homeDir}
 }
 
@@ -45,8 +57,97 @@ func (s *Store) indexPath() string {
 	return filepath.Join(s.Dir(), "notes.json")
 }
 
+func isNetworkOrUNCPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if len(p) < 2 {
+		return false
+	}
+	// Reject all Windows UNC / network share prefixes including mixed separators (\\, //, \/, /\).
+	c0, c1 := p[0], p[1]
+	return (c0 == '\\' || c0 == '/') && (c1 == '\\' || c1 == '/')
+}
+
+func pathKey(p string) string {
+	clean := filepath.Clean(p)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// ResolveSafeImagePath validates that p is a regular local image file strictly inside <homeDir>/notes/images/
+// (rejecting UNC/mixed-slash paths, symlinked roots or files, non-image extensions, and directory escapes).
+func (s *Store) ResolveSafeImagePath(p string) (string, bool) {
+	p = strings.TrimSpace(p)
+	if p == "" || isNetworkOrUNCPath(p) || !IsImagePath(p) {
+		return "", false
+	}
+	notesRoot, err := filepath.Abs(s.Dir())
+	if err != nil {
+		return "", false
+	}
+	// Never trust a symlinked notes/ or notes/images/ directory (prevents deleting external files).
+	if ninfo, nerr := os.Lstat(notesRoot); nerr == nil {
+		if ninfo.Mode()&os.ModeSymlink != 0 || !ninfo.IsDir() {
+			return "", false
+		}
+	}
+	imgRoot, err := filepath.Abs(s.ImagesDir())
+	if err != nil {
+		return "", false
+	}
+	if iinfo, ierr := os.Lstat(imgRoot); ierr != nil || iinfo.Mode()&os.ModeSymlink != 0 || !iinfo.IsDir() {
+		return "", false
+	}
+	realRoot, err := filepath.EvalSymlinks(imgRoot)
+	if err != nil {
+		return "", false
+	}
+
+	// Only accept either an absolute path inside imgRoot or a single filename (never double-join a relative path with slashes).
+	var absCand string
+	if filepath.IsAbs(p) {
+		absCand = filepath.Clean(p)
+	} else {
+		if strings.ContainsAny(p, `/\`) {
+			return "", false
+		}
+		absCand = filepath.Join(imgRoot, p)
+	}
+	// Lexical containment BEFORE calling Lstat so no out-of-root path ever triggers OS filesystem/network probing.
+	lexRel, lerr := filepath.Rel(imgRoot, absCand)
+	if lerr != nil || lexRel == "." || strings.HasPrefix(lexRel, "..") || filepath.IsAbs(lexRel) || strings.ContainsAny(lexRel, `/\`) {
+		return "", false
+	}
+	linfo, err := os.Lstat(absCand)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return "", false
+	}
+	realCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(realRoot, realCand)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) || strings.ContainsAny(rel, `/\`) {
+		return "", false
+	}
+	return realCand, true
+}
+
 // Load reads all saved notes sorted with pinned notes first, then newest updated/created first.
 func (s *Store) Load() ([]Note, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked()
+}
+
+func (s *Store) loadLocked() ([]Note, error) {
 	raw, err := os.ReadFile(s.indexPath())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -58,12 +159,20 @@ func (s *Store) Load() ([]Note, error) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return nil, err
 	}
+	// Preserve existing references in the index (avoid permanent loss on transient FS errors);
+	// strict ResolveSafeImagePath enforcement runs on preview, OpenPath, Add, and Delete.
 	sortNotes(list)
 	return list, nil
 }
 
 // Save atomically persists the notes index to <homeDir>/notes/notes.json.
 func (s *Store) Save(list []Note) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(list)
+}
+
+func (s *Store) saveLocked(list []Note) error {
 	if err := os.MkdirAll(s.Dir(), 0o700); err != nil {
 		return err
 	}
@@ -72,11 +181,7 @@ func (s *Store) Save(list []Note) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.indexPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.indexPath())
+	return fsutil.WriteFileAtomic(s.indexPath(), data, 0o600)
 }
 
 // SaveImageBytes stores raw PNG image bytes locally under <homeDir>/notes/images/ and returns the saved path.
@@ -84,10 +189,13 @@ func (s *Store) SaveImageBytes(pngBytes []byte) (string, error) {
 	if len(pngBytes) == 0 {
 		return "", fmt.Errorf("图片内容为空")
 	}
+	if len(pngBytes) > maxNoteImageBytes {
+		return "", fmt.Errorf("图片超过 25MB 大小限制")
+	}
 	if err := os.MkdirAll(s.ImagesDir(), 0o700); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("note-%d.png", time.Now().UnixNano())
+	name := fmt.Sprintf("note-%d-%s.png", time.Now().UnixNano(), randomHex(4))
 	dst := filepath.Join(s.ImagesDir(), name)
 	if err := os.WriteFile(dst, pngBytes, 0o600); err != nil {
 		return "", err
@@ -95,14 +203,27 @@ func (s *Store) SaveImageBytes(pngBytes []byte) (string, error) {
 	return dst, nil
 }
 
-// ImportImageFile copies an image file into <homeDir>/notes/images/ so notes remain self-contained locally.
+// ImportImageFile copies a local image file into <homeDir>/notes/images/ so notes remain self-contained locally.
 func (s *Store) ImportImageFile(srcPath string) (string, error) {
 	srcPath = strings.TrimSpace(srcPath)
 	if srcPath == "" {
 		return "", fmt.Errorf("图片路径为空")
 	}
+	if isNetworkOrUNCPath(srcPath) {
+		return "", fmt.Errorf("出于纯本地隐私保护，不支持导入网络/UNC 共享路径")
+	}
 	if !IsImagePath(srcPath) {
 		return "", fmt.Errorf("不支持的图片格式: %s", filepath.Ext(srcPath))
+	}
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("仅支持导入普通本地图片文件")
+	}
+	if info.Size() > maxNoteImageBytes {
+		return "", fmt.Errorf("图片超过 25MB 大小限制")
 	}
 	if err := os.MkdirAll(s.ImagesDir(), 0o700); err != nil {
 		return "", err
@@ -117,20 +238,48 @@ func (s *Store) ImportImageFile(srcPath string) (string, error) {
 	if ext == "" {
 		ext = ".png"
 	}
-	dst := filepath.Join(s.ImagesDir(), fmt.Sprintf("note-%d%s", time.Now().UnixNano(), ext))
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	dst := filepath.Join(s.ImagesDir(), fmt.Sprintf("note-%d-%s%s", time.Now().UnixNano(), randomHex(4), ext))
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	n, err := io.Copy(out, io.LimitReader(in, maxNoteImageBytes+1))
+	if err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
 		return "", err
 	}
+	if n > maxNoteImageBytes {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("图片超过 25MB 大小限制")
+	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
 		return "", err
 	}
 	return dst, nil
+}
+
+// RemoveDraftImage safely deletes an unsaved draft image file if it lives strictly under <homeDir>/notes/images/
+// and is not referenced by any persisted note.
+func (s *Store) RemoveDraftImage(imgPath string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	safe, ok := s.ResolveSafeImagePath(imgPath)
+	if !ok {
+		return
+	}
+	list, _ := s.loadLocked()
+	targetKey := pathKey(safe)
+	for _, n := range list {
+		for _, img := range n.Images {
+			if pathKey(img) == targetKey {
+				return
+			}
+		}
+	}
+	_ = os.Remove(safe)
 }
 
 // IsImagePath reports whether path has a common raster image file extension.
@@ -143,32 +292,37 @@ func IsImagePath(path string) bool {
 	}
 }
 
-// Add appends a new note (text and/or images) and persists it locally.
+// Add appends a new note (text and/or verified local images) and persists it locally.
 func (s *Store) Add(text string, images []string) (Note, []Note, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	text = strings.TrimSpace(text)
 	cleanImgs := make([]string, 0, len(images))
 	for _, img := range images {
-		if p := strings.TrimSpace(img); p != "" {
-			cleanImgs = append(cleanImgs, p)
+		safe, ok := s.ResolveSafeImagePath(img)
+		if !ok {
+			return Note{}, nil, fmt.Errorf("附件图片 %q 校验失败或不在本地速记目录中，已取消保存以防丢失附件", filepath.Base(img))
 		}
+		cleanImgs = append(cleanImgs, safe)
 	}
 	if text == "" && len(cleanImgs) == 0 {
 		return Note{}, nil, fmt.Errorf("请输入文字或粘贴图片后再保存")
 	}
-	list, err := s.Load()
+	list, err := s.loadLocked()
 	if err != nil {
 		return Note{}, nil, err
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	n := Note{
-		ID:        fmt.Sprintf("n-%d", time.Now().UnixNano()),
+		ID:        fmt.Sprintf("n-%d-%s", time.Now().UnixNano(), randomHex(3)),
 		Text:      text,
 		Images:    cleanImgs,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
 	list = append([]Note{n}, list...)
-	if err := s.Save(list); err != nil {
+	if err := s.saveLocked(list); err != nil {
 		return Note{}, nil, err
 	}
 	return n, list, nil
@@ -176,7 +330,10 @@ func (s *Store) Add(text string, images []string) (Note, []Note, error) {
 
 // UpdateText modifies an existing note's text content and persists it.
 func (s *Store) UpdateText(id, text string) ([]Note, error) {
-	list, err := s.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	list, err := s.loadLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +350,7 @@ func (s *Store) UpdateText(id, text string) ([]Note, error) {
 	if !found {
 		return list, fmt.Errorf("未找到记事 %s", id)
 	}
-	if err := s.Save(list); err != nil {
+	if err := s.saveLocked(list); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -201,7 +358,10 @@ func (s *Store) UpdateText(id, text string) ([]Note, error) {
 
 // TogglePin flips the pinned state of a note and persists it.
 func (s *Store) TogglePin(id string) ([]Note, error) {
-	list, err := s.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	list, err := s.loadLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -211,15 +371,18 @@ func (s *Store) TogglePin(id string) ([]Note, error) {
 			break
 		}
 	}
-	if err := s.Save(list); err != nil {
+	if err := s.saveLocked(list); err != nil {
 		return nil, err
 	}
 	return list, nil
 }
 
-// Delete removes a note and deletes any image files stored exclusively inside <homeDir>/notes/images/.
+// Delete removes a note and safely deletes any regular image files stored exclusively inside <homeDir>/notes/images/.
 func (s *Store) Delete(id string) ([]Note, error) {
-	list, err := s.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	list, err := s.loadLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -232,23 +395,24 @@ func (s *Store) Delete(id string) ([]Note, error) {
 		}
 		next = append(next, n)
 	}
-	if err := s.Save(next); err != nil {
+	if err := s.saveLocked(next); err != nil {
 		return nil, err
 	}
 
-	// Clean up removed local images no longer referenced by any other note.
+	// Clean up removed local images no longer referenced by any other note (symlink-safe).
 	inUse := map[string]bool{}
 	for _, n := range next {
 		for _, img := range n.Images {
-			inUse[strings.ToLower(filepath.Clean(img))] = true
+			inUse[pathKey(img)] = true
 		}
 	}
-	imgRoot := strings.ToLower(filepath.Clean(s.ImagesDir())) + string(filepath.Separator)
 	for _, img := range removedImgs {
-		clean := filepath.Clean(img)
-		key := strings.ToLower(clean)
-		if !inUse[key] && strings.HasPrefix(key, imgRoot) {
-			_ = os.Remove(clean)
+		safe, ok := s.ResolveSafeImagePath(img)
+		if !ok {
+			continue
+		}
+		if !inUse[pathKey(safe)] {
+			_ = os.Remove(safe)
 		}
 	}
 	return next, nil

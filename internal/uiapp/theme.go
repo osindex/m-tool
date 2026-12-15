@@ -28,8 +28,22 @@ var themePresets = []ThemePresetSpec{
 	{
 		ID:          "default",
 		Name:        "默认蔚蓝",
-		Description: "经典清爽，支持浅色/暗色切换",
-		Accent:      "#3b82f6",
+		Description: "暖石画布 + 纯白圆角 Bento 卡片 + 墨黑胶囊激活态",
+		Accent:      "#2563EB",
+		LightBg:     "#F4F4F2",
+		LightSurf:   "#FFFFFF",
+		DarkBg:      "#111113",
+		DarkSurface: "#1A1A1E",
+	},
+	{
+		ID:          "pactwatch",
+		Name:        "澄雾蓝紫",
+		Description: "澄雾蓝紫画布 + 纯白轻盈浮岛卡片",
+		Accent:      "#1D4ED8",
+		LightBg:     "#EEF2FA",
+		LightSurf:   "#FFFFFF",
+		DarkBg:      "#0F1424",
+		DarkSurface: "#171F34",
 	},
 	{
 		ID:          "midnight",
@@ -144,27 +158,40 @@ func buildStyledTheme(dark bool, preset ThemePresetSpec, customAccent, customBg,
 		t = ui.LightTheme()
 	}
 
-	// Apply preset surface/background palette.
+	// Apply preset surface/background palette with warm-stone / deep-charcoal calibrated neutrals.
 	if dark {
 		if bg, ok := parseOptionalHex(preset.DarkBg); ok {
 			t.Background = bg
+		} else {
+			t.Background = s.Hex("#111113")
 		}
 		if surf, ok := parseOptionalHex(preset.DarkSurface); ok {
 			t.Surface = surf
-			t.SurfaceHover = surf.Mix(s.RGB(255, 255, 255), 0.06)
-			t.SurfacePressed = surf.Mix(s.RGB(255, 255, 255), 0.12)
-			t.Border = surf.Mix(s.RGB(255, 255, 255), 0.14)
+		} else {
+			t.Surface = s.Hex("#1A1A1E")
 		}
+		t.SurfaceHover = t.Surface.Mix(s.RGB(255, 255, 255), 0.06)
+		t.SurfacePressed = t.Surface.Mix(s.RGB(255, 255, 255), 0.12)
+		t.Border = t.Surface.Mix(s.RGB(255, 255, 255), 0.13)
+		t.BorderStrong = t.Surface.Mix(s.RGB(255, 255, 255), 0.24)
 	} else {
 		if bg, ok := parseOptionalHex(preset.LightBg); ok {
 			t.Background = bg
+		} else {
+			t.Background = s.Hex("#F4F4F2")
 		}
 		if surf, ok := parseOptionalHex(preset.LightSurf); ok {
 			t.Surface = surf
-			t.SurfaceHover = surf.Mix(s.RGB(0, 0, 0), 0.05)
-			t.SurfacePressed = surf.Mix(s.RGB(0, 0, 0), 0.10)
-			t.Border = surf.Mix(s.RGB(0, 0, 0), 0.12)
+		} else {
+			t.Surface = s.Hex("#FFFFFF")
 		}
+		t.Text = s.Hex("#18181B")
+		t.TextMuted = s.Hex("#71717A")
+		t.SurfaceHover = s.Hex("#F5F5F3")
+		t.SurfacePressed = s.Hex("#ECECE8")
+		t.Border = s.Hex("#E6E6E1")
+		t.BorderStrong = s.Hex("#D4D4CE")
+		t.Selection = s.Hex("#ECECE8")
 	}
 
 	// Apply custom background / surface overrides when present.
@@ -264,14 +291,14 @@ func (a *App) applyCurrentTheme() {
 		}
 	}
 
-	if a.uiCtx != nil {
+	if ctx := a.uiCtxPtr.Load(); ctx != nil {
 		switch mode {
 		case "light":
-			a.uiCtx.SetTheme(light)
+			ctx.SetTheme(light)
 		case "dark":
-			a.uiCtx.SetTheme(dark)
+			ctx.SetTheme(dark)
 		default:
-			a.uiCtx.SetThemes(light, dark)
+			ctx.SetThemes(light, dark)
 		}
 	}
 

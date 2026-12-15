@@ -16,25 +16,23 @@ import (
 )
 
 func (a *App) meshExtraEnv() []string {
-	if a.proxyMgr == nil || !a.termUseProxy.Peek() {
+	if a.proxyMgr == nil || !a.termUseProxyFlag.Load() {
 		return nil
 	}
 	return a.proxyMgr.EnvVars()
 }
 
+func (a *App) getMeshState() (home string, mgr *climesh.Manager) {
+	a.meshStateMu.Lock()
+	home = a.cliUserHome
+	mgr = a.meshMgr
+	a.meshStateMu.Unlock()
+	return home, mgr
+}
+
 func (a *App) runningCLIMeshCount() int {
 	n := 0
 	for _, t := range a.meshTasks.Get() {
-		if t.Status == climesh.StatusRunning {
-			n++
-		}
-	}
-	return n
-}
-
-func (a *App) peekRunningCLIMeshCount() int {
-	n := 0
-	for _, t := range a.meshTasks.Peek() {
 		if t.Status == climesh.StatusRunning {
 			n++
 		}
@@ -51,11 +49,15 @@ func (a *App) refreshCLIMeshTasksOnly() {
 }
 
 func (a *App) refreshCLIMeshWithReg(includeReg bool) {
-	home := a.cliUserHome
-	mgr := a.meshMgr
-	selID := strings.TrimSpace(a.meshSelectedTaskID.Peek())
-	drawerOpen := a.showCLIMesh.Peek()
+	if !a.meshRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	home, mgr := a.getMeshState()
+	selID, _ := a.meshSelectedID.Load().(string)
+	selID = strings.TrimSpace(selID)
+	drawerOpen := a.meshDrawerOpen.Load()
 	go func() {
+		defer a.meshRefreshing.Store(false)
 		var reg climesh.RegistrationStatus
 		if includeReg {
 			reg = climesh.DetectRegistration(home)
@@ -64,7 +66,15 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 		if mgr != nil {
 			tasks = mgr.ListTasks(20)
 		}
-		// Auto-select the newest running task (or newest task) if drawer is open and user hasn't picked one yet.
+		running := 0
+		for _, t := range tasks {
+			if t.Status == climesh.StatusRunning {
+				running++
+			}
+		}
+		a.meshRunningCount.Store(int32(running))
+
+		// Auto-select the newest running task if drawer is open and user hasn't picked one yet.
 		activeSel := selID
 		if activeSel == "" && drawerOpen && len(tasks) > 0 {
 			for _, t := range tasks {
@@ -84,6 +94,7 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 			}
 			a.meshTasks.Set(tasks)
 			if activeSel != selID && activeSel != "" && a.meshSelectedTaskID.Peek() == "" {
+				a.meshSelectedID.Store(activeSel)
 				a.meshSelectedTaskID.Set(activeSel)
 			}
 			if activeSel != "" && a.meshSelectedTaskID.Peek() == activeSel {
@@ -96,12 +107,13 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 // SelectCLIMeshTask opens the live log & status inspector for the given task ID.
 func (a *App) SelectCLIMeshTask(id string) {
 	id = strings.TrimSpace(id)
+	a.meshSelectedID.Store(id)
 	a.meshSelectedTaskID.Set(id)
-	if id == "" || a.meshMgr == nil {
+	_, mgr := a.getMeshState()
+	if id == "" || mgr == nil {
 		a.meshSelectedLogs.Set(nil)
 		return
 	}
-	mgr := a.meshMgr
 	go func() {
 		logs := mgr.ReadEvents(id, 160)
 		a.post(func() {
@@ -130,8 +142,8 @@ func (a *App) startCLIMeshPoller() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				drawerOpen := a.showCLIMesh.Peek()
-				hasRunning := a.peekRunningCLIMeshCount() > 0
+				drawerOpen := a.meshDrawerOpen.Load()
+				hasRunning := a.meshRunningCount.Load() > 0
 				if drawerOpen || hasRunning {
 					idleTicks = 0
 					a.refreshCLIMeshTasksOnly()
@@ -166,7 +178,8 @@ func (a *App) RegisterCLIMesh() {
 		a.toast("定位 MCore 可执行文件失败: " + err.Error())
 		return
 	}
-	st, err := climesh.RegisterAll(a.cliUserHome, exe, a.HomeDir)
+	home, _ := a.getMeshState()
+	st, err := climesh.RegisterAll(home, exe, a.HomeDir)
 	a.meshReg.Set(st)
 	if err != nil {
 		a.appendCLILog("启用 CLI 互调失败: " + err.Error())
@@ -179,7 +192,8 @@ func (a *App) RegisterCLIMesh() {
 
 // UnregisterCLIMesh removes mcore-cli-mesh MCP & cli-mesh SKILL.md from agy, claude, and codex.
 func (a *App) UnregisterCLIMesh() {
-	st, err := climesh.UnregisterAll(a.cliUserHome)
+	home, _ := a.getMeshState()
+	st, err := climesh.UnregisterAll(home)
 	a.meshReg.Set(st)
 	if err != nil {
 		a.toast("卸载 CLI 互调失败: " + err.Error())
@@ -190,7 +204,8 @@ func (a *App) UnregisterCLIMesh() {
 }
 
 func (a *App) dispatchCLIMeshFromUI() {
-	if a.meshMgr == nil {
+	_, mgr := a.getMeshState()
+	if mgr == nil {
 		return
 	}
 	agent := strings.TrimSpace(a.meshTargetAgent.Peek())
@@ -206,7 +221,7 @@ func (a *App) dispatchCLIMeshFromUI() {
 	if tab := a.peekActiveTerminalTab(); tab != nil && strings.TrimSpace(tab.Dir.Peek()) != "" {
 		cwd = tab.Dir.Peek()
 	}
-	rec, err := a.meshMgr.DispatchAsync(climesh.RunRequest{
+	rec, err := mgr.DispatchAsync(climesh.RunRequest{
 		Agent:    agent,
 		Caller:   "mcore-ui",
 		Prompt:   prompt,
@@ -218,18 +233,28 @@ func (a *App) dispatchCLIMeshFromUI() {
 		return
 	}
 	a.meshPromptDraft.Set("")
+	a.meshSelectedID.Store(rec.ID)
 	a.meshSelectedTaskID.Set(rec.ID)
 	a.toast(fmt.Sprintf("已向 %s 派发后台任务 (%s)，正在实时追踪日志", rec.Agent, rec.ID))
 	a.refreshCLIMeshTasksOnly()
 }
 
 func (a *App) cancelCLIMeshTask(id string) {
-	if a.meshMgr != nil && a.meshMgr.Cancel(id) {
-		a.toast("已中止任务 " + id)
-	} else {
-		a.toast("任务已结束或无法中止")
+	_, mgr := a.getMeshState()
+	if mgr == nil {
+		return
 	}
-	a.refreshCLIMeshTasksOnly()
+	go func() {
+		ok := mgr.Cancel(id)
+		a.post(func() {
+			if ok {
+				a.toast("已中止任务 " + id)
+			} else {
+				a.toast("任务已结束或无法中止")
+			}
+			a.refreshCLIMeshTasksOnly()
+		})
+	}()
 }
 
 func formatMeshElapsed(tk climesh.TaskRecord) string {
@@ -415,8 +440,8 @@ func (a *App) cliMeshDrawer() {
 									preview = tk.Prompt
 								}
 								preview = strings.ReplaceAll(strings.TrimSpace(preview), "\n", " ")
-								if len(preview) > 140 {
-									preview = preview[:140] + "…"
+								if runes := []rune(preview); len(runes) > 100 {
+									preview = string(runes[:100]) + "…"
 								}
 								ui.Text(preview).Style(stMuted, s.NoWrap(true))
 							})
@@ -528,9 +553,20 @@ func (a *App) cliMeshDrawer() {
 							ui.Button("打开目录").
 								Style(stGhostBtn).
 								OnClick(func() {
-									if a.meshMgr != nil {
-										_ = mygo.Shell.OpenPath(a.meshMgr.TaskDir(cur.ID))
+									_, mgr := a.getMeshState()
+									if mgr == nil {
+										return
 									}
+									dir := mgr.TaskDir(cur.ID)
+									if dir == "" {
+										a.toast("无效的任务目录")
+										return
+									}
+									if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+										a.toast("任务目录不存在")
+										return
+									}
+									_ = mygo.Shell.OpenPath(dir)
 								})
 							ui.Button("关闭").
 								Style(stGhostBtn).

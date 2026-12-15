@@ -67,8 +67,10 @@ type App struct {
 	cfgMu sync.Mutex
 	cfg   config.Config
 
-	proxyMgr *proxy.Manager
-	uiCtx    *ui.Context
+	proxyMgr      *proxy.Manager
+	uiCtxPtr      atomic.Pointer[ui.Context]
+	pendingPostMu sync.Mutex
+	pendingPosts  []func()
 
 	// System Tray, Global Hotkey & Close/Minimize lifecycle
 	trayMu              sync.Mutex
@@ -82,7 +84,7 @@ type App struct {
 	// Floating Quick Notes Window (pure local text + image paste store)
 	notesWinMu     sync.Mutex
 	notesWin       *mygo.Window
-	notesCtx       *ui.Context
+	notesCtxPtr    atomic.Pointer[ui.Context]
 	notesStore     *notes.Store
 	notesPinnedTop *ui.Signal[bool]
 	notesItems     *ui.Signal[[]notes.Note]
@@ -94,6 +96,7 @@ type App struct {
 	notesDragOver  *ui.Signal[bool]
 
 	// Multi-CLI Mesh (MCP Bridge + Shared Skill + Sync/Async Task Orchestration)
+	meshStateMu        sync.Mutex
 	meshMgr            *climesh.Manager
 	meshReg            *ui.Signal[climesh.RegistrationStatus]
 	meshTasks          *ui.Signal[[]climesh.TaskRecord]
@@ -105,6 +108,10 @@ type App struct {
 	meshUseWorktree    *ui.Signal[bool]
 	meshPollMu         sync.Mutex
 	meshPollCancel     context.CancelFunc
+	meshDrawerOpen     atomic.Bool
+	meshRunningCount   atomic.Int32
+	meshRefreshing     atomic.Bool
+	meshSelectedID     atomic.Value // string
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
@@ -131,6 +138,10 @@ type App struct {
 	failoverCancel           context.CancelFunc
 	failoverFails            int
 	failoverInFlight         bool
+	failoverProbing          bool
+	failoverEnabled          bool
+	failoverIntervalSec      int
+	failoverBackupEntry      *proxy.Entry
 	userStoppedProxy         bool
 	proxyHealthProbe         func(ctx context.Context, httpAddr string) (time.Duration, int, error)
 	proxyRecentNodes         *ui.Signal[[]config.RecentNode]
@@ -140,6 +151,7 @@ type App struct {
 	proxyShowLogs     *ui.Signal[bool]
 	proxyShowPorts    *ui.Signal[bool]
 	proxyBusy         *ui.Signal[bool]
+	proxyBusyFlag     atomic.Bool
 
 	// Multi-Terminal signals (multiple tabs with independent workspace dirs, direct/proxy & memory)
 	termMu           sync.Mutex
@@ -147,6 +159,7 @@ type App struct {
 	termTabs         *ui.Signal[[]*TerminalTab]
 	activeTermID     *ui.Signal[string]
 	termUseProxy     *ui.Signal[bool] // default proxy mode for newly created terminal tabs
+	termUseProxyFlag atomic.Bool
 	savedTerminals   *ui.Signal[[]config.SavedTerminal]
 	showTermMemory   *ui.Signal[bool]
 	termMemoryNote   *ui.Signal[string]
@@ -349,7 +362,7 @@ func New(homeDir string) (*App, error) {
 
 		activeNav:    ui.NewSignal(NavProxy),
 		navOrder:     ui.NewSignalFunc(normalizeNavOrder(cfg.NavOrder), slices.Equal),
-		sidebarWidth: ui.NewSignal[float32](228),
+		sidebarWidth: ui.NewSignal[float32](248),
 
 		proxyCatalog:      ui.NewSignalFunc(proxy.Catalog{}, nil),
 		proxySourceFilter: ui.NewSignal(""),
@@ -362,6 +375,8 @@ func New(homeDir string) (*App, error) {
 		proxyBackupNodeID:        ui.NewSignal(cfg.BackupNodeID),
 		proxyBackupAutoFailover:  ui.NewSignal(cfg.BackupAutoFailover),
 		proxyBackupIntervalSec:   ui.NewSignal(normalizeBackupInterval(cfg.BackupCheckIntervalSec)),
+		failoverEnabled:          cfg.BackupAutoFailover,
+		failoverIntervalSec:      normalizeBackupInterval(cfg.BackupCheckIntervalSec),
 		proxyFailoverActive:      ui.NewSignal(false),
 		proxyFailoverPrimaryID:   ui.NewSignal(""),
 		proxyFailoverPrimaryName: ui.NewSignal(""),
@@ -549,11 +564,14 @@ func New(homeDir string) (*App, error) {
 		})
 	})
 
+	a.termUseProxyFlag.Store(cfg.TerminalUseProxy)
+	a.meshSelectedID.Store("")
 	a.meshMgr.SetExtraEnvFunc(a.meshExtraEnv)
 
 	a.initChatSessions()
 	a.reloadNotes()
 	a.reloadProxyCatalog()
+	a.syncFailoverStateLocked()
 	a.reloadWorkspaceTree()
 	a.refreshCLITools()
 	a.refreshCLIMesh()
@@ -597,6 +615,12 @@ func (a *App) Close() {
 		a.StopChatRun()
 		a.cancelStudioGenerate()
 		a.stopCLIMeshPoller()
+		a.meshStateMu.Lock()
+		meshMgr := a.meshMgr
+		a.meshStateMu.Unlock()
+		if meshMgr != nil {
+			meshMgr.Close()
+		}
 		a.stopProxyHealthWatchdog()
 		a.stopLanShareEngine()
 		if a.proxyMgr != nil {
@@ -611,22 +635,49 @@ func (a *App) Close() {
 }
 
 func (a *App) post(fn func()) {
-	if a.uiCtx != nil {
-		a.uiCtx.Post(fn)
-	} else {
-		fn()
+	if fn == nil {
+		return
+	}
+	if ctx := a.uiCtxPtr.Load(); ctx != nil {
+		ctx.Post(fn)
+		return
+	}
+	// In windowed runtime before the first View() frame, queue callbacks instead of mutating UI Signals off-thread.
+	if a.Window != nil {
+		a.pendingPostMu.Lock()
+		if ctx := a.uiCtxPtr.Load(); ctx != nil {
+			a.pendingPostMu.Unlock()
+			ctx.Post(fn)
+			return
+		}
+		if len(a.pendingPosts) < 256 {
+			a.pendingPosts = append(a.pendingPosts, fn)
+		}
+		a.pendingPostMu.Unlock()
+		return
+	}
+	fn()
+}
+
+func (a *App) flushPendingPosts(c *ui.Context) {
+	a.pendingPostMu.Lock()
+	queued := a.pendingPosts
+	a.pendingPosts = nil
+	a.pendingPostMu.Unlock()
+	for _, fn := range queued {
+		c.Post(fn)
 	}
 }
 
 func (a *App) toast(msg string) {
-	if a.uiCtx != nil {
-		a.uiCtx.Toast(msg)
+	if ctx := a.uiCtxPtr.Load(); ctx != nil {
+		ctx.Toast(msg)
 	}
 }
 
 func (a *App) copyTextToClipboard(text string) {
-	if a.uiCtx != nil {
-		a.uiCtx.Clipboard().SetText(text)
+	if ctx := a.uiCtxPtr.Load(); ctx != nil {
+		ctx.Clipboard().SetText(text)
 	} else if a.Window != nil {
 		mygo.Clipboard.WriteText(text)
 	}
@@ -674,22 +725,25 @@ func (a *App) loadImageSourceCached(path string) ui.ImageSource {
 		return nil
 	}
 	a.imgCacheMu.Lock()
+	if len(a.imgCache) >= 80 {
+		a.imgCache = make(map[string]ui.ImageSource, 16)
+	}
 	a.imgCache[path] = src
 	a.imgCacheMu.Unlock()
 	return src
 }
 
-// topBar renders a sleek draggable header aligned with window chrome.
+// topBar renders a sleek airy draggable header aligned with window chrome (52px min height, mygo-harness rhythm).
 func (a *App) topBar(title any, actions func()) {
 	bar := ui.Current().TitleBar()
 	ui.Row().DragWindow().Style(s.Dynamic(func() s.Attr {
 		b := bar.Get()
-		h := max(b.Height, 44)
+		h := max(b.Height, 52)
 		return s.Of(
 			s.Width(s.Fill),
 			s.Height(h),
-			s.Padding(0, b.Right+16, 0, 18),
-			s.Gap(8),
+			s.Padding(0, b.Right+20, 0, 22),
+			s.Gap(10),
 			s.Align(s.Center),
 			s.Background(s.Palette.Background),
 			s.BorderWidth(0, 0, 1, 0),
@@ -711,7 +765,8 @@ func (a *App) topBar(title any, actions func()) {
 // View renders the root MCore native GPU interface (no login required).
 func (a *App) View() {
 	c := ui.Current()
-	a.uiCtx = c
+	a.uiCtxPtr.Store(c)
+	a.flushPendingPosts(c)
 	a.applyCurrentTheme()
 	vibrant := c.Vibrancy()
 
@@ -765,6 +820,7 @@ func (a *App) View() {
 		a.cfg.BackupAutoFailover = on
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
+		a.syncFailoverStateLocked()
 		a.resetFailoverCounters()
 		if !on {
 			a.proxyHealthStatus.Set("")
@@ -772,8 +828,14 @@ func (a *App) View() {
 		a.RefreshTray()
 	})
 
+	// Mirror CLI Mesh drawer open state for background poller (avoid off-UI Signal reads).
+	ui.Watch(a.showCLIMesh.Get, func(on, prev bool) {
+		a.meshDrawerOpen.Store(on)
+	})
+
 	// Persist terminal proxy injection toggle.
 	ui.Watch(a.termUseProxy.Get, func(on, prev bool) {
+		a.termUseProxyFlag.Store(on)
 		if on == prev {
 			return
 		}
@@ -856,7 +918,7 @@ func (a *App) View() {
 
 	ui.Box().Style(stFill).Children(func() {
 		ui.Split(a.sidebarWidth, a.sidebarView, a.mainAreaView).
-			Reset(228).
+			Reset(248).
 			Style(stFill)
 	})
 }

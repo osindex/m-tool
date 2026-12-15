@@ -66,4 +66,30 @@ func TestNotesStoreCRUDAndLocalImages(t *testing.T) {
 	if err != nil || filepath.Dir(imported) != st.ImagesDir() {
 		t.Fatalf("ImportImageFile failed: %q err=%v", imported, err)
 	}
+
+	// Security regression: reject UNC paths, non-image paths, and prevent Delete from removing external files
+	if _, err := st.ImportImageFile(`\\evil-server\share\pic.png`); err == nil {
+		t.Fatalf("expected UNC image path to be rejected")
+	}
+	if _, err := st.ImportImageFile(filepath.Join(t.TempDir(), "script.exe")); err == nil {
+		t.Fatalf("expected non-image extension to be rejected")
+	}
+	if _, ok := st.ResolveSafeImagePath(extImg); ok {
+		t.Fatalf("expected ResolveSafeImagePath to reject external file outside notes/images")
+	}
+	if safe, ok := st.ResolveSafeImagePath(imported); !ok || safe == "" {
+		t.Fatalf("expected ResolveSafeImagePath to accept imported file inside notes/images")
+	}
+
+	// Tampered notes.json pointing to an external file must NOT be deleted when note is deleted
+	victim := filepath.Join(t.TempDir(), "victim.png")
+	_ = os.WriteFile(victim, fakePNG, 0o600)
+	tampered := `[{"id":"n-evil","text":"evil","images":[` + `"` + filepath.ToSlash(victim) + `"` + `]}]`
+	_ = os.WriteFile(filepath.Join(st.Dir(), "notes.json"), []byte(tampered), 0o600)
+	if _, err := st.Delete("n-evil"); err != nil {
+		t.Fatalf("Delete tampered note: %v", err)
+	}
+	if _, statErr := os.Stat(victim); statErr != nil {
+		t.Fatalf("expected external victim file untouched after Delete, statErr=%v", statErr)
+	}
 }

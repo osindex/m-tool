@@ -140,7 +140,11 @@ func DefaultHomeDir() string {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return ".mcore"
+		// Never fall back to a relative path (which could load plugins from untrusted CWD).
+		if exe, eerr := os.Executable(); eerr == nil && exe != "" {
+			return filepath.Join(filepath.Dir(exe), "data")
+		}
+		return filepath.Join(os.TempDir(), "mcore-data")
 	}
 	return filepath.Join(home, ".mcore")
 }

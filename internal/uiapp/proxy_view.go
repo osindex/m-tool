@@ -69,6 +69,7 @@ func (a *App) reloadProxyCatalog() {
 			a.selectedNodeID.Set("")
 		}
 	}
+	a.syncFailoverStateLocked()
 }
 
 func (a *App) selectedEntry() (proxy.Entry, bool) {
@@ -117,8 +118,11 @@ func (a *App) ProxyEntries() []proxy.Entry {
 }
 
 func (a *App) startProxyEntryInternal(ent proxy.Entry, isFailover bool, failoverReason string) {
-	if a.proxyBusy.Peek() && !isFailover {
+	if !isFailover && !a.proxyBusyFlag.CompareAndSwap(false, true) {
 		return
+	}
+	if isFailover {
+		a.proxyBusyFlag.Store(true)
 	}
 	a.failoverMu.Lock()
 	a.userStoppedProxy = false
@@ -159,11 +163,12 @@ func (a *App) startProxyEntryInternal(ent proxy.Entry, isFailover bool, failover
 			a.failoverMu.Unlock()
 		}
 		a.post(func() {
+			a.proxyBusyFlag.Store(false)
 			a.proxyBusy.Set(false)
 			if err != nil {
 				if !isFailover {
 					entCopy := ent
-					if a.triggerFailoverToBackup(&entCopy, "启动失败: "+err.Error()) {
+					if a.triggerFailoverToBackup(&entCopy, time.Time{}, "启动失败: "+err.Error()) {
 						return
 					}
 				}
@@ -329,7 +334,7 @@ func (a *App) pickFreeProxyPorts() {
 }
 
 func (a *App) stopProxy() {
-	if a.proxyBusy.Peek() {
+	if !a.proxyBusyFlag.CompareAndSwap(false, true) {
 		return
 	}
 	a.failoverMu.Lock()
@@ -350,6 +355,7 @@ func (a *App) stopProxy() {
 	go func() {
 		err := a.proxyMgr.Stop()
 		a.post(func() {
+			a.proxyBusyFlag.Store(false)
 			a.proxyBusy.Set(false)
 			if err != nil {
 				a.toast("恢复系统代理警告: " + err.Error())

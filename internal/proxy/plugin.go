@@ -54,22 +54,20 @@ func PluginDirs(homeDir string) []string {
 	return pluginDirsFor(homeDir, exe, cwd)
 }
 
-func pluginDirsFor(homeDir, exePath, cwd string) []string {
+func pluginDirsFor(homeDir, exePath, _ string) []string {
 	var candidates []string
-	if strings.TrimSpace(homeDir) != "" {
-		candidates = append(candidates, filepath.Join(homeDir, "plugins"))
+	// Only accept absolute homeDir so an untrusted relative CWD is never scanned for plugins.
+	if h := strings.TrimSpace(homeDir); h != "" && filepath.IsAbs(h) {
+		candidates = append(candidates, filepath.Join(h, "plugins"))
 	}
-	if strings.TrimSpace(exePath) != "" {
-		exeDir := filepath.Dir(exePath)
+	if e := strings.TrimSpace(exePath); e != "" && filepath.IsAbs(e) {
+		exeDir := filepath.Dir(e)
 		candidates = append(candidates, filepath.Join(exeDir, "plugins"))
 		// macOS .app bundle stores bundled binaries/assets in Contents/Resources/plugins
 		// while the executable lives in Contents/MacOS/<name>.
 		if strings.EqualFold(filepath.Base(exeDir), "MacOS") {
 			candidates = append(candidates, filepath.Join(exeDir, "..", "Resources", "plugins"))
 		}
-	}
-	if strings.TrimSpace(cwd) != "" {
-		candidates = append(candidates, filepath.Join(cwd, "plugins"))
 	}
 
 	seen := map[string]bool{}
@@ -199,17 +197,32 @@ func resolvePluginBinary(dir string, m PluginManifest) string {
 		}
 	}
 
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realDir, _ = filepath.Abs(dir)
+	}
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		candidate := name
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(dir, name)
+		// Security boundary: plugin binary MUST be a relative path strictly inside the plugin dir
+		// (reject absolute paths, UNC shares, drive prefixes, and parent traversal).
+		if filepath.IsAbs(name) || strings.HasPrefix(name, `\\`) || strings.HasPrefix(name, "//") ||
+			strings.Contains(name, "..") || strings.Contains(name, ":") {
+			continue
 		}
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
+		candidate := filepath.Join(dir, name)
+		realCand, rerr := filepath.EvalSymlinks(candidate)
+		if rerr != nil {
+			continue
+		}
+		rel, relErr := filepath.Rel(realDir, realCand)
+		if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			continue
+		}
+		if info, err := os.Stat(realCand); err == nil && info.Mode().IsRegular() {
+			return realCand
 		}
 	}
 	return ""
@@ -289,12 +302,25 @@ func (p Plugin) ProbeNode(ctx context.Context, filePath, nodeName, probeURL stri
 	if strings.TrimSpace(probeURL) != "" {
 		args = append(args, "--url", probeURL)
 	}
-	cmd := exec.CommandContext(pctx, p.BinaryPath, args...)
+	cmd := exec.Command(p.BinaryPath, args...)
 	hideSubprocessWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return 0, 0, fmt.Errorf("插件测速启动失败: %w", err)
+	}
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-pctx.Done():
+			killSubprocess(cmd)
+		case <-doneWatch:
+		}
+	}()
+	err := cmd.Wait()
+	close(doneWatch)
+	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
@@ -363,6 +389,7 @@ func (p Plugin) RunGateway(
 	go func() {
 		defer wg.Done()
 		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" {
@@ -380,6 +407,7 @@ func (p Plugin) RunGateway(
 	go func() {
 		defer wg.Done()
 		sc := bufio.NewScanner(stderr)
+		sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line != "" && onLog != nil {
@@ -397,9 +425,10 @@ func (p Plugin) RunGateway(
 		}
 	}()
 
+	// Wait for pipe readers to finish BEFORE cmd.Wait() per os/exec contract.
+	wg.Wait()
 	waitErr := cmd.Wait()
 	close(doneWatch)
-	wg.Wait()
 	if ctx.Err() != nil {
 		return nil
 	}

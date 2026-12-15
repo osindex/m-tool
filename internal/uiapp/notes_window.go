@@ -26,16 +26,16 @@ func (a *App) reloadNotes() {
 }
 
 func (a *App) postNotes(fn func()) {
-	if a.notesCtx != nil {
-		a.notesCtx.Post(fn)
+	if ctx := a.notesCtxPtr.Load(); ctx != nil {
+		ctx.Post(fn)
 		return
 	}
 	a.post(fn)
 }
 
 func (a *App) toastNotes(msg string) {
-	if a.notesCtx != nil {
-		a.notesCtx.Toast(msg)
+	if ctx := a.notesCtxPtr.Load(); ctx != nil {
+		ctx.Toast(msg)
 		return
 	}
 	a.toast(msg)
@@ -192,9 +192,9 @@ func (a *App) PasteClipboardToNotesDraft(d transfer.Data) (kind string, count in
 }
 
 func (a *App) pasteOSClipboardIntoNotes() {
-	ctx := a.notesCtx
+	ctx := a.notesCtxPtr.Load()
 	if ctx == nil {
-		ctx = a.uiCtx
+		ctx = a.uiCtxPtr.Load()
 	}
 	if ctx == nil {
 		return
@@ -332,27 +332,31 @@ func (a *App) removeDraftNoteImage(path string) {
 		}
 		return out
 	})
+	if a.notesStore != nil {
+		a.notesStore.RemoveDraftImage(path)
+	}
 }
 
 func (a *App) applyNotesTheme() {
-	if a.notesCtx == nil {
+	ctx := a.notesCtxPtr.Load()
+	if ctx == nil {
 		return
 	}
 	mode, light, dark := a.currentThemePair()
 	switch mode {
 	case "light":
-		a.notesCtx.SetTheme(light)
+		ctx.SetTheme(light)
 	case "dark":
-		a.notesCtx.SetTheme(dark)
+		ctx.SetTheme(dark)
 	default:
-		a.notesCtx.SetThemes(light, dark)
+		ctx.SetThemes(light, dark)
 	}
 }
 
 // NotesWindowView renders the compact Always-On-Top Floating Quick Notes UI.
 func (a *App) NotesWindowView() {
 	c := ui.Current()
-	a.notesCtx = c
+	a.notesCtxPtr.Store(c)
 	a.applyNotesTheme()
 
 	c.Root().Style(s.Background(s.Palette.Background))
@@ -558,8 +562,8 @@ func (a *App) NotesWindowView() {
 										ui.Button("复制").
 											Style(stGhostBtn, s.Padding(1, 5)).
 											OnClick(func() {
-												if a.notesCtx != nil {
-													a.notesCtx.Clipboard().SetText(n.Text)
+												if ctx := a.notesCtxPtr.Load(); ctx != nil {
+													ctx.Clipboard().SetText(n.Text)
 												} else {
 													mygo.Clipboard.WriteText(n.Text)
 												}
@@ -609,23 +613,41 @@ func (a *App) NotesWindowView() {
 											s.BorderWidth(1),
 											s.BorderColor(s.Palette.Border),
 										).Children(func() {
-											if src := a.loadImageSourceCached(imgPath); src != nil {
-												imgSrc := src
-												ui.Image(func() ui.ImageSource { return imgSrc }).Style(s.Width(104), s.Height(78), s.Radius(4))
+											safeImg, safeOK := "", false
+											if a.notesStore != nil {
+												safeImg, safeOK = a.notesStore.ResolveSafeImagePath(imgPath)
+											}
+											if safeOK {
+												if src := a.loadImageSourceCached(safeImg); src != nil {
+													imgSrc := src
+													ui.Image(func() ui.ImageSource { return imgSrc }).Style(s.Width(104), s.Height(78), s.Radius(4))
+												} else {
+													ui.Text(filepath.Base(safeImg)).Style(stMuted)
+												}
 											} else {
-												ui.Text(filepath.Base(imgPath)).Style(stMuted)
+												ui.Text("图片不可用或超出本地速记目录").Style(stMuted)
 											}
 											ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
 												ui.Button("查看").
 													Tooltip("使用系统看图器打开原图").
 													Style(stGhostBtn, s.Padding(1, 5)).
-													OnClick(func() { _ = mygo.Shell.OpenPath(imgPath) })
+													OnClick(func() {
+														if a.notesStore == nil {
+															return
+														}
+														safe, ok := a.notesStore.ResolveSafeImagePath(imgPath)
+														if !ok {
+															a.toastNotes("拒绝打开非本地速记目录内的图片路径")
+															return
+														}
+														_ = mygo.Shell.OpenPath(safe)
+													})
 												ui.Button("路径").
 													Tooltip("复制本地图片路径").
 													Style(stGhostBtn, s.Padding(1, 5)).
 													OnClick(func() {
-														if a.notesCtx != nil {
-															a.notesCtx.Clipboard().SetText(imgPath)
+														if ctx := a.notesCtxPtr.Load(); ctx != nil {
+															ctx.Clipboard().SetText(imgPath)
 														} else {
 															mygo.Clipboard.WriteText(imgPath)
 														}

@@ -14,9 +14,16 @@ import (
 
 // SetCLIUserHome overrides the home directory used for CLI detection/configuration (for tests).
 func (a *App) SetCLIUserHome(dir string) {
+	mgr := climesh.NewManager(a.HomeDir, dir)
+	mgr.SetExtraEnvFunc(a.meshExtraEnv)
+	a.meshStateMu.Lock()
+	old := a.meshMgr
 	a.cliUserHome = dir
-	a.meshMgr = climesh.NewManager(a.HomeDir, dir)
-	a.meshMgr.SetExtraEnvFunc(a.meshExtraEnv)
+	a.meshMgr = mgr
+	a.meshStateMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	a.refreshCLITools()
 	a.refreshCLIMesh()
 }
@@ -33,7 +40,7 @@ func (a *App) appendCLILog(line string) {
 }
 
 func (a *App) refreshCLITools() {
-	home := a.cliUserHome
+	home, _ := a.getMeshState()
 	go func() {
 		statuses := clitools.DetectAll(home)
 		a.post(func() {
@@ -91,11 +98,12 @@ func (a *App) ConfigureCLITool(id clitools.ToolID) {
 func (a *App) InjectCLIRelayConfig(id clitools.ToolID) {
 	sc := a.buildCLISyncConfig()
 	sc.ForceInject = true
-	if strings.TrimSpace(sc.BaseURL) == "" && strings.TrimSpace(sc.APIKey) == "" {
-		a.toast("请先在上方「大模型设置」填写 API Base URL 与 API Key")
+	if strings.TrimSpace(sc.BaseURL) == "" || strings.TrimSpace(sc.APIKey) == "" {
+		a.toast("注入中转配置需要同时填写 API Base URL 与 API Key（防止旧令牌泄漏到新中转站）")
 		return
 	}
-	path, err := clitools.Configure(id, a.cliUserHome, sc)
+	home, _ := a.getMeshState()
+	path, err := clitools.Configure(id, home, sc)
 	if err != nil {
 		a.toast(fmt.Sprintf("注入 %s 中转配置失败: %v", id, err))
 		a.appendCLILog(fmt.Sprintf("注入 %s 中转配置失败: %v", id, err))

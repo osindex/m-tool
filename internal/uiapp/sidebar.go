@@ -106,7 +106,7 @@ func (a *App) sidebarView() {
 	vibrant := c.Vibrancy()
 
 	ui.Column().Style(s.Dynamic(func() s.Attr {
-		bg := s.Background(s.Palette.Surface)
+		bg := s.Background(s.LightDark(s.Hex("#F7F7F5"), s.Hex("#141417")))
 		if vibrant.Get() {
 			bg = s.Background(s.Transparent)
 		}
@@ -118,10 +118,10 @@ func (a *App) sidebarView() {
 			s.BorderColor(s.Palette.Border),
 		)
 	})).Children(func() {
-		// Draggable brand header.
+		// Draggable brand header with framed MCore mark & quick action pills.
 		ui.Row().DragWindow().Style(s.Dynamic(func() s.Attr {
 			b := bar.Get()
-			topPad := max(b.Bottom, 12)
+			topPad := max(b.Bottom, 14)
 			return s.Of(
 				s.Width(s.Fill),
 				s.Padding(topPad, 12, 10, 14),
@@ -131,7 +131,16 @@ func (a *App) sidebarView() {
 			)
 		})).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Icon(mcoreLogo).Label("MCore").Style(s.Height(22), s.Width(22), s.TextColor(s.Palette.Accent))
+				ui.Box().Style(
+					s.Width(24),
+					s.Height(24),
+					s.Radius(7),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(s.Palette.Accent),
+				).Children(func() {
+					ui.Icon(mcoreLogo).Label("MCore").Style(s.Height(16), s.Width(16), s.TextColor(s.Hex("#FFFFFF")))
+				})
 				ui.Text("MCore").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
@@ -142,7 +151,7 @@ func (a *App) sidebarView() {
 						}
 						return "打开/隐藏纯本地置顶浮窗速记本（支持文字与图片粘贴）"
 					}).
-					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
+					Style(s.Padding(3, 8), s.Radius(999), s.FontSize(10), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Hover(s.Background(s.Palette.SurfaceHover))).
 					OnClick(a.ToggleNotesWindow)
 				ui.Button(func() string {
 					switch a.setTheme.Get() {
@@ -155,7 +164,7 @@ func (a *App) sidebarView() {
 					}
 				}).
 					Tooltip("一键切换 暗色 / 浅色 / 跟随系统 主题（更多自定义配色请前往设置）").
-					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
+					Style(s.Padding(3, 8), s.Radius(999), s.FontSize(10), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Hover(s.Background(s.Palette.SurfaceHover))).
 					OnClick(a.CycleThemeMode)
 				ui.Button("托盘").
 					Tooltip(func() string {
@@ -164,256 +173,294 @@ func (a *App) sidebarView() {
 						}
 						return "隐藏到右下角系统托盘并在后台继续运行"
 					}).
-					Style(s.Padding(2, 6), s.Radius(5), s.FontSize(10)).
+					Style(s.Padding(3, 8), s.Radius(999), s.FontSize(10), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Hover(s.Background(s.Palette.SurfaceHover))).
 					OnClick(a.HideToTray)
 			})
 		})
 
-		// Primary navigation (follows user-customizable order; default puts "对话" right after "终端").
-		ui.Sidebar(a.activeNav, func() {
-			ui.SidebarSection("工具台", nil, func() {
+		// Primary pill navigation with uniform 16x16 SVG icon family (follows user-customizable order).
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(4, 10, 8, 10), s.Gap(12)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10, 4, 10)).Children(func() {
+					ui.Text("工具台").Style(stSectionCaps)
+				})
 				ui.DynamicOn(func() string {
 					return strings.Join(a.navOrder.Get(), "|")
 				}, func(_ string) {
 					for _, navID := range a.navOrder.Peek() {
-						switch navID {
-						case NavProxy:
-							ui.SidebarItem(NavProxy, nil, navDisplayLabel(NavProxy)).Children(func() {
-								ui.Badge(func() string {
-									snap := a.proxySnap.Get()
-									if snap.Running {
-										return "代理中"
+						id := navID
+						label := navDisplayLabel(id)
+						icon := navIconFor(id)
+						ui.Button("").
+							Label(label).
+							Style(
+								stSessionRow,
+								s.When(func() bool { return a.activeNav.Get() == id }, stNavActiveInk),
+							).
+							OnClick(func() { a.activeNav.Set(id) }).
+							Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+										if icon != nil {
+											ui.Icon(icon).Style(s.Width(15), s.Height(15))
+										}
+										ui.Text(label).Style(s.FontSize(12))
+									})
+									switch id {
+									case NavProxy:
+										ui.Text(func() string {
+											snap := a.proxySnap.Get()
+											if snap.Running {
+												return "代理中"
+											}
+											if snap.Connecting {
+												return "连接中"
+											}
+											return "直连"
+										}).Style(s.Dynamic(func() s.Attr {
+											snap := a.proxySnap.Get()
+											if snap.Running {
+												return stSoftSuccess
+											}
+											if snap.Connecting {
+												return stSoftWarning
+											}
+											return stSoftMuted
+										}))
+									case NavTerminal:
+										ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
+											ui.Text(func() string { return fmt.Sprintf("缺%d", a.missingCLICount()) }).Style(stSoftWarning)
+										})
+									case NavChat:
+										ui.Show(a.chatStreaming, func() {
+											ui.Text("生成中").Style(stSoftInfo)
+										})
+									case NavLanShare:
+										ui.Show(func() bool {
+											return a.lanUnreadCount.Get() > 0 || len(a.lanOffers.Get()) > 0
+										}, func() {
+											ui.Text(func() string {
+												n := a.lanUnreadCount.Get() + len(a.lanOffers.Get())
+												return fmt.Sprintf("%d", n)
+											}).Style(stSoftInfo)
+										})
+									case NavDevTools:
+										ui.Show(func() bool { return a.missingDevToolCount() > 0 }, func() {
+											ui.Text(func() string { return fmt.Sprintf("缺%d", a.missingDevToolCount()) }).Style(stSoftWarning)
+										})
 									}
-									if snap.Connecting {
-										return "连接中"
-									}
-									return "直连"
-								}).Style(s.Dynamic(func() s.Attr {
-									snap := a.proxySnap.Get()
-									if snap.Running {
-										return stBadgeSuccess
-									}
-									if snap.Connecting {
-										return stBadgeWarning
-									}
-									return s.Of()
-								}))
-							})
-						case NavTerminal:
-							ui.SidebarItem(NavTerminal, nil, navDisplayLabel(NavTerminal)).Children(func() {
-								ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
-									ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingCLICount()) }).Style(stBadgeWarning)
 								})
 							})
-						case NavChat:
-							ui.SidebarItem(NavChat, nil, navDisplayLabel(NavChat)).Children(func() {
-								ui.Show(a.chatStreaming, func() {
-									ui.Badge("生成中").Style(stBadgeAccent)
-								})
-							})
-						case NavLanShare:
-							ui.SidebarItem(NavLanShare, nil, navDisplayLabel(NavLanShare)).Children(func() {
-								ui.Show(func() bool {
-									return a.lanUnreadCount.Get() > 0 || len(a.lanOffers.Get()) > 0
-								}, func() {
-									ui.Badge(func() string {
-										n := a.lanUnreadCount.Get() + len(a.lanOffers.Get())
-										return fmt.Sprintf("%d", n)
-									}).Style(stBadgeAccent)
-								})
-							})
-						case NavDevTools:
-							ui.SidebarItem(NavDevTools, nil, navDisplayLabel(NavDevTools)).Children(func() {
-								ui.Show(func() bool { return a.missingDevToolCount() > 0 }, func() {
-									ui.Badge(func() string { return fmt.Sprintf("缺%d", a.missingDevToolCount()) }).Style(stBadgeWarning)
-								})
-							})
-						case NavStudio:
-							ui.SidebarItem(NavStudio, nil, navDisplayLabel(NavStudio))
-						case NavCode:
-							ui.SidebarItem(NavCode, nil, navDisplayLabel(NavCode))
-						}
 					}
 				})
 			})
-			ui.SidebarSection("配置", nil, func() {
-				ui.SidebarItem(NavSettings, nil, "大模型与主题设置")
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10, 4, 10)).Children(func() {
+					ui.Text("配置").Style(stSectionCaps)
+				})
+				ui.Button("").
+					Label("大模型与主题设置").
+					Style(
+						stSessionRow,
+						s.When(func() bool { return a.activeNav.Get() == NavSettings }, stNavActiveInk),
+					).
+					OnClick(func() { a.activeNav.Set(NavSettings) }).
+					Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(9)).Children(func() {
+							ui.Icon(icNavSettings).Style(s.Width(15), s.Height(15))
+							ui.Text("大模型与主题设置").Style(s.FontSize(12))
+						})
+					})
 			})
-		}).Label("导航").Style(s.Width(s.Fill), s.Grow(1))
+		})
 
 		// Update notification strip when a newer GitHub Release is available.
 		ui.Show(func() bool { return a.availableRelease.Get() != nil }, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 6, 10)).Children(func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 11),
+					s.Radius(12),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(6),
+					s.Background(s.LightDark(s.Hex("#E8F0FE"), s.Hex("#16233B"))),
+					s.BorderWidth(1),
+					s.BorderColor(s.LightDark(s.Hex("#BFDBFE"), s.Hex("#1E3A8A"))),
+				).Children(func() {
+					ui.Text(func() string {
+						if rel := a.availableRelease.Get(); rel != nil {
+							return "新版本 v" + rel.Version
+						}
+						return ""
+					}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+					ui.PrimaryButton("升级").
+						Style(s.Padding(3, 9), s.Radius(999), s.FontSize(11)).
+						OnClick(func() { a.activeNav.Set(NavSettings) })
+				})
+			})
+		})
+
+		// Inset Bento Direct vs Proxy quick-switch card in sidebar footer.
+		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 8, 10)).Children(func() {
+			ui.Column().Style(s.Dynamic(func() s.Attr {
+				snap := a.proxySnap.Get()
+				border := s.Palette.Border
+				if snap.Running {
+					border = s.LightDark(s.Hex("#86EFAC"), s.Hex("#166534"))
+				} else if snap.Connecting {
+					border = s.LightDark(s.Hex("#FDE68A"), s.Hex("#854D0E"))
+				}
+				return s.Of(
+					s.Width(s.Fill),
+					s.Padding(11, 12),
+					s.Gap(6),
+					s.Radius(14),
+					s.BorderWidth(1),
+					s.BorderColor(border),
+					s.Background(s.Palette.Surface),
+					s.Shadow(s.BoxShadow{Y: 2, Blur: 8, Color: s.RGBA(15, 23, 42, 0.045)}),
+				)
+			})).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
+					ui.Text(func() string {
+						snap := a.proxySnap.Get()
+						if snap.Running {
+							return "● 代理模式"
+						}
+						if snap.Connecting {
+							return "◐ 正在切换…"
+						}
+						return "○ 直连环境"
+					}).Style(s.Dynamic(func() s.Attr {
+						snap := a.proxySnap.Get()
+						if snap.Running {
+							return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Success))
+						}
+						if snap.Connecting {
+							return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
+						}
+						return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+					}))
+
+					ui.Text(func() string {
+						snap := a.proxySnap.Get()
+						if snap.Running {
+							return proxy.ModeLabel(snap.Mode)
+						}
+						return "未代理"
+					}).Style(s.Dynamic(func() s.Attr {
+						if a.proxySnap.Get().Running {
+							return stSoftSuccess
+						}
+						return stSoftMuted
+					}))
+				})
+
+				ui.Text(func() string {
+					snap := a.proxySnap.Get()
+					if snap.ActiveEntry != nil && (snap.Running || snap.Connecting) {
+						return snap.ActiveEntry.Node.Name
+					}
+					if ent, ok := a.selectedEntry(); ok {
+						return "待连: " + ent.Node.Name
+					}
+					cat := a.proxyCatalog.Get()
+					return fmt.Sprintf("共 %d 个可用节点", len(cat.Entries))
+				}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoWrap(true))
+
+				ui.Text(func() string {
+					snap := a.proxySnap.Get()
+					if snap.Running {
+						return fmt.Sprintf("HTTP %s", snap.HTTPAddr)
+					}
+					return "所有请求当前直接联网"
+				}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+
+				// Two-button explicit Direct vs Proxy switch right inside sidebar!
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Button("直连").
+						Style(
+							s.Grow(1),
+							s.Padding(5, 8),
+							s.Radius(999),
+							s.FontSize(11),
+							s.When(func() bool { return !a.proxySnap.Get().Running && !a.proxySnap.Get().Connecting },
+								s.Background(s.Palette.Selection),
+								s.BorderColor(s.Palette.BorderStrong),
+								s.FontWeight(s.Semibold),
+							),
+						).
+						Disabled(func() bool {
+							return a.proxyBusy.Get() || (!a.proxySnap.Get().Running && !a.proxySnap.Get().Connecting)
+						}).
+						OnClick(a.stopProxy)
+
+					ui.PrimaryButton(func() string {
+						if a.proxySnap.Get().Running {
+							return "代理中"
+						}
+						return "开启代理"
+					}).
+						Style(
+							s.Grow(1),
+							s.Padding(5, 8),
+							s.Radius(999),
+							s.FontSize(11),
+							s.When(func() bool { return a.proxySnap.Get().Running },
+								s.Background(s.Palette.Success),
+								s.BorderColor(s.Palette.Success),
+							),
+						).
+						Disabled(func() bool {
+							if a.proxyBusy.Get() || a.proxySnap.Get().Running {
+								return true
+							}
+							_, ok := a.selectedEntry()
+							return !ok
+						}).
+						OnClick(a.startSelectedProxy)
+				})
+			})
+		})
+
+		// Global Workspace directory footer (inset rounded Bento strip).
+		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 10, 10)).Children(func() {
 			ui.Row().Style(
 				s.Width(s.Fill),
-				s.Padding(7, 12),
+				s.Padding(8, 11),
+				s.Radius(12),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
 				s.Gap(6),
-				s.Background(s.Palette.Selection),
-				s.BorderWidth(1, 0, 0, 0),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1),
 				s.BorderColor(s.Palette.Border),
 			).Children(func() {
-				ui.Text(func() string {
-					if rel := a.availableRelease.Get(); rel != nil {
-						return "新版本 v" + rel.Version
-					}
-					return ""
-				}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
-				ui.PrimaryButton("升级").
-					Style(s.Padding(3, 8), s.Radius(6), s.FontSize(11)).
-					OnClick(func() { a.activeNav.Set(NavSettings) })
-			})
-		})
-
-		// High-contrast Direct vs Proxy quick-switch card in sidebar.
-		ui.Column().Style(s.Dynamic(func() s.Attr {
-			snap := a.proxySnap.Get()
-			accent := s.Palette.BorderStrong
-			if snap.Running {
-				accent = s.Palette.Success
-			} else if snap.Connecting {
-				accent = s.Palette.Warning
-			}
-			return s.Of(
-				s.Width(s.Fill),
-				s.Padding(10, 12),
-				s.Gap(6),
-				s.BorderWidth(1, 0, 0, 4),
-				s.BorderColor(accent),
-				s.Background(s.Palette.Background),
-			)
-		})).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
-				ui.Text(func() string {
-					snap := a.proxySnap.Get()
-					if snap.Running {
-						return "● 代理模式"
-					}
-					if snap.Connecting {
-						return "◐ 正在切换…"
-					}
-					return "○ 直连环境"
-				}).Style(s.Dynamic(func() s.Attr {
-					snap := a.proxySnap.Get()
-					if snap.Running {
-						return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Success))
-					}
-					if snap.Connecting {
-						return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
-					}
-					return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				}))
-
-				ui.Badge(func() string {
-					snap := a.proxySnap.Get()
-					if snap.Running {
-						return proxy.ModeLabel(snap.Mode)
-					}
-					return "未代理"
-				}).Style(s.Dynamic(func() s.Attr {
-					if a.proxySnap.Get().Running {
-						return stBadgeSuccess
-					}
-					return s.Of()
-				}))
-			})
-
-			ui.Text(func() string {
-				snap := a.proxySnap.Get()
-				if snap.ActiveEntry != nil && (snap.Running || snap.Connecting) {
-					return snap.ActiveEntry.Node.Name
-				}
-				if ent, ok := a.selectedEntry(); ok {
-					return "待连: " + ent.Node.Name
-				}
-				cat := a.proxyCatalog.Get()
-				return fmt.Sprintf("共 %d 个可用节点", len(cat.Entries))
-			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoWrap(true))
-
-			ui.Text(func() string {
-				snap := a.proxySnap.Get()
-				if snap.Running {
-					return fmt.Sprintf("HTTP %s", snap.HTTPAddr)
-				}
-				return "所有请求当前直接联网"
-			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
-
-			// Two-button explicit Direct vs Proxy switch right inside sidebar!
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				ui.Button("直连").
-					Style(
-						s.Grow(1),
-						s.Padding(5, 8),
-						s.Radius(7),
-						s.FontSize(11),
-						s.When(func() bool { return !a.proxySnap.Get().Running && !a.proxySnap.Get().Connecting },
-							s.Background(s.Palette.Selection),
-							s.BorderColor(s.Palette.BorderStrong),
-							s.FontWeight(s.Semibold),
-						),
-					).
-					Disabled(func() bool {
-						return a.proxyBusy.Get() || (!a.proxySnap.Get().Running && !a.proxySnap.Get().Connecting)
-					}).
-					OnClick(a.stopProxy)
-
-				ui.PrimaryButton(func() string {
-					if a.proxySnap.Get().Running {
-						return "代理中"
-					}
-					return "开启代理"
-				}).
-					Style(
-						s.Grow(1),
-						s.Padding(5, 8),
-						s.Radius(7),
-						s.FontSize(11),
-						s.When(func() bool { return a.proxySnap.Get().Running },
-							s.Background(s.Palette.Success),
-							s.BorderColor(s.Palette.Success),
-						),
-					).
-					Disabled(func() bool {
-						if a.proxyBusy.Get() || a.proxySnap.Get().Running {
-							return true
-						}
-						_, ok := a.selectedEntry()
-						return !ok
-					}).
-					OnClick(a.startSelectedProxy)
-			})
-		})
-
-		// Global Workspace directory footer (switchable from ANY module).
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(8, 12),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(6),
-			s.Background(s.Palette.Background),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
-		).Children(func() {
-			ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
-				ui.Text("当前工作区（全局）").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
-				ui.Text(a.workspaceLabel).
-					Tooltip(func() string { return a.setWorkspace.Get() }).
-					Style(s.FontSize(12), s.FontWeight(s.Semibold), s.NoWrap(true))
-			})
-			ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
-				ui.Button("打开").
-					Tooltip("在文件管理器中打开当前工作区目录").
-					Style(stGhostBtn).
-					OnClick(func() {
-						if ws := a.activeWorkspaceDir(); ws != "" {
-							_ = mygo.Shell.OpenPath(ws)
-						}
+				ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Grow(1)).Children(func() {
+					ui.Icon(icFolder).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+					ui.Column().Style(s.Grow(1), s.Gap(1)).Children(func() {
+						ui.Text("当前工作区（全局）").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+						ui.Text(a.workspaceLabel).
+							Tooltip(func() string { return a.setWorkspace.Get() }).
+							Style(s.FontSize(12), s.FontWeight(s.Semibold), s.NoWrap(true))
 					})
-				ui.Button("切换").
-					Tooltip("切换全局工作区目录（终端、代码编辑器、代理发现同步生效）").
-					Style(stRowBtn).
-					OnClick(a.pickWorkspaceDir)
+				})
+				ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+					ui.Button("打开").
+						Tooltip("在文件管理器中打开当前工作区目录").
+						Style(stGhostBtn, s.Padding(3, 7)).
+						OnClick(func() {
+							if ws := a.activeWorkspaceDir(); ws != "" {
+								_ = mygo.Shell.OpenPath(ws)
+							}
+						})
+					ui.Button("切换").
+						Tooltip("切换全局工作区目录（终端、代码编辑器、代理发现同步生效）").
+						Style(stRowBtn, s.Padding(3, 9)).
+						OnClick(a.pickWorkspaceDir)
+				})
 			})
 		})
 	})

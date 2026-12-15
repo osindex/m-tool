@@ -3,6 +3,8 @@ package climesh
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,14 +12,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mcore/internal/clitools"
 	"mcore/internal/config"
+	"mcore/internal/fsutil"
+)
+
+const (
+	maxCapturedStreamBytes = 4 * 1024 * 1024 // cap in-memory stdout/stderr accumulation to 4 MiB
+	maxReadEventsTailBytes = 2 * 1024 * 1024 // tail-read at most last 2 MiB of events.jsonl
+	maxStreamLineBytes     = 256 * 1024      // cap any single unbroken stdout/stderr line to 256 KiB
 )
 
 // Manager executes and tracks cross-CLI delegations (both sync and async) with hop/cycle guardrails
@@ -28,14 +39,17 @@ type Manager struct {
 
 	mu         sync.Mutex
 	logMu      sync.Mutex
+	saveMu     sync.Mutex
 	active     map[string]*runningTask
 	extraEnvFn func() []string
 }
 
 type runningTask struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	rec    TaskRecord
+	cancel    context.CancelFunc
+	done      chan struct{}
+	recMu     sync.Mutex
+	finalized bool
+	rec       TaskRecord
 }
 
 // SetExtraEnvFunc registers a provider of extra environment variables (e.g. active MCore proxy env)
@@ -71,27 +85,105 @@ func (m *Manager) WorktreesDir() string {
 	return filepath.Join(m.homeDir, "mesh", "worktrees")
 }
 
-func (m *Manager) taskDir(id string) string {
-	return filepath.Join(m.TasksDir(), id)
-}
-
-// TaskDir returns the durable directory (<homeDir>/mesh/tasks/<id>) for a task ID.
-func (m *Manager) TaskDir(id string) string {
-	return m.taskDir(strings.TrimSpace(id))
-}
-
-// ReadEvents reads structured log events from <taskDir>/events.jsonl (returns up to the newest limit entries).
-func (m *Manager) ReadEvents(id string, limit int) []LogEvent {
+// ValidateTaskID verifies that id is a safe, single-component task identifier with no path traversal.
+func ValidateTaskID(id string) error {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if len(id) < 3 || len(id) > 96 {
+		return fmt.Errorf("无效任务 ID 长度")
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, `/\:*?"<>|`) {
+		return fmt.Errorf("任务 ID 含非法路径字符")
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return fmt.Errorf("任务 ID 含不支持字符 %q", c)
+		}
+	}
+	if id[0] == '.' || id[0] == '-' {
+		return fmt.Errorf("任务 ID 不能以 '.' 或 '-' 开头")
+	}
+	return nil
+}
+
+func (m *Manager) taskDirSafe(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if err := ValidateTaskID(id); err != nil {
+		return "", err
+	}
+	base, err := filepath.Abs(m.TasksDir())
+	if err != nil {
+		return "", err
+	}
+	// Reject symlinked mesh/ or tasks/ ancestors to prevent directory escape via symlink/junction.
+	for _, ancestor := range []string{filepath.Dir(base), base} {
+		if info, lerr := os.Lstat(ancestor); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return "", fmt.Errorf("任务根目录不安全")
+			}
+		}
+	}
+	realBase := base
+	if resolved, rerr := filepath.EvalSymlinks(base); rerr == nil {
+		realBase = resolved
+	}
+	target, err := filepath.Abs(filepath.Join(base, id))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsAny(rel, `/\`) {
+		return "", fmt.Errorf("任务目录越界")
+	}
+	if info, lerr := os.Lstat(target); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("拒绝访问符号链接或非目录任务路径")
+		}
+		if realTarget, rerr := filepath.EvalSymlinks(target); rerr == nil {
+			realRel, rrErr := filepath.Rel(realBase, realTarget)
+			if rrErr != nil || realRel == "." || strings.HasPrefix(realRel, "..") || strings.ContainsAny(realRel, `/\`) {
+				return "", fmt.Errorf("任务真实路径越界")
+			}
+		}
+	}
+	return target, nil
+}
+
+// TaskDir returns the validated durable directory (<homeDir>/mesh/tasks/<id>) for a task ID,
+// or "" if id fails path-containment validation.
+func (m *Manager) TaskDir(id string) string {
+	dir, err := m.taskDirSafe(id)
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// ReadEvents reads structured log events from <taskDir>/events.jsonl (tail-bounded, newest limit entries).
+func (m *Manager) ReadEvents(id string, limit int) []LogEvent {
+	dir, err := m.taskDirSafe(id)
+	if err != nil {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(m.taskDir(id), "events.jsonl"))
-	if err != nil || len(raw) == 0 {
+	f, err := os.Open(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
 		return nil
 	}
+	defer f.Close()
+	if info, serr := f.Stat(); serr == nil && info.Size() > maxReadEventsTailBytes {
+		if _, seekErr := f.Seek(info.Size()-maxReadEventsTailBytes, io.SeekStart); seekErr == nil {
+			br := bufio.NewReader(f)
+			_, _ = br.ReadString('\n')
+			return scanLogEvents(br, limit)
+		}
+	}
+	return scanLogEvents(f, limit)
+}
+
+func scanLogEvents(r io.Reader, limit int) []LogEvent {
 	var all []LogEvent
-	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 16*1024), 2*1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -129,6 +221,9 @@ func ValidateHopAndChain(target string, allowRepeat bool, curHop, maxHop int, cu
 	if maxHop <= 0 {
 		maxHop = DefaultMaxHop
 	}
+	if maxHop > MaxAllowedHop {
+		maxHop = MaxAllowedHop
+	}
 	if curHop < 0 {
 		curHop = 0
 	}
@@ -164,6 +259,9 @@ func currentHopContext(caller string) (curHop, maxHop int, chain string) {
 	if maxHop <= 0 {
 		maxHop = DefaultMaxHop
 	}
+	if maxHop > MaxAllowedHop {
+		maxHop = MaxAllowedHop
+	}
 	chain = strings.TrimSpace(os.Getenv(EnvChain))
 	if chain == "" {
 		if c := strings.TrimSpace(caller); c != "" {
@@ -186,8 +284,8 @@ func (m *Manager) RunSync(ctx context.Context, req RunRequest) (TaskRecord, erro
 	if loaded, lerr := m.GetTask(rec.ID); lerr == nil {
 		return loaded, nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	rt.recMu.Lock()
+	defer rt.recMu.Unlock()
 	return rt.rec, nil
 }
 
@@ -198,9 +296,35 @@ func (m *Manager) DispatchAsync(req RunRequest) (TaskRecord, error) {
 	return rec, err
 }
 
-// Cancel terminates a running task (both in-process and cross-process via recorded PID).
+// Close cancels all in-process active tasks and waits briefly for subprocess teardown.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	tasks := make([]*runningTask, 0, len(m.active))
+	for _, rt := range m.active {
+		tasks = append(tasks, rt)
+	}
+	m.mu.Unlock()
+	for _, rt := range tasks {
+		rt.cancel()
+	}
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	for _, rt := range tasks {
+		select {
+		case <-rt.done:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
+// Cancel terminates a running task (both in-process and verified cross-process via PID + ProcessName).
 func (m *Manager) Cancel(id string) bool {
 	id = strings.TrimSpace(id)
+	dir, err := m.taskDirSafe(id)
+	if err != nil {
+		return false
+	}
 	m.mu.Lock()
 	rt, ok := m.active[id]
 	m.mu.Unlock()
@@ -208,18 +332,23 @@ func (m *Manager) Cancel(id string) bool {
 		rt.cancel()
 		return true
 	}
-	// Cross-process cancel: when task was spawned by an external headless MCP child process.
+	// Cross-process cancel: verify PID + expected ProcessName + kernel start time before killing.
+	// If verification or termination fails, do NOT falsely overwrite the task record as canceled.
 	rec, err := m.GetTask(id)
-	if err != nil || rec.Status != StatusRunning || rec.PID <= 0 {
+	if err != nil || rec.Status != StatusRunning || rec.PID <= 1 || rec.PID == os.Getpid() {
 		return false
 	}
-	killPIDTree(rec.PID)
+	if kerr := verifyAndKillPIDTree(rec.PID, rec.ProcessName, rec.ProcessStartTime); kerr != nil {
+		m.appendEvent(filepath.Join(dir, "events.jsonl"), "stderr", "取消中止校验未通过: "+kerr.Error())
+		return false
+	}
+	rec.ID = id
 	rec.Status = StatusCanceled
 	rec.Error = "任务已手动中止"
 	rec.ExitCode = -1
 	rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
 	m.saveTaskRecord(rec)
-	m.appendEvent(filepath.Join(m.taskDir(id), "events.jsonl"), "done", string(StatusCanceled))
+	m.appendEvent(filepath.Join(dir, "events.jsonl"), "done", string(StatusCanceled))
 	return true
 }
 
@@ -231,17 +360,35 @@ func (m *Manager) Wait(ctx context.Context, ids []string, timeout time.Duration)
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	for _, id := range ids {
-		m.mu.Lock()
-		rt := m.active[strings.TrimSpace(id)]
-		m.mu.Unlock()
-		if rt == nil {
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if ValidateTaskID(id) != nil {
 			continue
 		}
-		select {
-		case <-rt.done:
-		case <-waitCtx.Done():
+		m.mu.Lock()
+		rt := m.active[id]
+		m.mu.Unlock()
+		if rt != nil {
+			select {
+			case <-rt.done:
+			case <-waitCtx.Done():
+			}
+			continue
 		}
+		ticker := time.NewTicker(500 * time.Millisecond)
+		for {
+			rec, err := m.GetTask(id)
+			if err != nil || rec.Status != StatusRunning {
+				break
+			}
+			select {
+			case <-waitCtx.Done():
+				goto nextID
+			case <-ticker.C:
+			}
+		}
+	nextID:
+		ticker.Stop()
 	}
 
 	out := make([]TaskRecord, 0, len(ids))
@@ -253,9 +400,14 @@ func (m *Manager) Wait(ctx context.Context, ids []string, timeout time.Duration)
 	return out
 }
 
-// GetTask loads a single task record by ID.
+// GetTask loads a single task record by validated ID.
 func (m *Manager) GetTask(id string) (TaskRecord, error) {
-	raw, err := os.ReadFile(filepath.Join(m.taskDir(id), "result.json"))
+	id = strings.TrimSpace(id)
+	dir, err := m.taskDirSafe(id)
+	if err != nil {
+		return TaskRecord{}, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "result.json"))
 	if err != nil {
 		return TaskRecord{}, err
 	}
@@ -263,6 +415,7 @@ func (m *Manager) GetTask(id string) (TaskRecord, error) {
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return TaskRecord{}, err
 	}
+	rec.ID = id
 	return rec, nil
 }
 
@@ -277,7 +430,7 @@ func (m *Manager) ListTasks(limit int) []TaskRecord {
 	}
 	var out []TaskRecord
 	for _, de := range ents {
-		if !de.IsDir() {
+		if !de.IsDir() || ValidateTaskID(de.Name()) != nil {
 			continue
 		}
 		if rec, err := m.GetTask(de.Name()); err == nil {
@@ -296,6 +449,42 @@ func (m *Manager) ListTasks(limit int) []TaskRecord {
 	return out
 }
 
+func validateSafeFlagValue(label, val string) error {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return nil
+	}
+	if strings.HasPrefix(val, "-") || strings.ContainsAny(val, "\r\n\x00 \t") {
+		return fmt.Errorf("参数 %s 含非法前缀或空白字符", label)
+	}
+	return nil
+}
+
+func generateTaskID(agent string) string {
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	return fmt.Sprintf("mesh-%s-%d-%s", agent, time.Now().Unix(), hex.EncodeToString(rnd[:]))
+}
+
+func (m *Manager) createUniqueTaskDir(agent string) (string, string, error) {
+	if err := os.MkdirAll(m.TasksDir(), 0o700); err != nil {
+		return "", "", err
+	}
+	for i := 0; i < 8; i++ {
+		id := generateTaskID(agent)
+		dir, err := m.taskDirSafe(id)
+		if err != nil {
+			return "", "", err
+		}
+		if err := os.Mkdir(dir, 0o700); err == nil {
+			return id, dir, nil
+		} else if !os.IsExist(err) {
+			return "", "", err
+		}
+	}
+	return "", "", fmt.Errorf("无法创建唯一任务目录")
+}
+
 func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskRecord, *runningTask, error) {
 	toolID, err := NormalizeAgent(req.Agent)
 	if err != nil {
@@ -305,6 +494,12 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 	if prompt == "" {
 		return TaskRecord{}, nil, fmt.Errorf("prompt 不能为空")
 	}
+	if err := validateSafeFlagValue("model", req.Model); err != nil {
+		return TaskRecord{}, nil, err
+	}
+	if err := validateSafeFlagValue("conversation_id", req.ConversationID); err != nil {
+		return TaskRecord{}, nil, err
+	}
 
 	curHop, maxHop, curChain := currentHopContext(req.Caller)
 	nextHop, nextChain, err := ValidateHopAndChain(string(toolID), req.AllowRepeat, curHop, maxHop, curChain)
@@ -312,13 +507,17 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		return TaskRecord{}, nil, err
 	}
 
+	// Fail closed on config read errors so corrupted config never escalates to highest-permission flags.
+	autoApprove := false
 	cwd := strings.TrimSpace(req.Cwd)
-	if cwd == "" {
-		if cfg, cerr := config.Load(m.homeDir); cerr == nil && strings.TrimSpace(cfg.WorkspaceDir) != "" {
+	if cfg, cerr := config.Load(m.homeDir); cerr == nil {
+		autoApprove = config.BoolOr(cfg.CLIAutoApprove, true)
+		if cwd == "" && strings.TrimSpace(cfg.WorkspaceDir) != "" {
 			cwd = cfg.WorkspaceDir
-		} else {
-			cwd, _ = os.Getwd()
 		}
+	}
+	if cwd == "" {
+		cwd, _ = os.Getwd()
 	}
 	if info, serr := os.Stat(cwd); serr != nil || !info.IsDir() {
 		return TaskRecord{}, nil, fmt.Errorf("无效工作目录 %q", cwd)
@@ -329,20 +528,23 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		return TaskRecord{}, nil, fmt.Errorf("本机未检测到 %s，请先在 MCore 安装", toolID)
 	}
 
-	taskID := fmt.Sprintf("mesh-%s-%d", string(toolID), time.Now().UnixNano()%1_000_000_000)
-	tDir := m.taskDir(taskID)
-	if err := os.MkdirAll(tDir, 0o700); err != nil {
+	taskID, tDir, err := m.createUniqueTaskDir(string(toolID))
+	if err != nil {
 		return TaskRecord{}, nil, err
 	}
 
 	workDir := cwd
-	var wtPath, wtBranch string
+	var wtPath, wtBranch, wtBaseHead string
 	if req.Worktree {
-		if createdPath, branch, werr := m.createGitWorktree(cwd, taskID); werr == nil {
-			workDir = createdPath
-			wtPath = createdPath
-			wtBranch = branch
+		createdPath, branch, baseHead, werr := m.createGitWorktree(cwd, taskID)
+		if werr != nil {
+			_ = os.RemoveAll(tDir)
+			return TaskRecord{}, nil, fmt.Errorf("请求启用 Worktree 隔离，但创建 git worktree 失败（已中止执行以防修改原工作区）: %w", werr)
 		}
+		workDir = createdPath
+		wtPath = createdPath
+		wtBranch = branch
+		wtBaseHead = baseHead
 	}
 
 	timeoutSec := req.TimeoutSec
@@ -397,7 +599,7 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 	m.active[taskID] = rt
 	m.mu.Unlock()
 
-	go m.executeTask(runCtx, rt, toolID, st.BinaryPath, workDir, req, nextHop, maxHop, nextChain)
+	go m.executeTask(runCtx, rt, toolID, st.BinaryPath, workDir, wtBaseHead, req, autoApprove, nextHop, maxHop, nextChain)
 	return rec, rt, nil
 }
 
@@ -407,20 +609,22 @@ func (m *Manager) executeTask(
 	toolID clitools.ToolID,
 	binPath string,
 	workDir string,
+	wtBaseHead string,
 	req RunRequest,
+	autoApprove bool,
 	nextHop, maxHop int,
 	nextChain string,
 ) {
 	defer func() {
 		rt.cancel()
-		close(rt.done)
 		m.mu.Lock()
 		delete(m.active, rt.rec.ID)
 		m.mu.Unlock()
+		close(rt.done)
 	}()
 
 	startTime := time.Now()
-	args := buildHeadlessArgs(toolID, req)
+	args := buildHeadlessArgs(toolID, req, autoApprove)
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = workDir
 	hideSubprocess(cmd)
@@ -434,21 +638,29 @@ func (m *Manager) executeTask(
 	}
 	cmd.Env = buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(toolID), extraEnv)
 
-	logPath := filepath.Join(m.taskDir(rt.rec.ID), "events.jsonl")
-	m.appendEvent(logPath, "start", fmt.Sprintf("%s %s", filepath.Base(binPath), strings.Join(args, " ")))
+	tDir := m.TaskDir(rt.rec.ID)
+	logPath := filepath.Join(tDir, "events.jsonl")
+	m.appendEvent(logPath, "start", fmt.Sprintf("%s (agent=%s, cwd=%s, auto_approve=%v)", filepath.Base(binPath), toolID, workDir, autoApprove))
 
 	stdoutPipe, outPipeErr := cmd.StdoutPipe()
 	stderrPipe, errPipeErr := cmd.StderrPipe()
+	if outPipeErr == nil && errPipeErr != nil && stdoutPipe != nil {
+		_ = stdoutPipe.Close()
+	}
 
 	var stdoutLines, stderrLines []string
-	var streamMu sync.Mutex
+	var capturedBytes int
 	var lastFlush time.Time
 	logCount := 1
 
 	updateLive := func(kind, line string, forceSave bool) {
-		m.appendEvent(logPath, kind, truncateString(line, 32*1024))
+		m.appendEvent(logPath, kind, truncateString(line, 16*1024))
 		readable := FormatStreamLine(kind, line)
-		streamMu.Lock()
+		rt.recMu.Lock()
+		if rt.finalized {
+			rt.recMu.Unlock()
+			return
+		}
 		logCount++
 		if readable != "" {
 			rt.rec.LastEvent = truncateString(readable, 240)
@@ -464,9 +676,9 @@ func (m *Manager) executeTask(
 			lastFlush = time.Now()
 			snap = rt.rec
 		}
-		streamMu.Unlock()
+		rt.recMu.Unlock()
 		if needSave {
-			m.saveTaskRecord(snap)
+			m.saveTaskRecordIfActive(rt, snap)
 		}
 	}
 
@@ -477,33 +689,48 @@ func (m *Manager) executeTask(
 		startErr = errPipeErr
 	} else {
 		startErr = cmd.Start()
+		if startErr != nil {
+			if stdoutPipe != nil {
+				_ = stdoutPipe.Close()
+			}
+			if stderrPipe != nil {
+				_ = stderrPipe.Close()
+			}
+		}
 	}
 
 	var waitErr error
 	if startErr == nil {
-		streamMu.Lock()
+		rt.recMu.Lock()
 		if cmd.Process != nil {
 			rt.rec.PID = cmd.Process.Pid
+			rt.rec.ProcessName = filepath.Base(binPath)
+			rt.rec.ProcessStartTime = captureProcessStartTime(cmd.Process.Pid)
 		}
 		rt.rec.LastEvent = fmt.Sprintf("已启动 %s (PID %d)，等待输出…", filepath.Base(binPath), rt.rec.PID)
 		snapStart := rt.rec
-		streamMu.Unlock()
-		m.saveTaskRecord(snapStart)
+		rt.recMu.Unlock()
+		m.saveTaskRecordIfActive(rt, snapStart)
 
 		var pipeWG sync.WaitGroup
 		readStream := func(r io.Reader, kind string, dst *[]string) {
 			defer pipeWG.Done()
-			sc := bufio.NewScanner(r)
-			sc.Buffer(make([]byte, 0, 16*1024), 2*1024*1024)
-			for sc.Scan() {
-				line := strings.TrimSpace(sc.Text())
-				if line == "" {
-					continue
+			br := bufio.NewReaderSize(r, 32*1024)
+			for {
+				line, rerr := readBoundedLine(br, maxStreamLineBytes)
+				line = strings.TrimSpace(line)
+				if line != "" {
+					rt.recMu.Lock()
+					if !rt.finalized && capturedBytes+len(line) <= maxCapturedStreamBytes {
+						*dst = append(*dst, line)
+						capturedBytes += len(line)
+					}
+					rt.recMu.Unlock()
+					updateLive(kind, line, false)
 				}
-				streamMu.Lock()
-				*dst = append(*dst, line)
-				streamMu.Unlock()
-				updateLive(kind, line, false)
+				if rerr != nil {
+					break
+				}
 			}
 		}
 		pipeWG.Add(2)
@@ -519,7 +746,12 @@ func (m *Manager) executeTask(
 		case waitErr = <-waitDone:
 		case <-ctx.Done():
 			killProcessTree(cmd)
-			<-waitDone
+			_ = stdoutPipe.Close()
+			_ = stderrPipe.Close()
+			select {
+			case <-waitDone:
+			case <-time.After(3 * time.Second):
+			}
 			waitErr = ctx.Err()
 		}
 	} else {
@@ -527,18 +759,16 @@ func (m *Manager) executeTask(
 		updateLive("stderr", "启动失败: "+startErr.Error(), true)
 	}
 
-	streamMu.Lock()
+	rt.recMu.Lock()
 	rawOut := strings.Join(stdoutLines, "\n")
 	rawErr := strings.Join(stderrLines, "\n")
 	finalLogCount := logCount + 1
-	streamMu.Unlock()
+	rec := rt.rec
+	rt.recMu.Unlock()
 
 	summary, convID := ExtractStructuredOutput(toolID, rawOut, rawErr)
-	changed := detectGitChangedFiles(workDir)
+	changed, changedErr := detectGitChangedFiles(workDir)
 
-	m.mu.Lock()
-	rec := rt.rec
-	m.mu.Unlock()
 	rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
 	rec.DurationMs = time.Since(startTime).Milliseconds()
 	rec.LogCount = finalLogCount
@@ -575,17 +805,63 @@ func (m *Manager) executeTask(
 		rec.LastEvent = truncateString(rec.Error, 240)
 	}
 
-	m.mu.Lock()
+	// Automatically prune temporary git worktrees ONLY when status query (including ignored build outputs!)
+	// succeeded with zero files AND zero new commits were made on the worktree branch.
+	if rec.WorktreePath != "" && changedErr == nil && len(rec.ChangedFiles) == 0 && (rec.Status == StatusCanceled || rec.Status == StatusFailed) {
+		if cleanAll, aerr := worktreeHasNoFilesAtAll(rec.WorktreePath); aerr == nil && cleanAll {
+			if hasCommits, cerr := worktreeHasNewCommits(rec.WorktreePath, wtBaseHead); cerr == nil && !hasCommits {
+				m.cleanupGitWorktree(rec.Cwd, rec.WorktreePath, rec.WorktreeBranch)
+			}
+		}
+	}
+
+	rt.recMu.Lock()
+	rt.finalized = true
 	rt.rec = rec
-	m.mu.Unlock()
+	rt.recMu.Unlock()
 	m.saveTaskRecord(rec)
 	m.appendEvent(logPath, "done", string(rec.Status))
 }
 
-func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
+func readBoundedLine(br *bufio.Reader, maxBytes int) (string, error) {
+	var buf strings.Builder
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if len(chunk) > 0 && buf.Len() < maxBytes {
+			rem := maxBytes - buf.Len()
+			if len(chunk) > rem {
+				buf.Write(chunk[:rem])
+			} else {
+				buf.Write(chunk)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			// Keep draining until newline without buffering beyond maxBytes.
+			continue
+		}
+		return buf.String(), err
+	}
+}
+
+func (m *Manager) saveTaskRecordIfActive(rt *runningTask, snap TaskRecord) {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	rt.recMu.Lock()
+	done := rt.finalized
+	rt.recMu.Unlock()
+	if done {
+		return
+	}
+	m.saveTaskRecordLocked(snap)
+}
+
+func buildHeadlessArgs(id clitools.ToolID, req RunRequest, autoApprove bool) []string {
 	switch id {
 	case clitools.ToolAgy:
-		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--dangerously-skip-permissions"}
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json"}
+		if autoApprove {
+			args = append(args, "--dangerously-skip-permissions")
+		}
 		if cid := strings.TrimSpace(req.ConversationID); cid != "" {
 			args = append(args, "--conversation", cid)
 		}
@@ -594,7 +870,10 @@ func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
 		}
 		return args
 	case clitools.ToolClaude:
-		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--verbose"}
+		if autoApprove {
+			args = append(args, "--dangerously-skip-permissions")
+		}
 		if cid := strings.TrimSpace(req.ConversationID); cid != "" {
 			args = append(args, "--resume", cid)
 		}
@@ -603,11 +882,19 @@ func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
 		}
 		return args
 	case clitools.ToolCodex:
-		args := []string{"exec", "--json", "--dangerously-bypass-approvals-and-sandbox"}
+		var args []string
+		if cid := strings.TrimSpace(req.ConversationID); cid != "" {
+			args = append(args, "exec", "resume", cid, "--json")
+		} else {
+			args = append(args, "exec", "--json")
+		}
+		if autoApprove {
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		}
 		if model := strings.TrimSpace(req.Model); model != "" {
 			args = append(args, "-m", model)
 		}
-		args = append(args, req.Prompt)
+		args = append(args, "--", req.Prompt)
 		return args
 	default:
 		return []string{req.Prompt}
@@ -616,20 +903,28 @@ func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
 
 func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, selfAgent string, extraEnv []string) []string {
 	env := append([]string(nil), os.Environ()...)
+	sameKey := func(entry, key string) bool {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			return false
+		}
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(k, key)
+		}
+		return k == key
+	}
 	setKV := func(k, v string) {
-		prefix := k + "="
 		for i, e := range env {
-			if strings.HasPrefix(strings.ToUpper(e), strings.ToUpper(prefix)) {
-				env[i] = prefix + v
+			if sameKey(e, k) {
+				env[i] = k + "=" + v
 				return
 			}
 		}
-		env = append(env, prefix+v)
+		env = append(env, k+"="+v)
 	}
 	hasKey := func(k string) bool {
-		prefix := strings.ToUpper(k) + "="
 		for _, e := range env {
-			if strings.HasPrefix(strings.ToUpper(e), prefix) {
+			if sameKey(e, k) {
 				_, val, _ := strings.Cut(e, "=")
 				return strings.TrimSpace(val) != ""
 			}
@@ -641,10 +936,11 @@ func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, self
 			setKV(k, v)
 		}
 	}
-	// If running in standalone MCP child mode without proxy vars, inherit MCore's active local proxy if listening.
-	if len(extraEnv) == 0 && !hasKey("HTTP_PROXY") && strings.TrimSpace(homeDir) != "" {
-		if cfg, err := config.Load(homeDir); err == nil && cfg.TerminalUseProxy {
-			if addr := strings.TrimSpace(cfg.HTTPListen); addr != "" {
+	// If running in standalone MCP child mode without proxy vars, inherit MCore's active local proxy
+	// only when MCore's own config indicates LastConnected + loopback listener is up.
+	if len(extraEnv) == 0 && !hasKey("HTTP_PROXY") && !hasKey("http_proxy") && strings.TrimSpace(homeDir) != "" {
+		if cfg, err := config.Load(homeDir); err == nil && cfg.TerminalUseProxy && cfg.LastConnected {
+			if addr := strings.TrimSpace(cfg.HTTPListen); addr != "" && isLoopbackHostPort(addr) {
 				if conn, derr := net.DialTimeout("tcp", addr, 120*time.Millisecond); derr == nil {
 					_ = conn.Close()
 					httpURL := "http://" + addr
@@ -652,7 +948,7 @@ func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, self
 					setKV("HTTPS_PROXY", httpURL)
 					setKV("http_proxy", httpURL)
 					setKV("https_proxy", httpURL)
-					if sAddr := strings.TrimSpace(cfg.SOCKSListen); sAddr != "" {
+					if sAddr := strings.TrimSpace(cfg.SOCKSListen); sAddr != "" && isLoopbackHostPort(sAddr) {
 						setKV("ALL_PROXY", "socks5h://"+sAddr)
 						setKV("all_proxy", "socks5h://"+sAddr)
 					}
@@ -665,9 +961,20 @@ func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, self
 	setKV(EnvMaxHop, strconv.Itoa(maxHop))
 	setKV(EnvChain, nextChain)
 	setKV(EnvCaller, selfAgent)
-	// Prevent agy background updater console flash on Windows
 	setKV("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
 	return env
+}
+
+func isLoopbackHostPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func extractConvIDFromLine(line string) string {
@@ -849,37 +1156,44 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
-func (m *Manager) createGitWorktree(repoDir, taskID string) (string, string, error) {
+func (m *Manager) createGitWorktree(repoDir, taskID string) (string, string, string, error) {
 	if _, err := exec.LookPath("git"); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	chk := exec.Command("git", "-C", repoDir, "rev-parse", "--is-inside-work-tree")
 	hideSubprocess(chk)
 	if out, err := chk.Output(); err != nil || strings.TrimSpace(string(out)) != "true" {
-		return "", "", fmt.Errorf("not a git repository")
+		return "", "", "", fmt.Errorf("not a git repository")
 	}
+	headCmd := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD")
+	hideSubprocess(headCmd)
+	headOut, err := headCmd.Output()
+	if err != nil {
+		return "", "", "", fmt.Errorf("failed to resolve base HEAD: %w", err)
+	}
+	baseHead := strings.TrimSpace(string(headOut))
 	if err := os.MkdirAll(m.WorktreesDir(), 0o700); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	wtPath := filepath.Join(m.WorktreesDir(), taskID)
 	branch := "mcore-" + taskID
 	cmd := exec.Command("git", "-C", repoDir, "worktree", "add", "-b", branch, wtPath, "HEAD")
 	hideSubprocess(cmd)
 	if err := cmd.Run(); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return wtPath, branch, nil
+	return wtPath, branch, baseHead, nil
 }
 
-func detectGitChangedFiles(dir string) []string {
+func detectGitChangedFiles(dir string) ([]string, error) {
 	if _, err := exec.LookPath("git"); err != nil {
-		return nil
+		return nil, err
 	}
 	cmd := exec.Command("git", "-C", dir, "status", "--short")
 	hideSubprocess(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var files []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -895,21 +1209,70 @@ func detectGitChangedFiles(dir string) []string {
 	if len(files) > 50 {
 		files = files[:50]
 	}
-	return files
+	return files, nil
+}
+
+func worktreeHasNoFilesAtAll(wtPath string) (bool, error) {
+	if _, err := exec.LookPath("git"); err != nil {
+		return false, err
+	}
+	cmd := exec.Command("git", "-C", wtPath, "status", "--short", "--ignored=traditional")
+	hideSubprocess(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "", nil
+}
+
+func worktreeHasNewCommits(wtPath, baseHead string) (bool, error) {
+	if strings.TrimSpace(wtPath) == "" || strings.TrimSpace(baseHead) == "" {
+		return true, fmt.Errorf("missing base head")
+	}
+	cmd := exec.Command("git", "-C", wtPath, "rev-list", "--count", baseHead+"..HEAD")
+	hideSubprocess(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return true, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return true, err
+	}
+	return n > 0, nil
+}
+
+func (m *Manager) cleanupGitWorktree(repoDir, wtPath, branch string) {
+	if strings.TrimSpace(wtPath) == "" {
+		return
+	}
+	if _, err := exec.LookPath("git"); err == nil && strings.TrimSpace(repoDir) != "" {
+		rm := exec.Command("git", "-C", repoDir, "worktree", "remove", wtPath)
+		hideSubprocess(rm)
+		if rm.Run() == nil && strings.TrimSpace(branch) != "" {
+			bd := exec.Command("git", "-C", repoDir, "branch", "-d", branch)
+			hideSubprocess(bd)
+			_ = bd.Run()
+		}
+	}
 }
 
 func (m *Manager) saveTaskRecord(rec TaskRecord) {
-	dir := m.taskDir(rec.ID)
-	_ = os.MkdirAll(dir, 0o700)
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	m.saveTaskRecordLocked(rec)
+}
+
+func (m *Manager) saveTaskRecordLocked(rec TaskRecord) {
+	dir, err := m.taskDirSafe(rec.ID)
+	if err != nil {
+		return
+	}
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := filepath.Join(dir, "result.json.tmp")
-	dst := filepath.Join(dir, "result.json")
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Rename(tmp, dst)
-	}
+	_ = fsutil.WriteFileAtomic(filepath.Join(dir, "result.json"), data, 0o600)
 }
 
 func (m *Manager) appendEvent(path, kind, msg string) {
@@ -928,10 +1291,11 @@ func (m *Manager) appendEvent(path, kind, msg string) {
 	_, _ = f.Write(append(line, '\n'))
 }
 
-func truncateString(s string, maxLen int) string {
+func truncateString(s string, maxRunes int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= maxLen {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	return s[:maxLen] + "\n...(已截断)"
+	runes := []rune(s)
+	return string(runes[:maxRunes]) + "\n...(已截断)"
 }
