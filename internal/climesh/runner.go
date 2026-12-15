@@ -2,10 +2,11 @@ package climesh
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,14 +26,24 @@ type Manager struct {
 	homeDir  string
 	userHome string
 
-	mu     sync.Mutex
-	active map[string]*runningTask
+	mu         sync.Mutex
+	logMu      sync.Mutex
+	active     map[string]*runningTask
+	extraEnvFn func() []string
 }
 
 type runningTask struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	rec    TaskRecord
+}
+
+// SetExtraEnvFunc registers a provider of extra environment variables (e.g. active MCore proxy env)
+// injected into delegated CLI subprocesses.
+func (m *Manager) SetExtraEnvFunc(fn func() []string) {
+	m.mu.Lock()
+	m.extraEnvFn = fn
+	m.mu.Unlock()
 }
 
 // NewManager creates a CLI Mesh manager anchored at homeDir.
@@ -62,6 +73,41 @@ func (m *Manager) WorktreesDir() string {
 
 func (m *Manager) taskDir(id string) string {
 	return filepath.Join(m.TasksDir(), id)
+}
+
+// TaskDir returns the durable directory (<homeDir>/mesh/tasks/<id>) for a task ID.
+func (m *Manager) TaskDir(id string) string {
+	return m.taskDir(strings.TrimSpace(id))
+}
+
+// ReadEvents reads structured log events from <taskDir>/events.jsonl (returns up to the newest limit entries).
+func (m *Manager) ReadEvents(id string, limit int) []LogEvent {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(m.taskDir(id), "events.jsonl"))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var all []LogEvent
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	sc.Buffer(make([]byte, 0, 16*1024), 2*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ev LogEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		all = append(all, ev)
+	}
+	if limit > 0 && len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	return all
 }
 
 // NormalizeAgent canonicalizes an agent identifier ("agy" | "claude" | "codex").
@@ -152,15 +198,28 @@ func (m *Manager) DispatchAsync(req RunRequest) (TaskRecord, error) {
 	return rec, err
 }
 
-// Cancel terminates a running async task.
+// Cancel terminates a running task (both in-process and cross-process via recorded PID).
 func (m *Manager) Cancel(id string) bool {
+	id = strings.TrimSpace(id)
 	m.mu.Lock()
-	rt, ok := m.active[strings.TrimSpace(id)]
+	rt, ok := m.active[id]
 	m.mu.Unlock()
-	if !ok || rt == nil {
+	if ok && rt != nil {
+		rt.cancel()
+		return true
+	}
+	// Cross-process cancel: when task was spawned by an external headless MCP child process.
+	rec, err := m.GetTask(id)
+	if err != nil || rec.Status != StatusRunning || rec.PID <= 0 {
 		return false
 	}
-	rt.cancel()
+	killPIDTree(rec.PID)
+	rec.Status = StatusCanceled
+	rec.Error = "任务已手动中止"
+	rec.ExitCode = -1
+	rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
+	m.saveTaskRecord(rec)
+	m.appendEvent(filepath.Join(m.taskDir(id), "events.jsonl"), "done", string(StatusCanceled))
 	return true
 }
 
@@ -366,21 +425,96 @@ func (m *Manager) executeTask(
 	cmd.Dir = workDir
 	hideSubprocess(cmd)
 
-	env := buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(toolID))
-	cmd.Env = env
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	m.mu.Lock()
+	extraFn := m.extraEnvFn
+	m.mu.Unlock()
+	var extraEnv []string
+	if extraFn != nil {
+		extraEnv = extraFn()
+	}
+	cmd.Env = buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(toolID), extraEnv)
 
 	logPath := filepath.Join(m.taskDir(rt.rec.ID), "events.jsonl")
 	m.appendEvent(logPath, "start", fmt.Sprintf("%s %s", filepath.Base(binPath), strings.Join(args, " ")))
 
-	err := cmd.Start()
+	stdoutPipe, outPipeErr := cmd.StdoutPipe()
+	stderrPipe, errPipeErr := cmd.StderrPipe()
+
+	var stdoutLines, stderrLines []string
+	var streamMu sync.Mutex
+	var lastFlush time.Time
+	logCount := 1
+
+	updateLive := func(kind, line string, forceSave bool) {
+		m.appendEvent(logPath, kind, truncateString(line, 32*1024))
+		readable := FormatStreamLine(kind, line)
+		streamMu.Lock()
+		logCount++
+		if readable != "" {
+			rt.rec.LastEvent = truncateString(readable, 240)
+		}
+		if cid := extractConvIDFromLine(line); cid != "" {
+			rt.rec.ConversationID = cid
+		}
+		rt.rec.LogCount = logCount
+		rt.rec.DurationMs = time.Since(startTime).Milliseconds()
+		needSave := forceSave || time.Since(lastFlush) >= 400*time.Millisecond
+		var snap TaskRecord
+		if needSave {
+			lastFlush = time.Now()
+			snap = rt.rec
+		}
+		streamMu.Unlock()
+		if needSave {
+			m.saveTaskRecord(snap)
+		}
+	}
+
+	var startErr error
+	if outPipeErr != nil {
+		startErr = outPipeErr
+	} else if errPipeErr != nil {
+		startErr = errPipeErr
+	} else {
+		startErr = cmd.Start()
+	}
+
 	var waitErr error
-	if err == nil {
+	if startErr == nil {
+		streamMu.Lock()
+		if cmd.Process != nil {
+			rt.rec.PID = cmd.Process.Pid
+		}
+		rt.rec.LastEvent = fmt.Sprintf("已启动 %s (PID %d)，等待输出…", filepath.Base(binPath), rt.rec.PID)
+		snapStart := rt.rec
+		streamMu.Unlock()
+		m.saveTaskRecord(snapStart)
+
+		var pipeWG sync.WaitGroup
+		readStream := func(r io.Reader, kind string, dst *[]string) {
+			defer pipeWG.Done()
+			sc := bufio.NewScanner(r)
+			sc.Buffer(make([]byte, 0, 16*1024), 2*1024*1024)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
+				}
+				streamMu.Lock()
+				*dst = append(*dst, line)
+				streamMu.Unlock()
+				updateLive(kind, line, false)
+			}
+		}
+		pipeWG.Add(2)
+		go readStream(stdoutPipe, "stdout", &stdoutLines)
+		go readStream(stderrPipe, "stderr", &stderrLines)
+
 		waitDone := make(chan error, 1)
-		go func() { waitDone <- cmd.Wait() }()
+		go func() {
+			pipeWG.Wait()
+			waitDone <- cmd.Wait()
+		}()
 		select {
 		case waitErr = <-waitDone:
 		case <-ctx.Done():
@@ -389,24 +523,25 @@ func (m *Manager) executeTask(
 			waitErr = ctx.Err()
 		}
 	} else {
-		waitErr = err
+		waitErr = startErr
+		updateLive("stderr", "启动失败: "+startErr.Error(), true)
 	}
 
-	rawOut := stdoutBuf.String()
-	rawErr := stderrBuf.String()
-	if rawOut != "" {
-		m.appendEvent(logPath, "stdout", truncateString(rawOut, 32*1024))
-	}
-	if rawErr != "" {
-		m.appendEvent(logPath, "stderr", truncateString(rawErr, 8*1024))
-	}
+	streamMu.Lock()
+	rawOut := strings.Join(stdoutLines, "\n")
+	rawErr := strings.Join(stderrLines, "\n")
+	finalLogCount := logCount + 1
+	streamMu.Unlock()
 
 	summary, convID := ExtractStructuredOutput(toolID, rawOut, rawErr)
 	changed := detectGitChangedFiles(workDir)
 
+	m.mu.Lock()
 	rec := rt.rec
+	m.mu.Unlock()
 	rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
 	rec.DurationMs = time.Since(startTime).Milliseconds()
+	rec.LogCount = finalLogCount
 	rec.Summary = truncateString(summary, 6000)
 	if convID != "" {
 		rec.ConversationID = convID
@@ -434,6 +569,11 @@ func (m *Manager) executeTask(
 		rec.Status = StatusCompleted
 		rec.ExitCode = 0
 	}
+	if rec.Summary != "" {
+		rec.LastEvent = truncateString(strings.ReplaceAll(rec.Summary, "\n", " "), 240)
+	} else if rec.Error != "" {
+		rec.LastEvent = truncateString(rec.Error, 240)
+	}
 
 	m.mu.Lock()
 	rt.rec = rec
@@ -445,7 +585,7 @@ func (m *Manager) executeTask(
 func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
 	switch id {
 	case clitools.ToolAgy:
-		args := []string{"-p", req.Prompt, "--output-format", "json", "--dangerously-skip-permissions"}
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--dangerously-skip-permissions"}
 		if cid := strings.TrimSpace(req.ConversationID); cid != "" {
 			args = append(args, "--conversation", cid)
 		}
@@ -454,7 +594,7 @@ func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
 		}
 		return args
 	case clitools.ToolClaude:
-		args := []string{"-p", req.Prompt, "--output-format", "json", "--dangerously-skip-permissions"}
+		args := []string{"-p", req.Prompt, "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
 		if cid := strings.TrimSpace(req.ConversationID); cid != "" {
 			args = append(args, "--resume", cid)
 		}
@@ -474,7 +614,7 @@ func buildHeadlessArgs(id clitools.ToolID, req RunRequest) []string {
 	}
 }
 
-func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, selfAgent string) []string {
+func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, selfAgent string, extraEnv []string) []string {
 	env := append([]string(nil), os.Environ()...)
 	setKV := func(k, v string) {
 		prefix := k + "="
@@ -486,14 +626,140 @@ func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, self
 		}
 		env = append(env, prefix+v)
 	}
+	hasKey := func(k string) bool {
+		prefix := strings.ToUpper(k) + "="
+		for _, e := range env {
+			if strings.HasPrefix(strings.ToUpper(e), prefix) {
+				_, val, _ := strings.Cut(e, "=")
+				return strings.TrimSpace(val) != ""
+			}
+		}
+		return false
+	}
+	for _, kv := range extraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(k) != "" {
+			setKV(k, v)
+		}
+	}
+	// If running in standalone MCP child mode without proxy vars, inherit MCore's active local proxy if listening.
+	if len(extraEnv) == 0 && !hasKey("HTTP_PROXY") && strings.TrimSpace(homeDir) != "" {
+		if cfg, err := config.Load(homeDir); err == nil && cfg.TerminalUseProxy {
+			if addr := strings.TrimSpace(cfg.HTTPListen); addr != "" {
+				if conn, derr := net.DialTimeout("tcp", addr, 120*time.Millisecond); derr == nil {
+					_ = conn.Close()
+					httpURL := "http://" + addr
+					setKV("HTTP_PROXY", httpURL)
+					setKV("HTTPS_PROXY", httpURL)
+					setKV("http_proxy", httpURL)
+					setKV("https_proxy", httpURL)
+					if sAddr := strings.TrimSpace(cfg.SOCKSListen); sAddr != "" {
+						setKV("ALL_PROXY", "socks5h://"+sAddr)
+						setKV("all_proxy", "socks5h://"+sAddr)
+					}
+					setKV("NO_PROXY", "localhost,127.0.0.1,::1")
+				}
+			}
+		}
+	}
 	setKV(EnvHop, strconv.Itoa(nextHop))
 	setKV(EnvMaxHop, strconv.Itoa(maxHop))
 	setKV(EnvChain, nextChain)
 	setKV(EnvCaller, selfAgent)
 	// Prevent agy background updater console flash on Windows
 	setKV("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-	_ = homeDir
 	return env
+}
+
+func extractConvIDFromLine(line string) string {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "{") {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(line), &obj); err != nil {
+		return ""
+	}
+	return firstString(obj, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id")
+}
+
+// FormatStreamLine turns raw stdout/stderr/NDJSON event lines from agy, claude, or codex
+// into concise human-readable progress text for live UI log viewing.
+func FormatStreamLine(kind, msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return ""
+	}
+	if kind != "stdout" || !strings.HasPrefix(msg, "{") {
+		return msg
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(msg), &obj); err != nil {
+		return msg
+	}
+	evType, _ := obj["type"].(string)
+	if errTxt := firstString(obj, "error", "short_error"); errTxt != "" {
+		return "错误: " + errTxt
+	}
+	if txt := firstString(obj, "result", "response", "text", "output"); txt != "" {
+		if evType != "" {
+			return "[" + evType + "] " + txt
+		}
+		return txt
+	}
+	if delta, ok := obj["delta"].(map[string]any); ok {
+		if txt := firstString(delta, "text", "thinking", "partial_json"); txt != "" {
+			return txt
+		}
+	}
+	if item, ok := obj["item"].(map[string]any); ok {
+		if txt := firstString(item, "text", "content", "message", "command"); txt != "" {
+			if itType, _ := item["type"].(string); itType != "" {
+				return "[" + itType + "] " + txt
+			}
+			return txt
+		}
+	}
+	if message, ok := obj["message"].(map[string]any); ok {
+		if extracted := extractMessageContentText(message); extracted != "" {
+			return extracted
+		}
+	}
+	if toolName := firstString(obj, "tool_name", "tool", "name"); toolName != "" {
+		if evType != "" {
+			return fmt.Sprintf("[%s] 调用工具: %s", evType, toolName)
+		}
+		return "调用工具: " + toolName
+	}
+	if evType != "" {
+		if status, _ := obj["status"].(string); status != "" {
+			return fmt.Sprintf("[%s] %s", evType, status)
+		}
+		return "[" + evType + "]"
+	}
+	return msg
+}
+
+func extractMessageContentText(msg map[string]any) string {
+	if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	arr, ok := msg["content"].([]any)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, el := range arr {
+		m, ok := el.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t := firstString(m, "text", "content"); t != "" {
+			parts = append(parts, t)
+		} else if name := firstString(m, "name"); name != "" {
+			parts = append(parts, "调用工具: "+name)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
 }
 
 // ExtractStructuredOutput parses JSON / NDJSON output from agy, claude, or codex to extract a concise
@@ -505,19 +771,26 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 	}
 
 	// 1. Try single JSON object (agy --output-format json / claude --output-format json)
-	if strings.HasPrefix(out, "{") {
+	if strings.HasPrefix(out, "{") && !strings.Contains(out, "\n") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(out), &obj); err == nil {
 			convID = firstString(obj, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id")
 			summary = firstString(obj, "result", "response", "text", "output", "message", "content")
+			if summary == "" {
+				if errMsg := firstString(obj, "error", "short_error"); errMsg != "" {
+					summary = "错误: " + errMsg
+				}
+			}
 			if summary != "" {
 				return summary, convID
 			}
 		}
 	}
 
-	// 2. Scan NDJSON lines (codex exec --json / stream-json)
+	// 2. Scan NDJSON lines (agy/claude stream-json & codex exec --json)
 	var lastText string
+	var lastErr string
+	var deltaBuf strings.Builder
 	sc := bufio.NewScanner(strings.NewReader(out))
 	sc.Buffer(make([]byte, 0, 16*1024), 2*1024*1024)
 	for sc.Scan() {
@@ -532,8 +805,21 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 		if id := firstString(obj, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id"); id != "" {
 			convID = id
 		}
+		if errMsg := firstString(obj, "error", "short_error"); errMsg != "" {
+			lastErr = errMsg
+		}
 		if txt := firstString(obj, "result", "response", "text", "output"); txt != "" {
 			lastText = txt
+		}
+		if delta, ok := obj["delta"].(map[string]any); ok {
+			if txt := firstString(delta, "text"); txt != "" {
+				deltaBuf.WriteString(txt)
+			}
+		}
+		if message, ok := obj["message"].(map[string]any); ok {
+			if txt := extractMessageContentText(message); txt != "" {
+				lastText = txt
+			}
 		}
 		// Codex exec --json emits {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
 		if item, ok := obj["item"].(map[string]any); ok {
@@ -544,6 +830,12 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 	}
 	if lastText != "" {
 		return lastText, convID
+	}
+	if deltaBuf.Len() > 0 {
+		return strings.TrimSpace(deltaBuf.String()), convID
+	}
+	if lastErr != "" {
+		return "错误: " + lastErr, convID
 	}
 	return out, convID
 }
@@ -621,6 +913,8 @@ func (m *Manager) saveTaskRecord(rec TaskRecord) {
 }
 
 func (m *Manager) appendEvent(path, kind, msg string) {
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return

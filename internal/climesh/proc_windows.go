@@ -21,8 +21,15 @@ func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	tk := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+	killPIDTree(cmd.Process.Pid)
+	_ = cmd.Process.Kill()
+}
+
+func killPIDTree(pid int) {
+	if pid <= 0 {
+		return
+	}
+	tk := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
 	hideSubprocess(tk)
 	_ = tk.Run()
-	_ = cmd.Process.Kill()
 }

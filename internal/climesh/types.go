@@ -48,6 +48,9 @@ type TaskRecord struct {
 	WorktreeBranch string     `json:"worktree_branch,omitempty"`
 	Prompt         string     `json:"prompt"`
 	Status         TaskStatus `json:"status"`
+	PID            int        `json:"pid,omitempty"`
+	LastEvent      string     `json:"last_event,omitempty"`
+	LogCount       int        `json:"log_count,omitempty"`
 	Summary        string     `json:"summary,omitempty"`
 	ConversationID string     `json:"conversation_id,omitempty"`
 	ChangedFiles   []string   `json:"changed_files,omitempty"`
@@ -56,6 +59,13 @@ type TaskRecord struct {
 	StartedAt      string     `json:"started_at"`
 	FinishedAt     string     `json:"finished_at,omitempty"`
 	DurationMs     int64      `json:"duration_ms"`
+}
+
+// LogEvent represents a single structured line recorded in <taskDir>/events.jsonl.
+type LogEvent struct {
+	Timestamp string `json:"ts"`
+	Type      string `json:"type"` // start | stdout | stderr | info | done
+	Message   string `json:"msg"`
 }
 
 // RegistrationStatus reports whether mcore-cli-mesh MCP & shared cli-mesh SKILL.md are registered across the 3 CLIs.

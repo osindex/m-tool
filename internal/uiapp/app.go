@@ -94,13 +94,17 @@ type App struct {
 	notesDragOver  *ui.Signal[bool]
 
 	// Multi-CLI Mesh (MCP Bridge + Shared Skill + Sync/Async Task Orchestration)
-	meshMgr         *climesh.Manager
-	meshReg         *ui.Signal[climesh.RegistrationStatus]
-	meshTasks       *ui.Signal[[]climesh.TaskRecord]
-	showCLIMesh     *ui.Signal[bool]
-	meshTargetAgent *ui.Signal[string]
-	meshPromptDraft *ui.Signal[string]
-	meshUseWorktree *ui.Signal[bool]
+	meshMgr            *climesh.Manager
+	meshReg            *ui.Signal[climesh.RegistrationStatus]
+	meshTasks          *ui.Signal[[]climesh.TaskRecord]
+	meshSelectedTaskID *ui.Signal[string]
+	meshSelectedLogs   *ui.Signal[[]climesh.LogEvent]
+	showCLIMesh        *ui.Signal[bool]
+	meshTargetAgent    *ui.Signal[string]
+	meshPromptDraft    *ui.Signal[string]
+	meshUseWorktree    *ui.Signal[bool]
+	meshPollMu         sync.Mutex
+	meshPollCancel     context.CancelFunc
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
@@ -517,13 +521,15 @@ func New(homeDir string) (*App, error) {
 		notesEditDraft: ui.NewSignal(""),
 		notesDragOver:  ui.NewSignal(false),
 
-		meshMgr:         climesh.NewManager(homeDir, ""),
-		meshReg:         ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
-		meshTasks:       ui.NewSignalFunc([]climesh.TaskRecord(nil), nil),
-		showCLIMesh:     ui.NewSignal(false),
-		meshTargetAgent: ui.NewSignal(string(clitools.ToolAgy)),
-		meshPromptDraft: ui.NewSignal(""),
-		meshUseWorktree: ui.NewSignal(false),
+		meshMgr:            climesh.NewManager(homeDir, ""),
+		meshReg:            ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
+		meshTasks:          ui.NewSignalFunc([]climesh.TaskRecord(nil), nil),
+		meshSelectedTaskID: ui.NewSignal(""),
+		meshSelectedLogs:   ui.NewSignalFunc([]climesh.LogEvent(nil), nil),
+		showCLIMesh:        ui.NewSignal(false),
+		meshTargetAgent:    ui.NewSignal(string(clitools.ToolAgy)),
+		meshPromptDraft:    ui.NewSignal(""),
+		meshUseWorktree:    ui.NewSignal(false),
 		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
 		updateChecking:   ui.NewSignal(false),
 		updateInstalling: ui.NewSignal(false),
@@ -543,6 +549,8 @@ func New(homeDir string) (*App, error) {
 		})
 	})
 
+	a.meshMgr.SetExtraEnvFunc(a.meshExtraEnv)
+
 	a.initChatSessions()
 	a.reloadNotes()
 	a.reloadProxyCatalog()
@@ -552,6 +560,7 @@ func New(homeDir string) (*App, error) {
 	a.refreshDevTools()
 	a.startLanShareEngine()
 	a.startProxyHealthWatchdog()
+	a.startCLIMeshPoller()
 	return a, nil
 }
 
@@ -587,6 +596,7 @@ func (a *App) Close() {
 	a.closeOnce.Do(func() {
 		a.StopChatRun()
 		a.cancelStudioGenerate()
+		a.stopCLIMeshPoller()
 		a.stopProxyHealthWatchdog()
 		a.stopLanShareEngine()
 		if a.proxyMgr != nil {

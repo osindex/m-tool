@@ -40,6 +40,27 @@ func TestExtractStructuredOutput(t *testing.T) {
 	if sum != "单测全部通过" || cid != "th-99" {
 		t.Fatalf("unexpected codex parse: sum=%q cid=%q", sum, cid)
 	}
+	// 3. Error JSON (agy error payload extracts clean error message instead of raw JSON)
+	errJSON := `{"conversation_id":"c-err","status":"ERROR","response":"","error":"model not specified"}`
+	sum, cid = ExtractStructuredOutput(clitools.ToolAgy, errJSON, "")
+	if sum != "错误: model not specified" || cid != "c-err" {
+		t.Fatalf("unexpected agy error parse: sum=%q cid=%q", sum, cid)
+	}
+	// 4. Stream-JSON readable formatting & ReadEvents
+	if got := FormatStreamLine("stdout", `{"type":"item.completed","item":{"type":"agent_message","text":"构建成功"}}`); !strings.Contains(got, "构建成功") {
+		t.Fatalf("unexpected FormatStreamLine: %q", got)
+	}
+	home := t.TempDir()
+	mgr := NewManager(home, home)
+	tDir := mgr.TaskDir("mesh-demo-1")
+	_ = os.MkdirAll(tDir, 0o700)
+	mgr.appendEvent(filepath.Join(tDir, "events.jsonl"), "start", "agy -p test")
+	mgr.appendEvent(filepath.Join(tDir, "events.jsonl"), "stdout", `{"type":"assistant","text":"正在分析代码"}`)
+	mgr.appendEvent(filepath.Join(tDir, "events.jsonl"), "done", "completed")
+	evs := mgr.ReadEvents("mesh-demo-1", 50)
+	if len(evs) != 3 || evs[0].Type != "start" || evs[2].Message != "completed" {
+		t.Fatalf("unexpected ReadEvents: %+v", evs)
+	}
 }
 
 func TestRegisterAndUnregisterAllCLIsPreservesExistingConfig(t *testing.T) {

@@ -1323,13 +1323,17 @@ func (a *App) terminalView() {
 						OnClick(a.InstallAllMissingCLITools)
 				})
 				ui.Button(func() string {
+					running := a.runningCLIMeshCount()
+					if running > 0 {
+						return fmt.Sprintf("🔗 CLI 互调 · %d 执行中", running)
+					}
 					reg := a.meshReg.Get()
 					if reg.FullyRegistered() {
 						return "🔗 CLI 互调 ✓"
 					}
 					return "🔗 CLI 互调"
 				}).
-					Tooltip("多模型 CLI 互调中心：一键注册 MCP + 共享 Skill，让 codex / agy / claude 互相委派子任务").
+					Tooltip("多模型 CLI 互调中心：一键注册 MCP + 共享 Skill，实时查看跨 CLI 执行状态与流式日志").
 					Style(
 						stPillBtn,
 						s.When(func() bool { return a.showCLIMesh.Get() },
@@ -1338,7 +1342,13 @@ func (a *App) terminalView() {
 							s.TextColor(s.Palette.AccentText),
 							s.FontWeight(s.Semibold),
 						),
-						s.When(func() bool { return !a.showCLIMesh.Get() && a.meshReg.Get().FullyRegistered() },
+						s.When(func() bool { return !a.showCLIMesh.Get() && a.runningCLIMeshCount() > 0 },
+							s.Background(s.Palette.Warning),
+							s.BorderColor(s.Palette.Warning),
+							s.TextColor(s.Palette.InverseText),
+							s.FontWeight(s.Semibold),
+						),
+						s.When(func() bool { return !a.showCLIMesh.Get() && a.runningCLIMeshCount() == 0 && a.meshReg.Get().FullyRegistered() },
 							s.BorderColor(s.Palette.Success),
 							s.TextColor(s.Palette.Success),
 						),

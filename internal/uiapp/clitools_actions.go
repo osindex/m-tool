@@ -16,6 +16,7 @@ import (
 func (a *App) SetCLIUserHome(dir string) {
 	a.cliUserHome = dir
 	a.meshMgr = climesh.NewManager(a.HomeDir, dir)
+	a.meshMgr.SetExtraEnvFunc(a.meshExtraEnv)
 	a.refreshCLITools()
 	a.refreshCLIMesh()
 }
