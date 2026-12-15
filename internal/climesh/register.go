@@ -34,18 +34,19 @@ description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-
 - **claude (Claude Code)**：架构设计、复杂根因排查、严谨代码审查与重构。
 - **codex (Codex CLI)**：规格明确后的快速批量改码、补单元测试、自动化验证。
 
-## 工具选用（B+C 融合模式）
+## 工具选用（v2 守护协调器 + 常驻流式池）
 1. **短任务同步直调（10 秒 ~ 3 分钟）**：调用 ` + "`cli_run`" + `
-   - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`conversation_id`" + `（续聊）与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
-   - 返回精简 JSON：` + "`{id, status, summary, conversation_id, changed_files, duration_ms}`" + `。
+   - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`reuse_session: true`" + `（对 agy/claude 自动复用常驻双向 stream-json 进程，零冷启动；对 codex 自动续聊）、` + "`session_key`" + `（逻辑会话桶，如 ` + "`review`" + `）、` + "`conversation_id`" + ` 与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
+   - 返回精简 JSON：` + "`{id, status, execution_path, summary, conversation_id, changed_files, duration_ms}`" + `。
 2. **长任务 / 多 Agent 并行编排（3 ~ 30 分钟）**：
-   - 先用 ` + "`cli_dispatch`" + ` 并发派单（如同时派给 ` + "`agy`" + ` 与 ` + "`claude`" + `，并行写代码时务必传 ` + "`worktree: true`" + ` 避免文件冲突）；
-   - 用 ` + "`cli_status`" + ` 查看实时状态；
-   - 用 ` + "`cli_wait`" + ` 等待结果汇总；失控或超时用 ` + "`cli_cancel`" + ` 终止。
+   - 先用 ` + "`cli_dispatch`" + ` 派单（MCore 协调器自动按「单端限流 + 全局并发上限」排队调度，并行改码请传 ` + "`worktree: true`" + `）；
+   - 用 ` + "`cli_status`" + ` 查看实时状态与协调器常驻池健康度；
+   - 用 ` + "`cli_wait`" + ` 等待结果汇总；失控或超时用 ` + "`cli_cancel`" + ` 秒级中止（走协调器进程内取消，杜绝 PID 误杀）。
 
-## 协作纪律
+## 协作与账号安全纪律
 - 委派 prompt 必须写清：**目标、涉及文件路径、约束条件、期望输出格式**。
 - 严禁 A → B → A 循环互调（底层已强制 ` + "`MCORE_AGENT_HOP <= 2`" + ` 与环路拦截）。
+- 消费级 OAuth 订阅请避免高频无人值守死循环或大并发扇出；连续多轮追问同一个助手时优先传 ` + "`reuse_session: true`" + ` 减少冷启动与重复上下文消耗。
 - 收到子 CLI 返回的 ` + "`summary`" + ` 与 ` + "`changed_files`" + ` 后，由你负责复核并在主对话中向用户交付最终结论。
 `
 }

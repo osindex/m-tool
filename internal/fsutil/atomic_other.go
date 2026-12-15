@@ -45,3 +45,13 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	cleanup = false
 	return nil
 }
+
+// WriteSecretFileAtomic writes secret bytes atomically with strict 0600 permissions.
+func WriteSecretFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return WriteFileAtomic(path, data, 0o600)
+}
+
+// RestrictFileToCurrentUser enforces 0600 owner-only permissions on POSIX systems.
+func RestrictFileToCurrentUser(path string) error {
+	return os.Chmod(path, 0o600)
+}

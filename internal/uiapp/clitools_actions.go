@@ -16,14 +16,21 @@ import (
 func (a *App) SetCLIUserHome(dir string) {
 	mgr := climesh.NewManager(a.HomeDir, dir)
 	mgr.SetExtraEnvFunc(a.meshExtraEnv)
+	mgr.SetOnChange(a.refreshCLIMeshTasksOnly)
 	a.meshStateMu.Lock()
+	oldDaemon := a.meshDaemon
+	a.meshDaemon = nil
 	old := a.meshMgr
 	a.cliUserHome = dir
 	a.meshMgr = mgr
 	a.meshStateMu.Unlock()
+	if oldDaemon != nil {
+		oldDaemon.Close()
+	}
 	if old != nil {
 		old.Close()
 	}
+	a.startCLIMeshDaemon()
 	a.refreshCLITools()
 	a.refreshCLIMesh()
 }

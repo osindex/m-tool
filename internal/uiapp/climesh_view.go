@@ -30,10 +30,68 @@ func (a *App) getMeshState() (home string, mgr *climesh.Manager) {
 	return home, mgr
 }
 
+func (a *App) startCLIMeshDaemon() {
+	_, mgr := a.getMeshState()
+	if mgr == nil {
+		return
+	}
+	d, err := climesh.StartCoordinatorDaemon(mgr)
+	if err != nil {
+		return
+	}
+	a.meshStateMu.Lock()
+	old := a.meshDaemon
+	a.meshDaemon = d
+	a.meshStateMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	h := d.Health()
+	a.post(func() { a.meshHealth.Set(h) })
+}
+
+func (a *App) currentMeshHealth() climesh.DaemonHealth {
+	a.meshStateMu.Lock()
+	d := a.meshDaemon
+	mgr := a.meshMgr
+	a.meshStateMu.Unlock()
+	if d != nil {
+		return d.Health()
+	}
+	if mgr != nil {
+		return mgr.PoolHealth()
+	}
+	return climesh.DaemonHealth{Limiter: climesh.DefaultLimiterConfig()}
+}
+
+func (a *App) setCLIMeshLimiterPreset(maxConcurrent, maxPerAgent, minIntervalMs int, label string) {
+	_, mgr := a.getMeshState()
+	if mgr == nil {
+		return
+	}
+	mgr.SetLimiterConfig(climesh.LimiterConfig{
+		MaxConcurrent:         maxConcurrent,
+		MaxPerAgent:           maxPerAgent,
+		MinDispatchIntervalMs: minIntervalMs,
+	})
+	a.meshHealth.Set(a.currentMeshHealth())
+	a.toast("CLI 互调限流已切换为: " + label)
+}
+
+func (a *App) resetCLIMeshWarmPool() {
+	_, mgr := a.getMeshState()
+	if mgr == nil {
+		return
+	}
+	closed := mgr.ResetWarmPool()
+	a.meshHealth.Set(a.currentMeshHealth())
+	a.toast(fmt.Sprintf("已重置常驻流式池（回收 %d 个常驻进程，清空会话缓存）", closed))
+}
+
 func (a *App) runningCLIMeshCount() int {
 	n := 0
 	for _, t := range a.meshTasks.Get() {
-		if t.Status == climesh.StatusRunning {
+		if t.Status == climesh.StatusRunning || t.Status == climesh.StatusQueued {
 			n++
 		}
 	}
@@ -68,17 +126,18 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 		}
 		running := 0
 		for _, t := range tasks {
-			if t.Status == climesh.StatusRunning {
+			if t.Status == climesh.StatusRunning || t.Status == climesh.StatusQueued {
 				running++
 			}
 		}
 		a.meshRunningCount.Store(int32(running))
+		health := a.currentMeshHealth()
 
 		// Auto-select the newest running task if drawer is open and user hasn't picked one yet.
 		activeSel := selID
 		if activeSel == "" && drawerOpen && len(tasks) > 0 {
 			for _, t := range tasks {
-				if t.Status == climesh.StatusRunning {
+				if t.Status == climesh.StatusRunning || t.Status == climesh.StatusQueued {
 					activeSel = t.ID
 					break
 				}
@@ -92,6 +151,7 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 			if includeReg {
 				a.meshReg.Set(reg)
 			}
+			a.meshHealth.Set(health)
 			a.meshTasks.Set(tasks)
 			if activeSel != selID && activeSel != "" && a.meshSelectedTaskID.Peek() == "" {
 				a.meshSelectedID.Store(activeSel)
@@ -222,11 +282,12 @@ func (a *App) dispatchCLIMeshFromUI() {
 		cwd = tab.Dir.Peek()
 	}
 	rec, err := mgr.DispatchAsync(climesh.RunRequest{
-		Agent:    agent,
-		Caller:   "mcore-ui",
-		Prompt:   prompt,
-		Cwd:      cwd,
-		Worktree: a.meshUseWorktree.Peek(),
+		Agent:        agent,
+		Caller:       "mcore-ui",
+		Prompt:       prompt,
+		Cwd:          cwd,
+		Worktree:     a.meshUseWorktree.Peek(),
+		ReuseSession: a.meshReuseSession.Peek(),
 	})
 	if err != nil {
 		a.toast("派单失败: " + err.Error())
@@ -306,10 +367,33 @@ func (a *App) cliMeshDrawer() {
 						}
 						return stBadgeWarning
 					}))
+					ui.Badge(func() string {
+						h := a.meshHealth.Get()
+						if h.Addr != "" {
+							return fmt.Sprintf("⚡ 协调器 v2 · 常驻 %d", h.WarmWorkers)
+						}
+						return "独立模式"
+					}).Tooltip(func() string {
+						h := a.meshHealth.Get()
+						if h.Addr != "" {
+							return fmt.Sprintf("本地认证守护协调器运行于 %s（PID %d，已缓存 %d 个会话，限流: 单端 %d / 总并发 %d）",
+								h.Addr, h.PID, h.CachedSessions, h.Limiter.MaxPerAgent, h.Limiter.MaxConcurrent)
+						}
+						return "本地独立模式运行"
+					}).Style(s.Dynamic(func() s.Attr {
+						if a.meshHealth.Get().Addr != "" {
+							return stSoftSuccess
+						}
+						return stSoftMuted
+					}))
 					ui.Show(func() bool { return a.runningCLIMeshCount() > 0 }, func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 							ui.Spinner().Style(s.Width(11), s.Height(11))
 							ui.Badge(func() string {
+								h := a.meshHealth.Get()
+								if h.QueuedTasks > 0 {
+									return fmt.Sprintf("执行 %d · 排队 %d", h.RunningTasks, h.QueuedTasks)
+								}
 								return fmt.Sprintf("实时监控 · %d 个执行中", a.runningCLIMeshCount())
 							}).Style(stBadgeAccent)
 						})
@@ -323,13 +407,18 @@ func (a *App) cliMeshDrawer() {
 					ui.Show(func() bool { return a.meshReg.Get().RegisteredMCPCount() > 0 }, func() {
 						ui.Button("卸载互调").Style(stGhostBtn).OnClick(a.UnregisterCLIMesh)
 					})
+					ui.Button("重置常驻池").
+						Tooltip("回收所有空闲常驻 stream-json 工作进程并清空会话复用缓存").
+						Style(stGhostBtn).
+						OnClick(a.resetCLIMeshWarmPool)
 					ui.Button("打开日志目录").
 						Tooltip("打开本地 CLI 互调任务目录 data/mesh/tasks/").
 						Style(stGhostBtn).
 						OnClick(func() {
-							if a.meshMgr != nil {
-								_ = os.MkdirAll(a.meshMgr.TasksDir(), 0o700)
-								_ = mygo.Shell.OpenPath(a.meshMgr.TasksDir())
+							_, mgr := a.getMeshState()
+							if mgr != nil {
+								_ = os.MkdirAll(mgr.TasksDir(), 0o700)
+								_ = mygo.Shell.OpenPath(mgr.TasksDir())
 							}
 						})
 					ui.Button("刷新任务").Style(stGhostBtn).OnClick(a.refreshCLIMesh)
@@ -337,7 +426,42 @@ func (a *App) cliMeshDrawer() {
 				})
 			})
 
-			ui.Text("开启后，任意一个 CLI（如 codex）都能通过 cli_run（同步）或 cli_dispatch/cli_wait（并行+worktree隔离）指挥 agy / claude 执行；下方每 1.5s 自动刷新任务状态与实时流式日志。").Style(stMuted)
+			// Coordinator v2 anti-ban limiter bar & protocol overview
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6)).Children(func() {
+				ui.Text("v2 守护协调器：自动路由三端 MCP、内置单端限流防封号、支持 agy/claude 常驻 stream-json 零冷启动复用与毫秒级事件推送。").Style(stMuted)
+				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+					ui.Text("限流保护:").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+					for _, preset := range []struct {
+						label     string
+						maxTotal  int
+						maxPer    int
+						interval  int
+						tip       string
+					}{
+						{"防封保守 (1/端·总2)", 2, 1, 1500, "适合 Claude Max / ChatGPT OAuth 个人订阅：单端严格串行、总并发≤2、间隔1.5s"},
+						{"均衡 (1/端·总3)", 3, 1, 1000, "三家各 1 并发同时协作，兼顾效率与账号安全"},
+						{"并行 (2/端·总4)", 4, 2, 500, "适合官方按量 API Key 高并发编排"},
+					} {
+						p := preset
+						ui.Button(p.label).
+							Tooltip(p.tip).
+							Style(
+								stPillBtn,
+								s.Padding(2, 8),
+								s.FontSize(10),
+								s.When(func() bool {
+									l := a.meshHealth.Get().Limiter
+									return l.MaxConcurrent == p.maxTotal && l.MaxPerAgent == p.maxPer
+								},
+									s.Background(s.Palette.Selection),
+									s.BorderColor(s.Palette.Accent),
+									s.FontWeight(s.Semibold),
+								),
+							).
+							OnClick(func() { a.setCLIMeshLimiterPreset(p.maxTotal, p.maxPer, p.interval, p.label) })
+					}
+				})
+			})
 
 			// Quick manual task dispatch bar
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
@@ -360,6 +484,21 @@ func (a *App) cliMeshDrawer() {
 					OnSubmit(a.dispatchCLIMeshFromUI).
 					Label("CLI 互调派单输入").
 					Style(s.Grow(1), s.MinWidth(220))
+				ui.Button(func() string {
+					if a.meshReuseSession.Get() {
+						return "♻ 复用会话: 开"
+					}
+					return "复用会话: 关"
+				}).
+					Tooltip("开启后 agy/claude 自动复用常驻双向 stream-json 进程（零冷启动），codex 自动续聊同一会话").
+					Style(
+						stRowBtn,
+						s.When(a.meshReuseSession,
+							s.Background(s.Palette.Selection),
+							s.BorderColor(s.Palette.Accent),
+						),
+					).
+					OnClick(func() { a.meshReuseSession.Set(!a.meshReuseSession.Peek()) })
 				ui.Button(func() string {
 					if a.meshUseWorktree.Get() {
 						return "🌿 Worktree隔离: 开"
@@ -409,12 +548,20 @@ func (a *App) cliMeshDrawer() {
 									switch tk.Status {
 									case climesh.StatusCompleted:
 										ui.Badge("完成").Style(stBadgeSuccess)
+									case climesh.StatusQueued:
+										ui.Badge("排队中").Style(stBadgeWarning)
 									case climesh.StatusRunning:
 										ui.Badge("执行中").Style(stBadgeAccent)
 									case climesh.StatusCanceled:
 										ui.Badge("已取消")
 									default:
 										ui.Badge("失败").Style(stBadgeWarning)
+									}
+									switch tk.ExecutionPath {
+									case "warm-stream":
+										ui.Text("⚡ 常驻流式").Style(stSoftSuccess)
+									case "resume":
+										ui.Text("♻ 续聊").Style(stSoftInfo)
 									}
 									if elapsed := formatMeshElapsed(tk); elapsed != "" {
 										ui.Text(elapsed).Style(stMuted)
@@ -460,7 +607,7 @@ func (a *App) cliMeshDrawer() {
 											a.SelectCLIMeshTask(tk.ID)
 										}
 									})
-								if tk.Status == climesh.StatusRunning {
+								if tk.Status == climesh.StatusRunning || tk.Status == climesh.StatusQueued {
 									ui.Button("中止").
 										Style(stGhostBtn, s.TextColor(s.Palette.Danger)).
 										OnClick(func() { a.cancelCLIMeshTask(tk.ID) })
@@ -536,7 +683,7 @@ func (a *App) cliMeshDrawer() {
 							}
 						})
 						ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
-							if cur.Status == climesh.StatusRunning {
+							if cur.Status == climesh.StatusRunning || cur.Status == climesh.StatusQueued {
 								ui.Button("中止任务").
 									Style(stRowBtn, s.BorderColor(s.Palette.Danger), s.TextColor(s.Palette.Danger)).
 									OnClick(func() { a.cancelCLIMeshTask(cur.ID) })

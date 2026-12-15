@@ -31,17 +31,29 @@ const (
 	maxStreamLineBytes     = 256 * 1024      // cap any single unbroken stdout/stderr line to 256 KiB
 )
 
-// Manager executes and tracks cross-CLI delegations (both sync and async) with hop/cycle guardrails
-// and durable file-based task storage under <homeDir>/mesh/tasks/<id>/.
+// Manager executes and tracks cross-CLI delegations (both sync and async) with hop/cycle guardrails,
+// anti-abuse concurrency/pacing limits, warm persistent stream-json worker pooling,
+// session continuity caching, and durable file-based task storage under <homeDir>/mesh/tasks/<id>/.
 type Manager struct {
 	homeDir  string
 	userHome string
 
-	mu         sync.Mutex
-	logMu      sync.Mutex
-	saveMu     sync.Mutex
-	active     map[string]*runningTask
-	extraEnvFn func() []string
+	mu                sync.Mutex
+	logMu             sync.Mutex
+	saveMu            sync.Mutex
+	active            map[string]*runningTask
+	extraEnvFn        func() []string
+	onChangeFn        func()
+	lastNotify        time.Time
+	limiterCfg        LimiterConfig
+	runningTotal      int
+	queuedTotal       int
+	runningByAgent    map[string]int
+	lastLaunchByAgent map[string]time.Time
+	slotNotify        chan struct{}
+	warmEnabled       bool
+	warmWorkers       map[sessionBucketKey]*warmWorker
+	sessionCache      map[sessionBucketKey]string
 }
 
 type runningTask struct {
@@ -60,7 +72,320 @@ func (m *Manager) SetExtraEnvFunc(fn func() []string) {
 	m.mu.Unlock()
 }
 
-// NewManager creates a CLI Mesh manager anchored at homeDir.
+// SetOnChange registers a live notification callback invoked when tasks queue, start, log, or finish.
+func (m *Manager) SetOnChange(fn func()) {
+	m.mu.Lock()
+	m.onChangeFn = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyChange(force bool) {
+	m.mu.Lock()
+	fn := m.onChangeFn
+	if fn == nil {
+		m.mu.Unlock()
+		return
+	}
+	if !force && time.Since(m.lastNotify) < 120*time.Millisecond {
+		m.mu.Unlock()
+		return
+	}
+	m.lastNotify = time.Now()
+	m.mu.Unlock()
+	go fn()
+}
+
+// SetLimiterConfig updates concurrency & anti-abuse pacing limits dynamically and wakes waiting tasks.
+func (m *Manager) SetLimiterConfig(cfg LimiterConfig) {
+	norm := cfg.Normalize()
+	m.mu.Lock()
+	m.limiterCfg = norm
+	m.wakeSlotWaitersLocked()
+	m.mu.Unlock()
+	m.notifyChange(true)
+}
+
+// LimiterConfig returns the active normalized concurrency & pacing settings.
+func (m *Manager) LimiterConfig() LimiterConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.limiterCfg
+}
+
+// EnableWarmPool toggles persistent bidirectional stream-json worker reuse for agy & claude.
+func (m *Manager) EnableWarmPool(on bool) {
+	m.mu.Lock()
+	m.warmEnabled = on
+	m.mu.Unlock()
+	if !on {
+		m.ResetWarmPool()
+	}
+}
+
+// PoolHealth returns live coordinator queue, concurrency, warm worker, and cached session metrics.
+func (m *Manager) PoolHealth() DaemonHealth {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sweepIdleWarmWorkersLocked()
+	warmCnt := 0
+	for _, w := range m.warmWorkers {
+		if w != nil && !w.isDead() {
+			warmCnt++
+		}
+	}
+	return DaemonHealth{
+		OK:              true,
+		ProtocolVersion: DaemonProtocolVer,
+		RunningTasks:    m.runningTotal,
+		QueuedTasks:     m.queuedTotal,
+		WarmWorkers:     warmCnt,
+		CachedSessions:  len(m.sessionCache),
+		Limiter:         m.limiterCfg,
+	}
+}
+
+// ResetWarmPool terminates all idle warm persistent workers and clears the session continuity cache.
+func (m *Manager) ResetWarmPool() int {
+	m.mu.Lock()
+	var toClose []*warmWorker
+	for k, w := range m.warmWorkers {
+		if w != nil && !w.busy {
+			toClose = append(toClose, w)
+			delete(m.warmWorkers, k)
+		}
+	}
+	m.sessionCache = map[sessionBucketKey]string{}
+	m.mu.Unlock()
+	for _, w := range toClose {
+		w.close()
+	}
+	m.notifyChange(true)
+	return len(toClose)
+}
+
+func (m *Manager) wakeSlotWaitersLocked() {
+	if m.slotNotify != nil {
+		close(m.slotNotify)
+	}
+	m.slotNotify = make(chan struct{})
+}
+
+func (m *Manager) sweepIdleWarmWorkersLocked() {
+	now := time.Now()
+	for k, w := range m.warmWorkers {
+		if w == nil || w.isDead() {
+			delete(m.warmWorkers, k)
+			continue
+		}
+		if !w.busy && now.Sub(w.lastUsed) > warmWorkerIdleTTL {
+			delete(m.warmWorkers, k)
+			go w.close()
+		}
+	}
+}
+
+func (m *Manager) acquireExecutionSlot(ctx context.Context, agent string, nextHop int, onQueued func()) error {
+	markedQueued := false
+	defer func() {
+		if markedQueued {
+			m.mu.Lock()
+			if m.queuedTotal > 0 {
+				m.queuedTotal--
+			}
+			m.mu.Unlock()
+		}
+	}()
+
+	for {
+		m.mu.Lock()
+		cfg := m.limiterCfg
+		var waitDur time.Duration
+		// Grant nested child hops (hop >= 2) headroom above global MaxConcurrent AND +1 per-agent headroom
+		// so two independent top-level tasks (e.g. claude + codex) synchronously delegating to each other
+		// never deadlock while still bounding concurrency safely.
+		effectiveGlobalMax := cfg.MaxConcurrent
+		effectivePerAgentMax := cfg.MaxPerAgent
+		if nextHop > 1 {
+			effectiveGlobalMax = cfg.MaxConcurrent + MaxAllowedHop
+			effectivePerAgentMax = cfg.MaxPerAgent + 1
+		}
+		canRun := m.runningTotal < effectiveGlobalMax && m.runningByAgent[agent] < effectivePerAgentMax
+		if canRun && cfg.MinDispatchIntervalMs > 0 {
+			if last, ok := m.lastLaunchByAgent[agent]; ok {
+				minGap := time.Duration(cfg.MinDispatchIntervalMs) * time.Millisecond
+				if elapsed := time.Since(last); elapsed < minGap {
+					canRun = false
+					waitDur = minGap - elapsed
+				}
+			}
+		}
+		if canRun {
+			m.runningTotal++
+			m.runningByAgent[agent]++
+			m.lastLaunchByAgent[agent] = time.Now()
+			if markedQueued && m.queuedTotal > 0 {
+				m.queuedTotal--
+				markedQueued = false
+			}
+			m.mu.Unlock()
+			return nil
+		}
+		if !markedQueued {
+			m.queuedTotal++
+			markedQueued = true
+		}
+		ch := m.slotNotify
+		m.mu.Unlock()
+
+		if onQueued != nil {
+			onQueued()
+			onQueued = nil
+		}
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			case <-ch:
+				timer.Stop()
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ch:
+			}
+		}
+	}
+}
+
+func (m *Manager) releaseExecutionSlot(agent string) {
+	m.mu.Lock()
+	if m.runningTotal > 0 {
+		m.runningTotal--
+	}
+	if m.runningByAgent[agent] > 0 {
+		m.runningByAgent[agent]--
+	}
+	m.wakeSlotWaitersLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) acquireWarmWorker(key sessionBucketKey, explicitConvID string) *warmWorker {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sweepIdleWarmWorkersLocked()
+	w, ok := m.warmWorkers[key]
+	if !ok || w == nil || w.isDead() || w.busy {
+		return nil
+	}
+	if explicitConvID != "" && w.convID != explicitConvID {
+		return nil
+	}
+	select {
+	case <-w.done:
+		delete(m.warmWorkers, key)
+		return nil
+	default:
+	}
+	w.busy = true
+	return w
+}
+
+func (m *Manager) returnWarmWorker(w *warmWorker) {
+	if w == nil {
+		return
+	}
+	var toClose []*warmWorker
+	m.mu.Lock()
+	if !m.warmEnabled || w.isDead() {
+		if cur, ok := m.warmWorkers[w.key]; ok && cur == w {
+			delete(m.warmWorkers, w.key)
+		}
+		m.mu.Unlock()
+		w.close()
+		return
+	}
+	select {
+	case <-w.done:
+		if cur, ok := m.warmWorkers[w.key]; ok && cur == w {
+			delete(m.warmWorkers, w.key)
+		}
+		m.mu.Unlock()
+		return
+	default:
+	}
+	// Prevent silently overwriting and orphaning another live worker in the same bucket (e.g. MaxPerAgent >= 2).
+	if prev, ok := m.warmWorkers[w.key]; ok && prev != nil && prev != w {
+		if prev.busy {
+			m.mu.Unlock()
+			w.close()
+			return
+		}
+		toClose = append(toClose, prev)
+	}
+	w.busy = false
+	w.lastUsed = time.Now()
+	m.warmWorkers[w.key] = w
+	// Evict least-recently-used idle warm worker if pool exceeds maxWarmPoolWorkers.
+	for len(m.warmWorkers) > maxWarmPoolWorkers {
+		var oldestKey sessionBucketKey
+		var oldest *warmWorker
+		for k, cand := range m.warmWorkers {
+			if cand == w || cand.busy {
+				continue
+			}
+			if oldest == nil || cand.lastUsed.Before(oldest.lastUsed) {
+				oldest = cand
+				oldestKey = k
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(m.warmWorkers, oldestKey)
+		toClose = append(toClose, oldest)
+	}
+	m.mu.Unlock()
+	for _, old := range toClose {
+		go old.close()
+	}
+}
+
+func (m *Manager) retireWarmWorker(w *warmWorker) {
+	if w == nil {
+		return
+	}
+	m.mu.Lock()
+	if cur, ok := m.warmWorkers[w.key]; ok && cur == w {
+		delete(m.warmWorkers, w.key)
+	}
+	m.mu.Unlock()
+	w.close()
+}
+
+func (m *Manager) lookupSessionCache(key sessionBucketKey) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessionCache[key]
+}
+
+func (m *Manager) storeSessionCache(key sessionBucketKey, convID string) {
+	convID = strings.TrimSpace(convID)
+	if convID == "" {
+		return
+	}
+	m.mu.Lock()
+	if len(m.sessionCache) >= maxCachedSessions {
+		m.sessionCache = map[sessionBucketKey]string{}
+	}
+	m.sessionCache[key] = convID
+	m.mu.Unlock()
+}
+
+// NewManager creates a CLI Mesh manager anchored at homeDir with conservative anti-abuse limits & warm pooling.
 func NewManager(homeDir, userHome string) *Manager {
 	if strings.TrimSpace(homeDir) == "" {
 		homeDir = config.DefaultHomeDir()
@@ -69,9 +394,16 @@ func NewManager(homeDir, userHome string) *Manager {
 		userHome, _ = os.UserHomeDir()
 	}
 	return &Manager{
-		homeDir:  homeDir,
-		userHome: userHome,
-		active:   map[string]*runningTask{},
+		homeDir:           homeDir,
+		userHome:          userHome,
+		active:            map[string]*runningTask{},
+		limiterCfg:        DefaultLimiterConfig(),
+		runningByAgent:    map[string]int{},
+		lastLaunchByAgent: map[string]time.Time{},
+		slotNotify:        make(chan struct{}),
+		warmEnabled:       true,
+		warmWorkers:       map[sessionBucketKey]*warmWorker{},
+		sessionCache:      map[sessionBucketKey]string{},
 	}
 }
 
@@ -296,16 +628,24 @@ func (m *Manager) DispatchAsync(req RunRequest) (TaskRecord, error) {
 	return rec, err
 }
 
-// Close cancels all in-process active tasks and waits briefly for subprocess teardown.
+// Close cancels all in-process active tasks, tears down all warm persistent workers, and waits briefly.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	tasks := make([]*runningTask, 0, len(m.active))
 	for _, rt := range m.active {
 		tasks = append(tasks, rt)
 	}
+	warm := make([]*warmWorker, 0, len(m.warmWorkers))
+	for k, w := range m.warmWorkers {
+		warm = append(warm, w)
+		delete(m.warmWorkers, k)
+	}
 	m.mu.Unlock()
 	for _, rt := range tasks {
 		rt.cancel()
+	}
+	for _, w := range warm {
+		w.close()
 	}
 	deadline := time.NewTimer(4 * time.Second)
 	defer deadline.Stop()
@@ -378,7 +718,7 @@ func (m *Manager) Wait(ctx context.Context, ids []string, timeout time.Duration)
 		ticker := time.NewTicker(500 * time.Millisecond)
 		for {
 			rec, err := m.GetTask(id)
-			if err != nil || rec.Status != StatusRunning {
+			if err != nil || (rec.Status != StatusRunning && rec.Status != StatusQueued) {
 				break
 			}
 			select {
@@ -500,8 +840,31 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 	if err := validateSafeFlagValue("conversation_id", req.ConversationID); err != nil {
 		return TaskRecord{}, nil, err
 	}
+	if err := validateSafeFlagValue("session_key", req.SessionKey); err != nil {
+		return TaskRecord{}, nil, err
+	}
 
-	curHop, maxHop, curChain := currentHopContext(req.Caller)
+	var curHop, maxHop int
+	var curChain string
+	if req.HasParentHop || strings.TrimSpace(req.ParentChain) != "" {
+		curHop = req.ParentHop
+		if curHop < 0 {
+			curHop = 0
+		}
+		maxHop = req.ParentMaxHop
+		if maxHop <= 0 {
+			maxHop = DefaultMaxHop
+		}
+		if maxHop > MaxAllowedHop {
+			maxHop = MaxAllowedHop
+		}
+		curChain = strings.TrimSpace(req.ParentChain)
+		if curChain == "" {
+			curChain = strings.TrimSpace(req.Caller)
+		}
+	} else {
+		curHop, maxHop, curChain = currentHopContext(req.Caller)
+	}
 	nextHop, nextChain, err := ValidateHopAndChain(string(toolID), req.AllowRepeat, curHop, maxHop, curChain)
 	if err != nil {
 		return TaskRecord{}, nil, err
@@ -522,6 +885,18 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 	if info, serr := os.Stat(cwd); serr != nil || !info.IsDir() {
 		return TaskRecord{}, nil, fmt.Errorf("无效工作目录 %q", cwd)
 	}
+	if req.ParentSessionRoot != "" {
+		if _, cerr := validateMCPCwd(cwd, req.ParentSessionRoot); cerr != nil {
+			return TaskRecord{}, nil, cerr
+		}
+	}
+
+	// Pre-flight check for git repo before queueing (zero checkout yet; full worktree creation runs AFTER slot acquisition).
+	if req.Worktree {
+		if err := verifyGitRepo(cwd); err != nil {
+			return TaskRecord{}, nil, fmt.Errorf("请求启用 git worktree 隔离，但目标目录不是有效 git 仓库（已中止执行以防修改原工作区）: %w", err)
+		}
+	}
 
 	st := clitools.DetectOne(toolID, m.userHome, true)
 	if !st.Installed || st.BinaryPath == "" {
@@ -531,20 +906,6 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 	taskID, tDir, err := m.createUniqueTaskDir(string(toolID))
 	if err != nil {
 		return TaskRecord{}, nil, err
-	}
-
-	workDir := cwd
-	var wtPath, wtBranch, wtBaseHead string
-	if req.Worktree {
-		createdPath, branch, baseHead, werr := m.createGitWorktree(cwd, taskID)
-		if werr != nil {
-			_ = os.RemoveAll(tDir)
-			return TaskRecord{}, nil, fmt.Errorf("请求启用 Worktree 隔离，但创建 git worktree 失败（已中止执行以防修改原工作区）: %w", werr)
-		}
-		workDir = createdPath
-		wtPath = createdPath
-		wtBranch = branch
-		wtBaseHead = baseHead
 	}
 
 	timeoutSec := req.TimeoutSec
@@ -567,6 +928,18 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		caller = "coordinator"
 	}
 
+	sessionKey := strings.TrimSpace(req.SessionKey)
+	if sessionKey == "" && req.ReuseSession {
+		sessionKey = "default"
+	}
+	explicitConvID := strings.TrimSpace(req.ConversationID)
+	bucketKey := makeSessionBucketKey(string(toolID), cwd, sessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
+	if req.ReuseSession && explicitConvID == "" && !req.Worktree {
+		if cached := m.lookupSessionCache(bucketKey); cached != "" {
+			req.ConversationID = cached
+		}
+	}
+
 	rec := TaskRecord{
 		ID:             taskID,
 		Agent:          string(toolID),
@@ -575,17 +948,16 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		Hop:            nextHop,
 		Mode:           mode,
 		Cwd:            cwd,
-		WorktreePath:   wtPath,
-		WorktreeBranch: wtBranch,
 		Prompt:         prompt,
-		Status:         StatusRunning,
+		Status:         StatusQueued,
+		SessionKey:     sessionKey,
 		ConversationID: strings.TrimSpace(req.ConversationID),
 		StartedAt:      time.Now().Format("2006-01-02 15:04:05"),
 	}
 
 	// Write durable spec.md + initial result.json
-	spec := fmt.Sprintf("# MCore CLI Mesh Task %s\n\n- Agent: %s\n- Caller: %s\n- Chain: %s (hop %d/%d)\n- Cwd: %s\n- Worktree: %s (%s)\n- StartedAt: %s\n\n## Prompt\n\n%s\n",
-		rec.ID, rec.Agent, rec.Caller, rec.Chain, rec.Hop, maxHop, rec.Cwd, rec.WorktreePath, rec.WorktreeBranch, rec.StartedAt, rec.Prompt)
+	spec := fmt.Sprintf("# MCore CLI Mesh Task %s\n\n- Agent: %s\n- Caller: %s\n- Chain: %s (hop %d/%d)\n- Cwd: %s\n- Worktree: %v\n- ReuseSession: %v (%s)\n- StartedAt: %s\n\n## Prompt\n\n%s\n",
+		rec.ID, rec.Agent, rec.Caller, rec.Chain, rec.Hop, maxHop, rec.Cwd, req.Worktree, req.ReuseSession, sessionKey, rec.StartedAt, rec.Prompt)
 	_ = os.WriteFile(filepath.Join(tDir, "spec.md"), []byte(spec), 0o600)
 	m.saveTaskRecord(rec)
 
@@ -598,9 +970,22 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 	m.mu.Lock()
 	m.active[taskID] = rt
 	m.mu.Unlock()
+	m.notifyChange(true)
 
-	go m.executeTask(runCtx, rt, toolID, st.BinaryPath, workDir, wtBaseHead, req, autoApprove, nextHop, maxHop, nextChain)
+	go m.executeTask(runCtx, rt, toolID, st.BinaryPath, cwd, explicitConvID, bucketKey, req, autoApprove, nextHop, maxHop, nextChain)
 	return rec, rt, nil
+}
+
+func verifyGitRepo(repoDir string) error {
+	if _, err := exec.LookPath("git"); err != nil {
+		return err
+	}
+	chk := exec.Command("git", "-C", repoDir, "rev-parse", "--is-inside-work-tree")
+	hideSubprocess(chk)
+	if out, err := chk.Output(); err != nil || strings.TrimSpace(string(out)) != "true" {
+		return fmt.Errorf("not a git repository")
+	}
+	return nil
 }
 
 func (m *Manager) executeTask(
@@ -608,8 +993,9 @@ func (m *Manager) executeTask(
 	rt *runningTask,
 	toolID clitools.ToolID,
 	binPath string,
-	workDir string,
-	wtBaseHead string,
+	cwd string,
+	explicitConvID string,
+	bucketKey sessionBucketKey,
 	req RunRequest,
 	autoApprove bool,
 	nextHop, maxHop int,
@@ -621,32 +1007,117 @@ func (m *Manager) executeTask(
 		delete(m.active, rt.rec.ID)
 		m.mu.Unlock()
 		close(rt.done)
+		m.notifyChange(true)
 	}()
 
 	startTime := time.Now()
-	args := buildHeadlessArgs(toolID, req, autoApprove)
-	cmd := exec.Command(binPath, args...)
-	cmd.Dir = workDir
-	hideSubprocess(cmd)
+	tDir := m.TaskDir(rt.rec.ID)
+	logPath := filepath.Join(tDir, "events.jsonl")
+
+	// Acquire anti-abuse concurrency & pacing slot (respects ctx cancellation while queued).
+	slotErr := m.acquireExecutionSlot(ctx, string(toolID), nextHop, func() {
+		m.appendEvent(logPath, "queued", fmt.Sprintf("等待并发限流槽位 (agent=%s)", toolID))
+		rt.recMu.Lock()
+		rt.rec.Status = StatusQueued
+		rt.rec.LastEvent = "排队中（并发限流保护）…"
+		snap := rt.rec
+		rt.recMu.Unlock()
+		m.saveTaskRecordIfActive(rt, snap)
+		m.notifyChange(true)
+	})
+	if slotErr != nil {
+		rt.recMu.Lock()
+		rec := rt.rec
+		rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
+		rec.DurationMs = time.Since(startTime).Milliseconds()
+		if ctx.Err() == context.Canceled {
+			rec.Status = StatusCanceled
+			rec.Error = "任务在排队期间已取消"
+		} else {
+			rec.Status = StatusFailed
+			rec.Error = "等待并发槽位超时: " + slotErr.Error()
+		}
+		rec.ExitCode = -1
+		rec.LastEvent = rec.Error
+		rt.finalized = true
+		rt.rec = rec
+		rt.recMu.Unlock()
+		m.saveTaskRecord(rec)
+		m.appendEvent(logPath, "done", string(rec.Status))
+		return
+	}
+	defer m.releaseExecutionSlot(string(toolID))
+
+	// Re-verify workDir containment after queueing (prevents symlink swap while waiting in queue).
+	workDir := cwd
+	if req.ParentSessionRoot != "" {
+		safeCwd, cerr := validateMCPCwd(cwd, req.ParentSessionRoot)
+		if cerr != nil {
+			rt.recMu.Lock()
+			rec := rt.rec
+			rec.Status = StatusFailed
+			rec.Error = cerr.Error()
+			rec.ExitCode = -1
+			rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
+			rec.DurationMs = time.Since(startTime).Milliseconds()
+			rec.LastEvent = rec.Error
+			rt.finalized = true
+			rt.rec = rec
+			rt.recMu.Unlock()
+			m.saveTaskRecord(rec)
+			m.appendEvent(logPath, "done", string(rec.Status))
+			return
+		}
+		workDir = safeCwd
+		// Recompute bucketKey against final validated workDir so warm workers never cross workspaces.
+		bucketKey = makeSessionBucketKey(string(toolID), workDir, req.SessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
+	}
+
+	// Create git worktree AFTER acquiring execution slot so queued/canceled batches never leak disk checkouts.
+	var wtBaseHead string
+	if req.Worktree {
+		createdPath, branch, baseHead, werr := m.createGitWorktree(workDir, rt.rec.ID)
+		if werr != nil {
+			rt.recMu.Lock()
+			rec := rt.rec
+			rec.Status = StatusFailed
+			rec.Error = fmt.Sprintf("创建 git worktree 失败: %v", werr)
+			rec.ExitCode = -1
+			rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
+			rec.DurationMs = time.Since(startTime).Milliseconds()
+			rec.LastEvent = rec.Error
+			rt.finalized = true
+			rt.rec = rec
+			rt.recMu.Unlock()
+			m.saveTaskRecord(rec)
+			m.appendEvent(logPath, "done", string(rec.Status))
+			return
+		}
+		workDir = createdPath
+		wtBaseHead = baseHead
+		rt.recMu.Lock()
+		rt.rec.WorktreePath = createdPath
+		rt.rec.WorktreeBranch = branch
+		rt.recMu.Unlock()
+	}
+
+	// Transition cleanly from queued -> running.
+	rt.recMu.Lock()
+	rt.rec.Status = StatusRunning
+	snapRunning := rt.rec
+	rt.recMu.Unlock()
+	m.saveTaskRecordIfActive(rt, snapRunning)
+	m.notifyChange(true)
 
 	m.mu.Lock()
 	extraFn := m.extraEnvFn
+	warmOn := m.warmEnabled
 	m.mu.Unlock()
 	var extraEnv []string
 	if extraFn != nil {
 		extraEnv = extraFn()
 	}
-	cmd.Env = buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(toolID), extraEnv)
-
-	tDir := m.TaskDir(rt.rec.ID)
-	logPath := filepath.Join(tDir, "events.jsonl")
-	m.appendEvent(logPath, "start", fmt.Sprintf("%s (agent=%s, cwd=%s, auto_approve=%v)", filepath.Base(binPath), toolID, workDir, autoApprove))
-
-	stdoutPipe, outPipeErr := cmd.StdoutPipe()
-	stderrPipe, errPipeErr := cmd.StderrPipe()
-	if outPipeErr == nil && errPipeErr != nil && stdoutPipe != nil {
-		_ = stdoutPipe.Close()
-	}
+	subEnv := buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(toolID), extraEnv)
 
 	var stdoutLines, stderrLines []string
 	var capturedBytes int
@@ -670,7 +1141,7 @@ func (m *Manager) executeTask(
 		}
 		rt.rec.LogCount = logCount
 		rt.rec.DurationMs = time.Since(startTime).Milliseconds()
-		needSave := forceSave || time.Since(lastFlush) >= 400*time.Millisecond
+		needSave := forceSave || time.Since(lastFlush) >= 300*time.Millisecond
 		var snap TaskRecord
 		if needSave {
 			lastFlush = time.Now()
@@ -679,94 +1150,174 @@ func (m *Manager) executeTask(
 		rt.recMu.Unlock()
 		if needSave {
 			m.saveTaskRecordIfActive(rt, snap)
+			m.notifyChange(false)
 		}
 	}
 
-	var startErr error
-	if outPipeErr != nil {
-		startErr = outPipeErr
-	} else if errPipeErr != nil {
-		startErr = errPipeErr
-	} else {
-		startErr = cmd.Start()
-		if startErr != nil {
-			if stdoutPipe != nil {
-				_ = stdoutPipe.Close()
-			}
-			if stderrPipe != nil {
-				_ = stderrPipe.Close()
-			}
-		}
-	}
-
+	// Fast path: Persistent bidirectional stream-json warm worker pool (claude & agy) when reuse_session=true.
+	// Never automatically retries after writing a prompt to a warm worker (prevents duplicate side effects).
+	usedWarm := false
+	var warmRawOut, warmRawErr, warmConvID string
+	var warmIsErr bool
 	var waitErr error
-	if startErr == nil {
+	if warmOn && req.ReuseSession && !req.Worktree && supportsWarmStreamJSON(toolID) {
+		w := m.acquireWarmWorker(bucketKey, explicitConvID)
+		reusedExisting := w != nil
+		if w == nil && explicitConvID == "" {
+			spawned, serr := spawnWarmWorker(bucketKey, toolID, binPath, workDir, req, autoApprove, subEnv)
+			if serr == nil {
+				w = spawned
+			} else {
+				m.appendEvent(logPath, "stderr", "常驻流式进程启动回退至标准模式: "+serr.Error())
+			}
+		}
+		if w != nil {
+			usedWarm = true
+			modeDesc := "常驻流式池(新建)"
+			if reusedExisting {
+				modeDesc = "常驻流式池(零冷启动复用)"
+			}
+			m.appendEvent(logPath, "start", fmt.Sprintf("%s [%s] (agent=%s, cwd=%s, pid=%d)", filepath.Base(binPath), modeDesc, toolID, workDir, w.pid))
+			rt.recMu.Lock()
+			rt.rec.PID = w.pid
+			rt.rec.ProcessName = w.procName
+			rt.rec.ProcessStartTime = w.procStart
+			rt.rec.ExecutionPath = "warm-stream"
+			rt.rec.LastEvent = fmt.Sprintf("⚡ %s (PID %d)，处理指令中…", modeDesc, w.pid)
+			snapWarm := rt.rec
+			rt.recMu.Unlock()
+			m.saveTaskRecordIfActive(rt, snapWarm)
+			m.notifyChange(true)
+
+			warmRawOut, warmRawErr, warmConvID, warmIsErr, waitErr = w.runWarmTurn(ctx, req.Prompt, func(kind, line string) {
+				updateLive(kind, line, false)
+			})
+			if waitErr != nil || warmIsErr || w.isDead() {
+				m.retireWarmWorker(w)
+			} else {
+				m.returnWarmWorker(w)
+			}
+		}
+	}
+
+	if !usedWarm {
+		execPath := "cold"
+		if strings.TrimSpace(req.ConversationID) != "" {
+			execPath = "resume"
+		}
 		rt.recMu.Lock()
-		if cmd.Process != nil {
-			rt.rec.PID = cmd.Process.Pid
-			rt.rec.ProcessName = filepath.Base(binPath)
-			rt.rec.ProcessStartTime = captureProcessStartTime(cmd.Process.Pid)
-		}
-		rt.rec.LastEvent = fmt.Sprintf("已启动 %s (PID %d)，等待输出…", filepath.Base(binPath), rt.rec.PID)
-		snapStart := rt.rec
+		rt.rec.ExecutionPath = execPath
 		rt.recMu.Unlock()
-		m.saveTaskRecordIfActive(rt, snapStart)
 
-		var pipeWG sync.WaitGroup
-		readStream := func(r io.Reader, kind string, dst *[]string) {
-			defer pipeWG.Done()
-			br := bufio.NewReaderSize(r, 32*1024)
-			for {
-				line, rerr := readBoundedLine(br, maxStreamLineBytes)
-				line = strings.TrimSpace(line)
-				if line != "" {
-					rt.recMu.Lock()
-					if !rt.finalized && capturedBytes+len(line) <= maxCapturedStreamBytes {
-						*dst = append(*dst, line)
-						capturedBytes += len(line)
-					}
-					rt.recMu.Unlock()
-					updateLive(kind, line, false)
-				}
-				if rerr != nil {
-					break
-				}
-			}
-		}
-		pipeWG.Add(2)
-		go readStream(stdoutPipe, "stdout", &stdoutLines)
-		go readStream(stderrPipe, "stderr", &stderrLines)
+		args := buildHeadlessArgs(toolID, req, autoApprove)
+		cmd := exec.Command(binPath, args...)
+		cmd.Dir = workDir
+		cmd.Env = subEnv
+		hideSubprocess(cmd)
 
-		waitDone := make(chan error, 1)
-		go func() {
-			pipeWG.Wait()
-			waitDone <- cmd.Wait()
-		}()
-		select {
-		case waitErr = <-waitDone:
-		case <-ctx.Done():
-			killProcessTree(cmd)
+		m.appendEvent(logPath, "start", fmt.Sprintf("%s [%s] (agent=%s, cwd=%s, auto_approve=%v)", filepath.Base(binPath), execPath, toolID, workDir, autoApprove))
+
+		stdoutPipe, outPipeErr := cmd.StdoutPipe()
+		stderrPipe, errPipeErr := cmd.StderrPipe()
+		if outPipeErr == nil && errPipeErr != nil && stdoutPipe != nil {
 			_ = stdoutPipe.Close()
-			_ = stderrPipe.Close()
-			select {
-			case <-waitDone:
-			case <-time.After(3 * time.Second):
-			}
-			waitErr = ctx.Err()
 		}
-	} else {
-		waitErr = startErr
-		updateLive("stderr", "启动失败: "+startErr.Error(), true)
+
+		var startErr error
+		if outPipeErr != nil {
+			startErr = outPipeErr
+		} else if errPipeErr != nil {
+			startErr = errPipeErr
+		} else {
+			startErr = cmd.Start()
+			if startErr != nil {
+				if stdoutPipe != nil {
+					_ = stdoutPipe.Close()
+				}
+				if stderrPipe != nil {
+					_ = stderrPipe.Close()
+				}
+			}
+		}
+
+		if startErr == nil {
+			rt.recMu.Lock()
+			if cmd.Process != nil {
+				rt.rec.PID = cmd.Process.Pid
+				rt.rec.ProcessName = filepath.Base(binPath)
+				rt.rec.ProcessStartTime = captureProcessStartTime(cmd.Process.Pid)
+			}
+			rt.rec.LastEvent = fmt.Sprintf("已启动 %s (PID %d)，等待输出…", filepath.Base(binPath), rt.rec.PID)
+			snapStart := rt.rec
+			rt.recMu.Unlock()
+			m.saveTaskRecordIfActive(rt, snapStart)
+			m.notifyChange(true)
+
+			var pipeWG sync.WaitGroup
+			readStream := func(r io.Reader, kind string, dst *[]string) {
+				defer pipeWG.Done()
+				br := bufio.NewReaderSize(r, 32*1024)
+				for {
+					line, rerr := readBoundedLine(br, maxStreamLineBytes)
+					line = strings.TrimSpace(line)
+					if line != "" {
+						rt.recMu.Lock()
+						if !rt.finalized && capturedBytes+len(line) <= maxCapturedStreamBytes {
+							*dst = append(*dst, line)
+							capturedBytes += len(line)
+						}
+						rt.recMu.Unlock()
+						updateLive(kind, line, false)
+					}
+					if rerr != nil {
+						break
+					}
+				}
+			}
+			pipeWG.Add(2)
+			go readStream(stdoutPipe, "stdout", &stdoutLines)
+			go readStream(stderrPipe, "stderr", &stderrLines)
+
+			waitDone := make(chan error, 1)
+			go func() {
+				pipeWG.Wait()
+				waitDone <- cmd.Wait()
+			}()
+			select {
+			case waitErr = <-waitDone:
+			case <-ctx.Done():
+				killProcessTree(cmd)
+				_ = stdoutPipe.Close()
+				_ = stderrPipe.Close()
+				select {
+				case <-waitDone:
+				case <-time.After(3 * time.Second):
+				}
+				waitErr = ctx.Err()
+			}
+		} else {
+			waitErr = startErr
+			updateLive("stderr", "启动失败: "+startErr.Error(), true)
+		}
 	}
 
 	rt.recMu.Lock()
-	rawOut := strings.Join(stdoutLines, "\n")
-	rawErr := strings.Join(stderrLines, "\n")
+	var rawOut, rawErr string
+	if usedWarm {
+		rawOut = warmRawOut
+		rawErr = warmRawErr
+	} else {
+		rawOut = strings.Join(stdoutLines, "\n")
+		rawErr = strings.Join(stderrLines, "\n")
+	}
 	finalLogCount := logCount + 1
 	rec := rt.rec
 	rt.recMu.Unlock()
 
 	summary, convID := ExtractStructuredOutput(toolID, rawOut, rawErr)
+	if convID == "" && warmConvID != "" {
+		convID = warmConvID
+	}
 	changed, changedErr := detectGitChangedFiles(workDir)
 
 	rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
@@ -795,9 +1346,20 @@ func (m *Manager) executeTask(
 		} else {
 			rec.ExitCode = 1
 		}
+	case usedWarm && warmIsErr:
+		rec.Status = StatusFailed
+		if summary != "" {
+			rec.Error = truncateString(summary, 300)
+		} else {
+			rec.Error = "常驻工作进程返回错误"
+		}
+		rec.ExitCode = 1
 	default:
 		rec.Status = StatusCompleted
 		rec.ExitCode = 0
+		if !req.Worktree && rec.ConversationID != "" {
+			m.storeSessionCache(bucketKey, rec.ConversationID)
+		}
 	}
 	if rec.Summary != "" {
 		rec.LastEvent = truncateString(strings.ReplaceAll(rec.Summary, "\n", " "), 240)

@@ -95,10 +95,12 @@ type App struct {
 	notesEditDraft *ui.Signal[string]
 	notesDragOver  *ui.Signal[bool]
 
-	// Multi-CLI Mesh (MCP Bridge + Shared Skill + Sync/Async Task Orchestration)
+	// Multi-CLI Mesh v2 (Coordinator Daemon + Warm Stream-JSON Worker Pool + Anti-Abuse Limiter)
 	meshStateMu        sync.Mutex
 	meshMgr            *climesh.Manager
+	meshDaemon         *climesh.CoordinatorDaemon
 	meshReg            *ui.Signal[climesh.RegistrationStatus]
+	meshHealth         *ui.Signal[climesh.DaemonHealth]
 	meshTasks          *ui.Signal[[]climesh.TaskRecord]
 	meshSelectedTaskID *ui.Signal[string]
 	meshSelectedLogs   *ui.Signal[[]climesh.LogEvent]
@@ -106,6 +108,7 @@ type App struct {
 	meshTargetAgent    *ui.Signal[string]
 	meshPromptDraft    *ui.Signal[string]
 	meshUseWorktree    *ui.Signal[bool]
+	meshReuseSession   *ui.Signal[bool]
 	meshPollMu         sync.Mutex
 	meshPollCancel     context.CancelFunc
 	meshDrawerOpen     atomic.Bool
@@ -538,6 +541,7 @@ func New(homeDir string) (*App, error) {
 
 		meshMgr:            climesh.NewManager(homeDir, ""),
 		meshReg:            ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
+		meshHealth:         ui.NewSignalFunc(climesh.DaemonHealth{Limiter: climesh.DefaultLimiterConfig()}, nil),
 		meshTasks:          ui.NewSignalFunc([]climesh.TaskRecord(nil), nil),
 		meshSelectedTaskID: ui.NewSignal(""),
 		meshSelectedLogs:   ui.NewSignalFunc([]climesh.LogEvent(nil), nil),
@@ -545,6 +549,7 @@ func New(homeDir string) (*App, error) {
 		meshTargetAgent:    ui.NewSignal(string(clitools.ToolAgy)),
 		meshPromptDraft:    ui.NewSignal(""),
 		meshUseWorktree:    ui.NewSignal(false),
+		meshReuseSession:   ui.NewSignal(true),
 		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
 		updateChecking:   ui.NewSignal(false),
 		updateInstalling: ui.NewSignal(false),
@@ -567,6 +572,8 @@ func New(homeDir string) (*App, error) {
 	a.termUseProxyFlag.Store(cfg.TerminalUseProxy)
 	a.meshSelectedID.Store("")
 	a.meshMgr.SetExtraEnvFunc(a.meshExtraEnv)
+	a.meshMgr.SetOnChange(a.refreshCLIMeshTasksOnly)
+	a.startCLIMeshDaemon()
 
 	a.initChatSessions()
 	a.reloadNotes()
@@ -616,8 +623,13 @@ func (a *App) Close() {
 		a.cancelStudioGenerate()
 		a.stopCLIMeshPoller()
 		a.meshStateMu.Lock()
+		meshDaemon := a.meshDaemon
+		a.meshDaemon = nil
 		meshMgr := a.meshMgr
 		a.meshStateMu.Unlock()
+		if meshDaemon != nil {
+			meshDaemon.Close()
+		}
 		if meshMgr != nil {
 			meshMgr.Close()
 		}

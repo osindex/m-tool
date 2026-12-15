@@ -129,9 +129,19 @@ func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) 
 			writeResp(resp)
 		}
 	}
-	// Cancel in-flight requests immediately on EOF/read error before waiting so host exit never hangs.
-	cancel()
-	wg.Wait()
+	// Give already-read in-flight calls a brief window to finish cleanly after stdin EOF;
+	// if any long-running call outlives the drain grace period, cancel serveCtx so shutdown never hangs.
+	wgDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-wgDone
+	}
 	return sc.Err()
 }
 
@@ -148,7 +158,7 @@ func handleRPC(ctx context.Context, mgr *Manager, sessionRoot string, req rpcReq
 				},
 				"serverInfo": map[string]any{
 					"name":    MCPServerName,
-					"version": "1.0.0",
+					"version": "2.0.0",
 				},
 			},
 		}
@@ -184,9 +194,11 @@ func mcpToolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"agent":           map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Target local CLI agent"},
 					"prompt":          map[string]any{"type": "string", "description": "Clear task specification and acceptance criteria"},
-					"cwd":             map[string]any{"type": "string", "description": "Workspace directory (defaults to MCore workspace)"},
+					"cwd":             map[string]any{"type": "string", "description": "Workspace directory (must remain inside current session root)"},
 					"caller":          map[string]any{"type": "string", "description": "Optional calling CLI name (e.g. codex, claude, agy)"},
 					"conversation_id": map[string]any{"type": "string", "description": "Optional conversation/session ID to continue"},
+					"reuse_session":   map[string]any{"type": "boolean", "description": "Reuse a warm persistent stream-json worker (agy/claude) or cached session (codex) for zero cold-start multi-turn collaboration"},
+					"session_key":     map[string]any{"type": "string", "description": "Optional logical session bucket (e.g. 'review', 'frontend') when reuse_session=true"},
 					"model":           map[string]any{"type": "string", "description": "Optional model override"},
 					"worktree":        map[string]any{"type": "boolean", "description": "Run in an isolated git worktree branch to avoid file conflicts"},
 					"timeout_sec":     map[string]any{"type": "integer", "description": "Timeout in seconds (default 300, max 1800)"},
@@ -200,13 +212,16 @@ func mcpToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"agent", "prompt"},
 				"properties": map[string]any{
-					"agent":       map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
-					"prompt":      map[string]any{"type": "string"},
-					"cwd":         map[string]any{"type": "string"},
-					"caller":      map[string]any{"type": "string"},
-					"model":       map[string]any{"type": "string"},
-					"worktree":    map[string]any{"type": "boolean"},
-					"timeout_sec": map[string]any{"type": "integer"},
+					"agent":           map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+					"prompt":          map[string]any{"type": "string"},
+					"cwd":             map[string]any{"type": "string"},
+					"caller":          map[string]any{"type": "string"},
+					"conversation_id": map[string]any{"type": "string"},
+					"reuse_session":   map[string]any{"type": "boolean"},
+					"session_key":     map[string]any{"type": "string"},
+					"model":           map[string]any{"type": "string"},
+					"worktree":        map[string]any{"type": "boolean"},
+					"timeout_sec":     map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -253,9 +268,22 @@ type mcpRunArgs struct {
 	Cwd            string `json:"cwd,omitempty"`
 	Caller         string `json:"caller,omitempty"`
 	ConversationID string `json:"conversation_id,omitempty"`
+	ReuseSession   bool   `json:"reuse_session,omitempty"`
+	SessionKey     string `json:"session_key,omitempty"`
 	Model          string `json:"model,omitempty"`
 	Worktree       bool   `json:"worktree,omitempty"`
 	TimeoutSec     int    `json:"timeout_sec,omitempty"`
+}
+
+type taskBrief struct {
+	ID            string     `json:"id"`
+	Agent         string     `json:"agent"`
+	Chain         string     `json:"chain"`
+	Status        TaskStatus `json:"status"`
+	ExecutionPath string     `json:"execution_path,omitempty"`
+	StartedAt     string     `json:"started_at"`
+	FinishedAt    string     `json:"finished_at,omitempty"`
+	DurationMs    int64      `json:"duration_ms"`
 }
 
 func decodeStrictJSON(raw json.RawMessage, dst any) error {
@@ -299,6 +327,33 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		return toolErrorResp(req.ID, "invalid tools/call params: "+err.Error())
 	}
 
+	// Auto-discover the running MCore Coordinator Daemon v2 (falls back seamlessly to local Manager if GUI is closed).
+	var daemon *DaemonClient
+	if mgr != nil {
+		daemon = DiscoverDaemon(mgr.homeDir)
+		if daemon != nil {
+			defer daemon.Close()
+		}
+	}
+
+	// Capture trusted hop/chain/caller context from THIS MCP bridge process's own environment
+	// (never from LLM tool JSON arguments) so nested hops cannot bypass guardrails via the GUI daemon.
+	localHop := func(callerArg string) HopPropagation {
+		curHop, maxHop, curChain := currentHopContext(callerArg)
+		caller := strings.TrimSpace(callerArg)
+		if caller == "" {
+			caller = strings.TrimSpace(os.Getenv(EnvCaller))
+		}
+		return HopPropagation{
+			HasHop:      true,
+			Hop:         curHop,
+			MaxHop:      maxHop,
+			Chain:       curChain,
+			Caller:      caller,
+			SessionRoot: sessionRoot,
+		}
+	}
+
 	switch params.Name {
 	case "cli_run":
 		var in mcpRunArgs
@@ -309,15 +364,27 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		if cerr != nil {
 			return toolErrorResp(req.ID, cerr.Error())
 		}
+		in.Cwd = safeCwd
+		hp := localHop(in.Caller)
+		if daemon != nil {
+			rec, err := daemon.RunSync(ctx, in, hp)
+			if err != nil {
+				return toolErrorResp(req.ID, err.Error())
+			}
+			return toolJSONResp(req.ID, rec, rec.Status == StatusFailed)
+		}
 		rec, err := mgr.RunSync(ctx, RunRequest{
-			Agent:          in.Agent,
-			Prompt:         in.Prompt,
-			Cwd:            safeCwd,
-			Caller:         in.Caller,
-			ConversationID: in.ConversationID,
-			Model:          in.Model,
-			Worktree:       in.Worktree,
-			TimeoutSec:     in.TimeoutSec,
+			Agent:             in.Agent,
+			Prompt:            in.Prompt,
+			Cwd:               safeCwd,
+			Caller:            in.Caller,
+			ConversationID:    in.ConversationID,
+			ReuseSession:      in.ReuseSession,
+			SessionKey:        in.SessionKey,
+			Model:             in.Model,
+			Worktree:          in.Worktree,
+			TimeoutSec:        in.TimeoutSec,
+			ParentSessionRoot: sessionRoot,
 		})
 		if err != nil {
 			return toolErrorResp(req.ID, err.Error())
@@ -333,15 +400,27 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		if cerr != nil {
 			return toolErrorResp(req.ID, cerr.Error())
 		}
+		in.Cwd = safeCwd
+		hp := localHop(in.Caller)
+		if daemon != nil {
+			rec, err := daemon.DispatchAsync(ctx, in, hp)
+			if err != nil {
+				return toolErrorResp(req.ID, err.Error())
+			}
+			return toolJSONResp(req.ID, rec, false)
+		}
 		rec, err := mgr.DispatchAsync(RunRequest{
-			Agent:          in.Agent,
-			Prompt:         in.Prompt,
-			Cwd:            safeCwd,
-			Caller:         in.Caller,
-			ConversationID: in.ConversationID,
-			Model:          in.Model,
-			Worktree:       in.Worktree,
-			TimeoutSec:     in.TimeoutSec,
+			Agent:             in.Agent,
+			Prompt:            in.Prompt,
+			Cwd:               safeCwd,
+			Caller:            in.Caller,
+			ConversationID:    in.ConversationID,
+			ReuseSession:      in.ReuseSession,
+			SessionKey:        in.SessionKey,
+			Model:             in.Model,
+			Worktree:          in.Worktree,
+			TimeoutSec:        in.TimeoutSec,
+			ParentSessionRoot: sessionRoot,
 		})
 		if err != nil {
 			return toolErrorResp(req.ID, err.Error())
@@ -360,6 +439,11 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 			if err := ValidateTaskID(tid); err != nil {
 				return toolErrorResp(req.ID, "非法 task_id: "+err.Error())
 			}
+			if daemon != nil {
+				if rec, derr := daemon.GetTask(ctx, tid); derr == nil {
+					return toolJSONResp(req.ID, rec, false)
+				}
+			}
 			rec, err := mgr.GetTask(tid)
 			if err != nil {
 				return toolErrorResp(req.ID, "未找到任务: "+err.Error())
@@ -369,46 +453,59 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		if in.Limit <= 0 {
 			in.Limit = 10
 		}
-		type taskBrief struct {
-			ID         string     `json:"id"`
-			Agent      string     `json:"agent"`
-			Chain      string     `json:"chain"`
-			Status     TaskStatus `json:"status"`
-			StartedAt  string     `json:"started_at"`
-			DurationMs int64      `json:"duration_ms"`
+		if daemon != nil {
+			if briefs, health, derr := daemon.ListTasks(ctx, in.Limit); derr == nil {
+				return toolJSONResp(req.ID, map[string]any{
+					"mode":   "daemon-v2",
+					"health": health,
+					"tasks":  briefs,
+				}, false)
+			}
 		}
 		rawList := mgr.ListTasks(in.Limit)
 		briefs := make([]taskBrief, 0, len(rawList))
 		for _, t := range rawList {
 			briefs = append(briefs, taskBrief{
-				ID:         t.ID,
-				Agent:      t.Agent,
-				Chain:      t.Chain,
-				Status:     t.Status,
-				StartedAt:  t.StartedAt,
-				DurationMs: t.DurationMs,
+				ID:            t.ID,
+				Agent:         t.Agent,
+				Chain:         t.Chain,
+				Status:        t.Status,
+				ExecutionPath: t.ExecutionPath,
+				StartedAt:     t.StartedAt,
+				FinishedAt:    t.FinishedAt,
+				DurationMs:    t.DurationMs,
 			})
 		}
-		return toolJSONResp(req.ID, map[string]any{"tasks": briefs}, false)
+		return toolJSONResp(req.ID, map[string]any{
+			"mode":   "standalone",
+			"health": mgr.PoolHealth(),
+			"tasks":  briefs,
+		}, false)
 
 	case "cli_wait":
 		var in struct {
 			TaskIDs    []string `json:"task_ids"`
 			TimeoutSec int      `json:"timeout_sec"`
 		}
-		if err := decodeStrictJSON(params.Arguments, &in); err != nil || len(in.TaskIDs) == 0 {
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
 			return toolErrorResp(req.ID, "必须提供有效的 task_ids 数组")
 		}
-		for _, tid := range in.TaskIDs {
-			if err := ValidateTaskID(tid); err != nil {
-				return toolErrorResp(req.ID, "非法 task_id: "+err.Error())
+		ids, derr := dedupeAndCapTaskIDs(in.TaskIDs)
+		if derr != nil {
+			return toolErrorResp(req.ID, derr.Error())
+		}
+		if daemon != nil {
+			recs, derr := daemon.Wait(ctx, ids, in.TimeoutSec)
+			if derr != nil {
+				return toolErrorResp(req.ID, derr.Error())
 			}
+			return toolJSONResp(req.ID, map[string]any{"tasks": recs}, false)
 		}
 		timeout := time.Duration(in.TimeoutSec) * time.Second
 		if timeout <= 0 {
 			timeout = 5 * time.Minute
 		}
-		recs := mgr.Wait(ctx, in.TaskIDs, timeout)
+		recs := mgr.Wait(ctx, ids, timeout)
 		return toolJSONResp(req.ID, map[string]any{"tasks": recs}, false)
 
 	case "cli_cancel":
@@ -422,8 +519,15 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		if err := ValidateTaskID(tid); err != nil {
 			return toolErrorResp(req.ID, "非法 task_id: "+err.Error())
 		}
+		if daemon != nil {
+			canceled, derr := daemon.Cancel(ctx, tid)
+			if derr != nil {
+				return toolErrorResp(req.ID, derr.Error())
+			}
+			return toolJSONResp(req.ID, map[string]any{"task_id": tid, "canceled": canceled, "via": "daemon-v2"}, false)
+		}
 		canceled := mgr.Cancel(tid)
-		return toolJSONResp(req.ID, map[string]any{"task_id": tid, "canceled": canceled}, false)
+		return toolJSONResp(req.ID, map[string]any{"task_id": tid, "canceled": canceled, "via": "standalone"}, false)
 
 	default:
 		return toolErrorResp(req.ID, "unknown tool: "+params.Name)
