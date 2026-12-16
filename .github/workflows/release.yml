@@ -104,7 +104,7 @@ jobs:
         run: |
           $enabled = (-not [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SP_ORG))
           $project = if ([string]::IsNullOrWhiteSpace($env:SP_PROJECT)) { "mcore" } else { $env:SP_PROJECT.Trim() }
-          $artCfg  = if ([string]::IsNullOrWhiteSpace($env:SP_ARTIFACT_CFG)) { "portable-exe" } else { $env:SP_ARTIFACT_CFG.Trim() }
+          $artCfg  = if ([string]::IsNullOrWhiteSpace($env:SP_ARTIFACT_CFG)) { "" } else { $env:SP_ARTIFACT_CFG.Trim() }
           if (-not [string]::IsNullOrWhiteSpace($env:SP_POLICY)) {
             $policy = $env:SP_POLICY.Trim()
           } elseif ("$env:GITHUB_REF" -like "refs/tags/v*") {
