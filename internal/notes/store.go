@@ -35,10 +35,14 @@ type Store struct {
 	homeDir string
 }
 
-// NewStore creates a local notes store anchored at an absolute <homeDir>/notes path.
+// NewStore creates a local notes store anchored at an absolute, canonical <homeDir>/notes path
+// (resolving Windows 8.3 short paths such as RUNNER~1 -> runneradmin consistently).
 func NewStore(homeDir string) *Store {
 	if abs, err := filepath.Abs(homeDir); err == nil {
 		homeDir = abs
+	}
+	if realHome, err := filepath.EvalSymlinks(homeDir); err == nil {
+		homeDir = realHome
 	}
 	return &Store{homeDir: homeDir}
 }
@@ -121,8 +125,12 @@ func (s *Store) ResolveSafeImagePath(p string) (string, bool) {
 		absCand = filepath.Join(imgRoot, p)
 	}
 	// Lexical containment BEFORE calling Lstat so no out-of-root path ever triggers OS filesystem/network probing.
-	lexRel, lerr := filepath.Rel(imgRoot, absCand)
-	if lerr != nil || lexRel == "." || strings.HasPrefix(lexRel, "..") || filepath.IsAbs(lexRel) || strings.ContainsAny(lexRel, `/\`) {
+	// Accept either imgRoot or canonical realRoot spelling (handles Windows 8.3 short names like RUNNER~1 vs runneradmin).
+	isDirectChild := func(base, cand string) bool {
+		rel, rerr := filepath.Rel(base, cand)
+		return rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) && !strings.ContainsAny(rel, `/\`)
+	}
+	if !isDirectChild(imgRoot, absCand) && !isDirectChild(realRoot, absCand) {
 		return "", false
 	}
 	linfo, err := os.Lstat(absCand)

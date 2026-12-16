@@ -1134,8 +1134,12 @@ func TestQuickNotesFloatingWindowAndClipboardPaste(t *testing.T) {
 	if err != nil || !bytes.Equal(savedImgBytes, pngBytes) {
 		t.Fatalf("expected locally saved note PNG at %q to match original bytes, err=%v", note.Images[0], err)
 	}
-	if !strings.HasPrefix(filepath.Clean(note.Images[0]), filepath.Clean(filepath.Join(home, "notes"))) {
-		t.Fatalf("expected note image strictly under local notes dir, got %q", note.Images[0])
+	expectedNotesDir := filepath.Clean(filepath.Join(home, "notes"))
+	if realNotesDir, rerr := filepath.EvalSymlinks(expectedNotesDir); rerr == nil {
+		expectedNotesDir = filepath.Clean(realNotesDir)
+	}
+	if !strings.HasPrefix(strings.ToLower(filepath.Clean(note.Images[0])), strings.ToLower(expectedNotesDir)) {
+		t.Fatalf("expected note image strictly under local notes dir %q, got %q", expectedNotesDir, note.Images[0])
 	}
 	diskNotes, err := notes.NewStore(home).Load()
 	if err != nil || len(diskNotes) != 1 || diskNotes[0].ID != note.ID {
