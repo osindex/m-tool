@@ -426,7 +426,7 @@ func (a *App) sidebarView() {
 		})
 
 		// Global Workspace directory footer (inset rounded Bento strip).
-		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 10, 10)).Children(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 6, 10)).Children(func() {
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Padding(8, 11),
@@ -462,6 +462,54 @@ func (a *App) sidebarView() {
 						OnClick(a.pickWorkspaceDir)
 				})
 			})
+		})
+
+		// Compact version & 1-click update check footer strip.
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(2, 14, 8, 14),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(6),
+		).Children(func() {
+			ui.Text(func() string {
+				base := "MCore v" + a.effectiveAppVersion()
+				if last := a.updateLastChecked.Get(); last != "" {
+					return base + " · " + last
+				}
+				return base
+			}).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+			ui.Button(func() string {
+				if a.updateInstalling.Get() {
+					return "升级中…"
+				}
+				if a.updateChecking.Get() {
+					return "检查中…"
+				}
+				if rel := a.availableRelease.Get(); rel != nil {
+					return "升级 v" + rel.Version
+				}
+				return "检查更新"
+			}).
+				Tooltip("立即检测 GitHub Releases 新版本（自动复用 MCore 本地代理，并每 4 小时后台静默检测）").
+				Disabled(func() bool { return a.updateChecking.Get() || a.updateInstalling.Get() }).
+				Style(
+					stGhostBtn,
+					s.Padding(2, 7),
+					s.FontSize(10),
+					s.When(func() bool { return a.availableRelease.Get() != nil },
+						s.TextColor(s.Palette.Accent),
+						s.FontWeight(s.Semibold),
+					),
+				).
+				OnClick(func() {
+					if a.availableRelease.Peek() != nil {
+						a.updateDismissedVer.Set("")
+						a.activeNav.Set(NavSettings)
+						return
+					}
+					a.CheckForUpdates(true)
+				})
 		})
 	})
 }

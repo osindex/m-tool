@@ -30,6 +30,8 @@ func buildMockPortableZip(t *testing.T, exeBody, dllBody string) ([]byte, string
 	}
 	addFile("MCore-v0.2.0-windows-amd64-portable/MCore.exe", exeBody)
 	addFile("MCore-v0.2.0-windows-amd64-portable/ghostty-vt.dll", dllBody)
+	addFile("MCore-v0.2.0-windows-amd64-portable/plugins/mihomo/mcore-plugin-mihomo.exe", "NEW_MIHOMO_BIN")
+	addFile("MCore-v0.2.0-windows-amd64-portable/plugins/custom-user/secret.exe", "SHOULD_NOT_OVERWRITE_USER_PLUGIN")
 	addFile("MCore-v0.2.0-windows-amd64-portable/data/config.json", `{"should_not_overwrite": true}`)
 	addFile("MCore-v0.2.0-windows-amd64-portable/nodes/empty.txt", `should_not_overwrite`)
 	if err := zw.Close(); err != nil {
@@ -117,6 +119,10 @@ func TestCheckAndInPlacePortableUpdate(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(appDir, "data", "config.json"), []byte(`{"user_keep": true}`), 0o644)
 	_ = os.MkdirAll(filepath.Join(appDir, "nodes"), 0o755)
 	_ = os.WriteFile(filepath.Join(appDir, "nodes", "mine.txt"), []byte("user-node"), 0o644)
+	_ = os.MkdirAll(filepath.Join(appDir, "plugins", "mihomo"), 0o755)
+	_ = os.WriteFile(filepath.Join(appDir, "plugins", "mihomo", "mcore-plugin-mihomo.exe"), []byte("OLD_MIHOMO_BIN"), 0o755)
+	_ = os.MkdirAll(filepath.Join(appDir, "plugins", "custom-user"), 0o755)
+	_ = os.WriteFile(filepath.Join(appDir, "plugins", "custom-user", "secret.exe"), []byte("KEEP_USER_PLUGIN"), 0o755)
 
 	res, err := DownloadAndApply(context.Background(), info, exePath, t.TempDir(), nil, nil)
 	if err != nil {
@@ -126,10 +132,18 @@ func TestCheckAndInPlacePortableUpdate(t *testing.T) {
 		t.Fatalf("expected in-place applied result, got %+v", res)
 	}
 
-	// Verify new binary & DLL replaced, while user data/ and nodes/ were strictly preserved!
+	// Verify new binary, DLL, and bundled mihomo plugin replaced, while user data/, nodes/, and custom plugins were strictly preserved!
 	gotExe, _ := os.ReadFile(exePath)
 	if string(gotExe) != "NEW_MCORE_BINARY_0.2.0" {
 		t.Fatalf("expected updated exe content, got %q", string(gotExe))
+	}
+	gotMihomo, _ := os.ReadFile(filepath.Join(appDir, "plugins", "mihomo", "mcore-plugin-mihomo.exe"))
+	if string(gotMihomo) != "NEW_MIHOMO_BIN" {
+		t.Fatalf("expected bundled mihomo plugin updated, got %q", string(gotMihomo))
+	}
+	gotUserPlug, _ := os.ReadFile(filepath.Join(appDir, "plugins", "custom-user", "secret.exe"))
+	if string(gotUserPlug) != "KEEP_USER_PLUGIN" {
+		t.Fatalf("expected user custom plugin preserved, got %q", string(gotUserPlug))
 	}
 	gotCfg, _ := os.ReadFile(filepath.Join(appDir, "data", "config.json"))
 	if string(gotCfg) != `{"user_keep": true}` {

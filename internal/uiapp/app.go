@@ -336,12 +336,18 @@ type App struct {
 	setUpdateSource   *ui.Signal[string]
 
 	// One-Click Auto-Update signals (GitHub Releases: osindex/m-tool)
-	availableRelease   *ui.Signal[*updater.ReleaseInfo]
-	updateChecking     *ui.Signal[bool]
-	updateInstalling   *ui.Signal[bool]
-	updateStatus       *ui.Signal[string]
-	updateProgress     *ui.Signal[string]
-	appVersionOverride string
+	availableRelease     *ui.Signal[*updater.ReleaseInfo]
+	updateChecking       *ui.Signal[bool]
+	updateInstalling     *ui.Signal[bool]
+	updateStatus         *ui.Signal[string]
+	updateProgress       *ui.Signal[string]
+	updateDismissedVer   *ui.Signal[string]
+	updateLastChecked    *ui.Signal[string]
+	updatePollMu         sync.Mutex
+	updatePollCancel     context.CancelFunc
+	updateCheckSucceeded atomic.Bool
+	updateProxyRetried   atomic.Bool
+	appVersionOverride   string
 }
 
 // New initializes config, proxy manager, catalog, and reactive UI signals.
@@ -576,12 +582,17 @@ func New(homeDir string) (*App, error) {
 		updateInstalling:    ui.NewSignal(false),
 		updateStatus:        ui.NewSignal(""),
 		updateProgress:      ui.NewSignal(""),
+		updateDismissedVer:  ui.NewSignal(""),
+		updateLastChecked:   ui.NewSignal(""),
 	}
 
 	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
 		a.post(func() {
 			a.proxySnap.Set(snap)
 			a.RefreshTray()
+			if snap.Running && !a.updateCheckSucceeded.Load() && a.updateProxyRetried.CompareAndSwap(false, true) {
+				a.CheckForUpdates(false)
+			}
 		})
 		a.handleUnexpectedProxyExit(snap)
 	}, func(line string) {
@@ -650,6 +661,7 @@ func (a *App) Close() {
 		a.StopChatRun()
 		a.cancelStudioGenerate()
 		a.stopCLIMeshPoller()
+		a.stopUpdatePoller()
 		a.meshStateMu.Lock()
 		meshDaemon := a.meshDaemon
 		a.meshDaemon = nil
@@ -979,6 +991,7 @@ func (a *App) View() {
 func (a *App) mainAreaView() {
 	ui.Column().Style(stFill).Children(func() {
 		a.incomingLanOfferBanner()
+		a.availableUpdateBanner()
 
 		ui.Box().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			// Keep Proxy & Terminal views mounted so scroll position, PTY session & drag state persist seamlessly.

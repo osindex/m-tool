@@ -20,7 +20,7 @@ import (
 
 const (
 	DefaultGitHubRepo  = "osindex/m-tool"
-	FallbackAppVersion = "0.2.1"
+	FallbackAppVersion = "0.2.2"
 )
 
 // ReleaseInfo describes an available remote release from GitHub Releases or a custom JSON manifest.
@@ -247,7 +247,10 @@ func parseGitHubPayload(
 				chosen = &cp
 			}
 		case "darwin":
-			if strings.Contains(lower, "darwin") && (strings.HasSuffix(lower, ".dmg") || strings.HasSuffix(lower, ".zip")) {
+			if strings.Contains(lower, "darwin") && strings.HasSuffix(lower, ".dmg") {
+				cp := ghAsset{Name: a.Name, BrowserDownloadURL: a.BrowserDownloadURL, Size: a.Size}
+				chosen = &cp
+			} else if chosen == nil && strings.Contains(lower, "darwin") && strings.HasSuffix(lower, ".zip") {
 				cp := ghAsset{Name: a.Name, BrowserDownloadURL: a.BrowserDownloadURL, Size: a.Size}
 				chosen = &cp
 			}
@@ -461,18 +464,42 @@ func applyPortableZipInPlace(zipPath, targetExePath string) error {
 		if f.FileInfo().IsDir() {
 			continue
 		}
-		// Normalize zip path and skip user-owned data/ or nodes/ directories.
-		slash := strings.ReplaceAll(f.Name, "\\", "/")
+		// Normalize zip path and strictly preserve user-owned data/, nodes/, proxies/, and custom third-party plugins/.
+		// Only the officially bundled plugins/mihomo/ runtime is updated alongside MCore.exe.
+		slash := strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/")
 		parts := strings.Split(slash, "/")
 		skip := false
-		for _, p := range parts {
+		pluginIdx := -1
+		for i, p := range parts {
 			lp := strings.ToLower(strings.TrimSpace(p))
-			if lp == "data" || lp == "nodes" || lp == "proxies" || lp == "plugins" || lp == ".." {
+			if lp == "data" || lp == "nodes" || lp == "proxies" || lp == ".." {
 				skip = true
 				break
 			}
+			if lp == "plugins" {
+				pluginIdx = i
+			}
 		}
 		if skip {
+			continue
+		}
+		if pluginIdx >= 0 {
+			// Only allow updating bundled plugins/mihomo/<file>; preserve all user-installed custom plugins!
+			relParts := parts[pluginIdx:]
+			if len(relParts) != 3 || !strings.EqualFold(relParts[1], "mihomo") {
+				continue
+			}
+			base := filepath.Base(relParts[2])
+			if base == "" || base == "." || base == ".." {
+				continue
+			}
+			mihomoDir := filepath.Join(appDir, "plugins", "mihomo")
+			if err := os.MkdirAll(mihomoDir, 0o755); err != nil {
+				return err
+			}
+			if err := extractWithAtomicSwap(f, filepath.Join(mihomoDir, base)); err != nil {
+				return err
+			}
 			continue
 		}
 		base := filepath.Base(slash)
@@ -535,19 +562,22 @@ func extractWithAtomicSwap(zf *zip.File, dstPath string) error {
 	return nil
 }
 
-// CleanupOldBinaries removes leftover *.old files from a previous in-place update.
+// CleanupOldBinaries removes leftover *.old files from a previous in-place update
+// (both beside MCore.exe and inside plugins/mihomo/).
 func CleanupOldBinaries(exePath string) {
 	if strings.TrimSpace(exePath) == "" {
 		return
 	}
-	dir := filepath.Dir(exePath)
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, de := range ents {
-		if !de.IsDir() && strings.HasSuffix(strings.ToLower(de.Name()), ".old") {
-			_ = os.Remove(filepath.Join(dir, de.Name()))
+	appDir := filepath.Dir(exePath)
+	for _, dir := range []string{appDir, filepath.Join(appDir, "plugins", "mihomo")} {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, de := range ents {
+			if !de.IsDir() && strings.HasSuffix(strings.ToLower(de.Name()), ".old") {
+				_ = os.Remove(filepath.Join(dir, de.Name()))
+			}
 		}
 	}
 }
