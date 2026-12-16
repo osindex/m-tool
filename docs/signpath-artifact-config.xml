@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath Artifact Configuration for MCore Windows Portable Binaries
+  Paste this into SignPath Portal -> Project (mcore) -> Artifact Configurations -> Slug: "portable-exe"
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="MCore.exe">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="plugins/mihomo/mcore-plugin-mihomo.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

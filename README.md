@@ -62,3 +62,9 @@ go tool mygo build -platform windows/amd64 -skip-installer
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+## 安全、代码签名与隐私（Code Signing & Privacy）
+
+- **开源协议**：本项目基于 [MIT License](./LICENSE) 开源。
+- **Windows 代码签名**：官方 Windows 发布版本由 [SignPath.io](https://signpath.io) 提供免费开源代码签名，证书由 [SignPath Foundation](https://signpath.org) 签发。签名范围、构建溯源与审批流程详见 [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)，SignPath 工件配置模板见 [docs/signpath-artifact-config.xml](./docs/signpath-artifact-config.xml)。
+- **隐私政策**：MCore 无登录、无任何遥测与埋点，所有数据仅保存在本地，详见 [PRIVACY.md](./PRIVACY.md)。
