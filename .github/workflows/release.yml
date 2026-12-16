@@ -101,16 +101,30 @@ jobs:
           SP_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           SP_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           SP_ARTIFACT_CFG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          SP_RELEASE_READY: ${{ vars.SIGNPATH_RELEASE_READY }}
         run: |
-          $enabled = (-not [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SP_ORG))
+          $hasCreds = (-not [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SP_ORG))
+          $isTag = "$env:GITHUB_REF" -like "refs/tags/v*"
           $project = if ([string]::IsNullOrWhiteSpace($env:SP_PROJECT)) { "mcore" } else { $env:SP_PROJECT.Trim() }
           $artCfg  = if ([string]::IsNullOrWhiteSpace($env:SP_ARTIFACT_CFG)) { "" } else { $env:SP_ARTIFACT_CFG.Trim() }
-          if (-not [string]::IsNullOrWhiteSpace($env:SP_POLICY)) {
-            $policy = $env:SP_POLICY.Trim()
-          } elseif ("$env:GITHUB_REF" -like "refs/tags/v*") {
-            $policy = "release-signing"
-          } else {
-            $policy = "test-signing"
+
+          $enabled = $false
+          $policy = ""
+          if ($hasCreds) {
+            if (-not [string]::IsNullOrWhiteSpace($env:SP_POLICY)) {
+              $policy = $env:SP_POLICY.Trim()
+              $enabled = $true
+            } elseif ($isTag) {
+              if ($env:SP_RELEASE_READY -eq "true") {
+                $policy = "release-signing"
+                $enabled = $true
+              } else {
+                Write-Host "Tag build detected, but SIGNPATH_RELEASE_READY is not 'true' yet; skipping test-signing on public release."
+              }
+            } else {
+              $policy = "test-signing"
+              $enabled = $true
+            }
           }
 
           "enabled=$($enabled.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
