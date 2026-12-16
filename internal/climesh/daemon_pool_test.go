@@ -211,7 +211,7 @@ func TestWarmStreamJSONProtocolWaitDedupeAndSessionCache(t *testing.T) {
 		t.Fatalf("expected dedupeAndCapTaskIDs to reject > %d unique IDs", maxWaitTaskIDs)
 	}
 
-	// Session continuity cache includes hop/chain isolation
+	// Session continuity cache includes hop/chain isolation AND persists across restarts
 	home := t.TempDir()
 	mgr := NewManager(home, home)
 	defer mgr.Close()
@@ -224,8 +224,126 @@ func TestWarmStreamJSONProtocolWaitDedupeAndSessionCache(t *testing.T) {
 	if got := mgr.lookupSessionCache(key2); got != "" {
 		t.Fatalf("expected deeper hop bucket NOT to reuse shallower hop session, got %q", got)
 	}
-	mgr.ResetWarmPool()
-	if got := mgr.lookupSessionCache(key1); got != "" {
+
+	// Verify disk persistence across Manager restart (sessions.json)
+	mgrRestarted := NewManager(home, home)
+	defer mgrRestarted.Close()
+	if got := mgrRestarted.lookupSessionCache(key1); got != "sess-abc" {
+		t.Fatalf("expected persisted session sess-abc after restart, got %q", got)
+	}
+
+	// Verify ResetWarmPool clears both memory and sessions.json on disk
+	mgrRestarted.ResetWarmPool()
+	if got := mgrRestarted.lookupSessionCache(key1); got != "" {
 		t.Fatalf("expected session cache cleared after ResetWarmPool, got %q", got)
+	}
+	mgrAfterReset := NewManager(home, home)
+	defer mgrAfterReset.Close()
+	if got := mgrAfterReset.lookupSessionCache(key1); got != "" {
+		t.Fatalf("expected persisted sessions.json cleared after ResetWarmPool, got %q", got)
+	}
+}
+
+func TestSessionCacheLRUEvictionFlagSanitizationAndDefaultReuse(t *testing.T) {
+	if warmWorkerIdleTTL != 30*time.Minute || maxWarmPoolWorkers != 4 {
+		t.Fatalf("expected 30m idle TTL & 4 warm workers, got ttl=%v max=%d", warmWorkerIdleTTL, maxWarmPoolWorkers)
+	}
+
+	// 1. effectiveReuseSession defaults to true for non-worktree MCP calls and honors explicit false
+	f := false
+	tr := true
+	if !effectiveReuseSession(nil, false) {
+		t.Fatalf("expected omitted reuse_session to default true for non-worktree")
+	}
+	if effectiveReuseSession(nil, true) {
+		t.Fatalf("expected omitted reuse_session to default false for worktree")
+	}
+	if effectiveReuseSession(&f, false) {
+		t.Fatalf("expected explicit reuse_session=false to be respected")
+	}
+	if effectiveReuseSession(&tr, true) {
+		t.Fatalf("expected worktree=true to disable session reuse")
+	}
+
+	// 2. True LRU eviction preserves hot entries when exceeding maxCachedSessions
+	home := t.TempDir()
+	mgr := NewManager(home, home)
+	defer mgr.Close()
+
+	baseTime := time.Now().Add(-2 * time.Hour)
+	hotKey := makeSessionBucketKey("claude", home, "hot-bucket", "", true, 1, 2, "codex->claude")
+	coldKey := makeSessionBucketKey("claude", home, "cold-bucket-0", "", true, 1, 2, "codex->claude")
+
+	mgr.mu.Lock()
+	mgr.sessionCache[coldKey] = cachedSessionEntry{ConversationID: "sess-cold-0", LastUsed: baseTime}
+	mgr.sessionCache[hotKey] = cachedSessionEntry{ConversationID: "sess-hot", LastUsed: baseTime.Add(time.Minute)}
+	for i := 1; i < maxCachedSessions-1; i++ {
+		k := makeSessionBucketKey("codex", home, "bucket-"+string(rune('a'+(i%26)))+string(rune('0'+(i/26))), "", true, 1, 2, "agy->codex")
+		mgr.sessionCache[k] = cachedSessionEntry{ConversationID: "sess-fill", LastUsed: baseTime.Add(time.Duration(i+2) * time.Minute)}
+	}
+	mgr.mu.Unlock()
+
+	// Touch hotKey so its LastUsed becomes now; then store a brand-new key to trigger eviction of coldKey only.
+	if got := mgr.lookupSessionCache(hotKey); got != "sess-hot" {
+		t.Fatalf("expected hotKey lookup to return sess-hot, got %q", got)
+	}
+	newKey := makeSessionBucketKey("agy", home, "newest", "", true, 1, 2, "claude->agy")
+	mgr.storeSessionCache(newKey, "sess-newest")
+
+	if got := mgr.lookupSessionCache(hotKey); got != "sess-hot" {
+		t.Fatalf("expected hotKey to survive LRU eviction, got %q", got)
+	}
+	if got := mgr.lookupSessionCache(newKey); got != "sess-newest" {
+		t.Fatalf("expected newKey to be stored, got %q", got)
+	}
+	if got := mgr.lookupSessionCache(coldKey); got != "" {
+		t.Fatalf("expected oldest coldKey to be evicted by LRU, still got %q", got)
+	}
+
+	// 3. Tampered sessions.json containing flag-like conversation_id or expired record is safely ignored on load
+	badHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badHome, "mesh"), 0o700)
+	badRecs := []persistedSessionRecord{
+		{
+			Agent: "claude", Cwd: badHome, SessionKey: "bad", AutoApprove: true,
+			NextHop: 1, MaxHop: 2, NextChain: "codex->claude",
+			ConversationID: "--evil-flag", LastUsedUnix: time.Now().Unix(),
+		},
+		{
+			Agent: "claude", Cwd: badHome, SessionKey: "expired", AutoApprove: true,
+			NextHop: 1, MaxHop: 2, NextChain: "codex->claude",
+			ConversationID: "sess-expired", LastUsedUnix: time.Now().Add(-10 * 24 * time.Hour).Unix(),
+		},
+		{
+			Agent: "claude", Cwd: badHome, SessionKey: "good", AutoApprove: true,
+			NextHop: 1, MaxHop: 2, NextChain: "codex->claude",
+			ConversationID: "sess-valid-1", LastUsedUnix: time.Now().Add(365 * 24 * time.Hour).Unix(), // future timestamp must be clamped to now
+		},
+	}
+	raw, _ := json.Marshal(badRecs)
+	_ = os.WriteFile(filepath.Join(badHome, "mesh", sessionCacheFile), raw, 0o600)
+	mgrBad := NewManager(badHome, badHome)
+	defer mgrBad.Close()
+	if h := mgrBad.PoolHealth(); h.CachedSessions != 1 {
+		t.Fatalf("expected only 1 valid non-expired session loaded, got %d", h.CachedSessions)
+	}
+	goodKey := makeSessionBucketKey("claude", badHome, "good", "", true, 1, 2, "codex->claude")
+	mgrBad.mu.Lock()
+	clampedTS := mgrBad.sessionCache[goodKey].LastUsed
+	mgrBad.mu.Unlock()
+	if clampedTS.After(time.Now().Add(5 * time.Second)) {
+		t.Fatalf("expected future timestamp in sessions.json to be clamped to now, got %v", clampedTS)
+	}
+	if got := mgrBad.lookupSessionCache(goodKey); got != "sess-valid-1" {
+		t.Fatalf("expected valid session sess-valid-1 loaded, got %q", got)
+	}
+	// Compare-and-delete must NOT evict when expectedConvID mismatches a newer session ID
+	mgrBad.evictSessionCache(goodKey, "sess-older-mismatch")
+	if got := mgrBad.lookupSessionCache(goodKey); got != "sess-valid-1" {
+		t.Fatalf("expected mismatched evictSessionCache NOT to evict newer session, got %q", got)
+	}
+	mgrBad.evictSessionCache(goodKey, "sess-valid-1")
+	if got := mgrBad.lookupSessionCache(goodKey); got != "" {
+		t.Fatalf("expected matching evictSessionCache to clear goodKey, got %q", got)
 	}
 }

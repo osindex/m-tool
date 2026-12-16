@@ -46,7 +46,7 @@ description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-
 ## 后台派单模式：独立无界面子任务 / Worktree 并行（v2 守护协调器 + 常驻流式池）
 当目标 CLI 尚未在终端打开，或需要并行隔离改码时，使用后台派单工具：
 1. **短任务同步直调（10 秒 ~ 3 分钟）**：调用 ` + "`cli_run`" + `
-   - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`reuse_session: true`" + `（对 agy/claude 自动复用常驻双向 stream-json 进程，零冷启动；对 codex 自动续聊）、` + "`session_key`" + `（逻辑会话桶，如 ` + "`review`" + `）、` + "`conversation_id`" + ` 与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
+   - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`reuse_session`" + `（**非 worktree 模式默认 ` + "`true`" + `**：agy/claude 自动复用 30 分钟常驻双向 stream-json 进程池（最多 4 槽），codex 自动续聊，且会话 ID 持久化落盘 ` + "`sessions.json`" + ` 跨重启保留上下文缓存；需全新无缓存会话时显式传 ` + "`reuse_session: false`" + `）、` + "`session_key`" + `（逻辑会话桶，如 ` + "`review`" + `）、` + "`conversation_id`" + ` 与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
    - 返回精简 JSON：` + "`{id, status, execution_path, summary, conversation_id, changed_files, duration_ms}`" + `。
 2. **长任务 / 多 Agent 并行编排（3 ~ 30 分钟）**：
    - 先用 ` + "`cli_dispatch`" + ` 派单（MCore 协调器自动按「单端限流 + 全局并发上限」排队调度，并行改码请传 ` + "`worktree: true`" + `）；

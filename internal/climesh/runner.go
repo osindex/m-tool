@@ -41,6 +41,7 @@ type Manager struct {
 	mu                sync.Mutex
 	logMu             sync.Mutex
 	saveMu            sync.Mutex
+	sessionSaveMu     sync.Mutex // fixed lock order: sessionSaveMu -> mu (never reversed)
 	active            map[string]*runningTask
 	extraEnvFn        func() []string
 	onChangeFn        func()
@@ -53,7 +54,7 @@ type Manager struct {
 	slotNotify        chan struct{}
 	warmEnabled       bool
 	warmWorkers       map[sessionBucketKey]*warmWorker
-	sessionCache      map[sessionBucketKey]string
+	sessionCache      map[sessionBucketKey]cachedSessionEntry
 }
 
 type runningTask struct {
@@ -154,8 +155,9 @@ func (m *Manager) ResetWarmPool() int {
 			delete(m.warmWorkers, k)
 		}
 	}
-	m.sessionCache = map[sessionBucketKey]string{}
+	m.sessionCache = map[sessionBucketKey]cachedSessionEntry{}
 	m.mu.Unlock()
+	m.persistSessionCache()
 	for _, w := range toClose {
 		w.close()
 	}
@@ -366,26 +368,235 @@ func (m *Manager) retireWarmWorker(w *warmWorker) {
 	w.close()
 }
 
+func (m *Manager) sessionCachePathSafe() (meshDir, filePath string, err error) {
+	absHome, err := filepath.Abs(m.homeDir)
+	if err != nil {
+		return "", "", err
+	}
+	if realHome, rerr := filepath.EvalSymlinks(absHome); rerr == nil {
+		absHome = realHome
+	}
+	meshDir = filepath.Join(absHome, "mesh")
+	if info, lerr := os.Lstat(meshDir); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", fmt.Errorf("mesh 目录不安全")
+		}
+	}
+	filePath = filepath.Join(meshDir, sessionCacheFile)
+	if info, lerr := os.Lstat(filePath); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", "", fmt.Errorf("sessions.json 路径不安全")
+		}
+	}
+	return meshDir, filePath, nil
+}
+
+func (m *Manager) loadSessionCache() {
+	absHome, err := filepath.Abs(m.homeDir)
+	if err != nil {
+		return
+	}
+	if realHome, rerr := filepath.EvalSymlinks(absHome); rerr == nil {
+		absHome = realHome
+	}
+	// Open homeDir as an os.Root so kernel path resolution rejects symlinks in BOTH mesh/ and sessions.json atomically.
+	root, err := os.OpenRoot(absHome)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	f, err := root.Open(filepath.Join("mesh", sessionCacheFile))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		// Reject group/world-accessible sessions.json on POSIX systems.
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 1024*1024))
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var recs []persistedSessionRecord
+	if json.Unmarshal(raw, &recs) != nil {
+		return
+	}
+	now := time.Now()
+	recTime := func(r persistedSessionRecord) time.Time {
+		var ts time.Time
+		if r.LastUsedUnixNano > 0 {
+			ts = time.Unix(0, r.LastUsedUnixNano)
+		} else if r.LastUsedUnix > 0 {
+			ts = time.Unix(r.LastUsedUnix, 0)
+		} else {
+			return time.Time{}
+		}
+		// Clamp future timestamps (clock skew or tampering) so expiry/LRU can never be defeated.
+		if ts.After(now) {
+			ts = now
+		}
+		return ts
+	}
+	sort.Slice(recs, func(i, j int) bool { return recTime(recs[i]).After(recTime(recs[j])) })
+	loaded := make(map[sessionBucketKey]cachedSessionEntry, min(len(recs), maxCachedSessions))
+	for _, r := range recs {
+		if len(loaded) >= maxCachedSessions {
+			break
+		}
+		cid := strings.TrimSpace(r.ConversationID)
+		if cid == "" || validateSafeFlagValue("conversation_id", cid) != nil {
+			continue
+		}
+		lastUsed := recTime(r)
+		if lastUsed.IsZero() || now.Sub(lastUsed) > sessionCacheTTL {
+			continue
+		}
+		key := makeSessionBucketKey(r.Agent, r.Cwd, r.SessionKey, r.Model, r.AutoApprove, r.NextHop, r.MaxHop, r.NextChain)
+		if _, dup := loaded[key]; dup {
+			continue
+		}
+		loaded[key] = cachedSessionEntry{ConversationID: cid, LastUsed: lastUsed, LastPersisted: lastUsed}
+	}
+	m.mu.Lock()
+	m.sessionCache = loaded
+	m.mu.Unlock()
+}
+
+func (m *Manager) snapshotSessionCacheLocked() []persistedSessionRecord {
+	out := make([]persistedSessionRecord, 0, len(m.sessionCache))
+	for k, v := range m.sessionCache {
+		out = append(out, persistedSessionRecord{
+			Agent:            k.agent,
+			Cwd:              k.cwd,
+			SessionKey:       k.sessionKey,
+			Model:            k.model,
+			AutoApprove:      k.autoApprove,
+			NextHop:          k.nextHop,
+			MaxHop:           k.maxHop,
+			NextChain:        k.nextChain,
+			ConversationID:   v.ConversationID,
+			LastUsedUnix:     v.LastUsed.Unix(),
+			LastUsedUnixNano: v.LastUsed.UnixNano(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastUsedUnixNano > out[j].LastUsedUnixNano })
+	return out
+}
+
+// persistSessionCache linearizes disk writes strictly under sessionSaveMu -> mu so concurrent
+// mutations or ResetWarmPool can NEVER commit an older snapshot out of order.
+func (m *Manager) persistSessionCache() {
+	m.sessionSaveMu.Lock()
+	defer m.sessionSaveMu.Unlock()
+
+	_, p, err := m.sessionCachePathSafe()
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	recs := m.snapshotSessionCacheLocked()
+	m.mu.Unlock()
+
+	if len(recs) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	raw, merr := json.MarshalIndent(recs, "", "  ")
+	if merr != nil {
+		return
+	}
+	_ = fsutil.WriteSecretFileAtomic(p, raw, 0o600)
+}
+
 func (m *Manager) lookupSessionCache(key sessionBucketKey) string {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.sessionCache[key]
+	ent, ok := m.sessionCache[key]
+	if !ok {
+		m.mu.Unlock()
+		return ""
+	}
+	now := time.Now()
+	if now.Sub(ent.LastUsed) > sessionCacheTTL {
+		delete(m.sessionCache, key)
+		m.mu.Unlock()
+		m.persistSessionCache()
+		return ""
+	}
+	needPersist := now.Sub(ent.LastPersisted) >= time.Minute
+	ent.LastUsed = now
+	if needPersist {
+		ent.LastPersisted = now
+	}
+	m.sessionCache[key] = ent
+	cid := ent.ConversationID
+	m.mu.Unlock()
+	if needPersist {
+		m.persistSessionCache()
+	}
+	return cid
 }
 
 func (m *Manager) storeSessionCache(key sessionBucketKey, convID string) {
 	convID = strings.TrimSpace(convID)
-	if convID == "" {
+	if convID == "" || validateSafeFlagValue("conversation_id", convID) != nil {
+		return
+	}
+	now := time.Now()
+	m.mu.Lock()
+	m.sessionCache[key] = cachedSessionEntry{
+		ConversationID: convID,
+		LastUsed:       now,
+		LastPersisted:  now,
+	}
+	// True LRU eviction: evict only the oldest unused bucket(s) instead of wiping active sessions.
+	for len(m.sessionCache) > maxCachedSessions {
+		var oldestKey sessionBucketKey
+		var oldestTime time.Time
+		first := true
+		for k, v := range m.sessionCache {
+			if k == key {
+				continue
+			}
+			if first || v.LastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.LastUsed
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(m.sessionCache, oldestKey)
+	}
+	m.mu.Unlock()
+	m.persistSessionCache()
+}
+
+// evictSessionCache performs a compare-and-delete so a failed older run can never evict a newer
+// conversation ID stored by a concurrent successful run.
+func (m *Manager) evictSessionCache(key sessionBucketKey, expectedConvID string) {
+	expectedConvID = strings.TrimSpace(expectedConvID)
+	if expectedConvID == "" {
 		return
 	}
 	m.mu.Lock()
-	if len(m.sessionCache) >= maxCachedSessions {
-		m.sessionCache = map[sessionBucketKey]string{}
+	ent, ok := m.sessionCache[key]
+	if !ok || ent.ConversationID != expectedConvID {
+		m.mu.Unlock()
+		return
 	}
-	m.sessionCache[key] = convID
+	delete(m.sessionCache, key)
 	m.mu.Unlock()
+	m.persistSessionCache()
 }
 
-// NewManager creates a CLI Mesh manager anchored at homeDir with conservative anti-abuse limits & warm pooling.
+// NewManager creates a CLI Mesh manager anchored at homeDir with conservative anti-abuse limits,
+// warm persistent worker pooling, and disk-persisted LRU session continuity cache.
 func NewManager(homeDir, userHome string) *Manager {
 	if strings.TrimSpace(homeDir) == "" {
 		homeDir = config.DefaultHomeDir()
@@ -393,7 +604,7 @@ func NewManager(homeDir, userHome string) *Manager {
 	if strings.TrimSpace(userHome) == "" {
 		userHome, _ = os.UserHomeDir()
 	}
-	return &Manager{
+	mgr := &Manager{
 		homeDir:           homeDir,
 		userHome:          userHome,
 		active:            map[string]*runningTask{},
@@ -403,8 +614,10 @@ func NewManager(homeDir, userHome string) *Manager {
 		slotNotify:        make(chan struct{}),
 		warmEnabled:       true,
 		warmWorkers:       map[sessionBucketKey]*warmWorker{},
-		sessionCache:      map[sessionBucketKey]string{},
+		sessionCache:      map[sessionBucketKey]cachedSessionEntry{},
 	}
+	mgr.loadSessionCache()
+	return mgr
 }
 
 // TasksDir returns <homeDir>/mesh/tasks.
@@ -1360,6 +1573,11 @@ func (m *Manager) executeTask(
 		if !req.Worktree && rec.ConversationID != "" {
 			m.storeSessionCache(bucketKey, rec.ConversationID)
 		}
+	}
+	// Self-heal stale persisted sessions (compare-and-delete, never on timeout/cancel so a transient
+	// timeout or concurrent newer session ID is never wrongly evicted).
+	if rec.Status == StatusFailed && ctx.Err() == nil && explicitConvID == "" && strings.TrimSpace(req.ConversationID) != "" && !req.Worktree {
+		m.evictSessionCache(bucketKey, req.ConversationID)
 	}
 	if rec.Summary != "" {
 		rec.LastEvent = truncateString(strings.ReplaceAll(rec.Summary, "\n", " "), 240)

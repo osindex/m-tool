@@ -662,7 +662,7 @@ func (a *App) cliMeshDrawer() {
 					}
 					return "复用会话: 关"
 				}).
-					Tooltip("开启后 agy/claude 自动复用常驻双向 stream-json 进程（零冷启动），codex 自动续聊同一会话").
+					Tooltip("开启后 agy/claude 自动复用 30 分钟常驻双向 stream-json 进程池（最多 4 槽，零冷启动），codex 自动续聊；会话 ID 持久化落盘 sessions.json 跨重启保留上下文缓存").
 					Style(
 						stRowBtn,
 						s.When(a.meshReuseSession,

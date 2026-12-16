@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mcore/internal/climesh"
 )
@@ -21,7 +22,26 @@ func TestAppLiveTerminalBridge_SecurityInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer app.Close()
+	defer func() {
+		// Snapshot live PTY handles before Close so Windows ConPTY releases TempDir CWD locks cleanly before t.TempDir cleanup.
+		var terms []<-chan struct{}
+		for _, tab := range app.termTabs.Peek() {
+			if tab != nil {
+				if term := tab.Term.Peek(); term != nil {
+					terms = append(terms, term.Done())
+				}
+			}
+		}
+		app.Close()
+		deadline := time.After(2 * time.Second)
+		for _, ch := range terms {
+			select {
+			case <-ch:
+			case <-deadline:
+				return
+			}
+		}
+	}()
 
 	// Seed two tabs in wsRoot (one in a folder named "claude-demo"!) and one tab in wsOther.
 	tab1 := app.CreateTerminalTab(wsRoot)

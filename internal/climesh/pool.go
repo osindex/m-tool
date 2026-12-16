@@ -18,10 +18,32 @@ import (
 )
 
 const (
-	warmWorkerIdleTTL  = 8 * time.Minute
-	maxWarmPoolWorkers = 2
+	warmWorkerIdleTTL  = 30 * time.Minute
+	maxWarmPoolWorkers = 4
 	maxCachedSessions  = 64
+	sessionCacheFile   = "sessions.json"
+	sessionCacheTTL    = 7 * 24 * time.Hour
 )
+
+type cachedSessionEntry struct {
+	ConversationID string
+	LastUsed       time.Time
+	LastPersisted  time.Time
+}
+
+type persistedSessionRecord struct {
+	Agent            string `json:"agent"`
+	Cwd              string `json:"cwd"`
+	SessionKey       string `json:"session_key"`
+	Model            string `json:"model,omitempty"`
+	AutoApprove      bool   `json:"auto_approve"`
+	NextHop          int    `json:"next_hop"`
+	MaxHop           int    `json:"max_hop"`
+	NextChain        string `json:"next_chain"`
+	ConversationID   string `json:"conversation_id"`
+	LastUsedUnix     int64  `json:"last_used_unix"`
+	LastUsedUnixNano int64  `json:"last_used_unix_nano,omitempty"`
+}
 
 // sessionBucketKey identifies a logical conversation/worker slot for session reuse.
 // Includes exact canonical cwd (never lowercased on case-sensitive volumes) AND hop/chain context

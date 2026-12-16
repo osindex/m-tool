@@ -197,7 +197,7 @@ func mcpToolDefinitions() []map[string]any {
 					"cwd":             map[string]any{"type": "string", "description": "Workspace directory (must remain inside current session root)"},
 					"caller":          map[string]any{"type": "string", "description": "Optional calling CLI name (e.g. codex, claude, agy)"},
 					"conversation_id": map[string]any{"type": "string", "description": "Optional conversation/session ID to continue"},
-					"reuse_session":   map[string]any{"type": "boolean", "description": "Reuse a warm persistent stream-json worker (agy/claude) or cached session (codex) for zero cold-start multi-turn collaboration"},
+					"reuse_session":   map[string]any{"type": "boolean", "description": "Default true (unless worktree=true): reuse a warm 30m persistent stream-json worker (agy/claude) or disk-persisted session cache (codex) to preserve conversation context & prompt cache; pass false to force a fresh session"},
 					"session_key":     map[string]any{"type": "string", "description": "Optional logical session bucket (e.g. 'review', 'frontend') when reuse_session=true"},
 					"model":           map[string]any{"type": "string", "description": "Optional model override"},
 					"worktree":        map[string]any{"type": "boolean", "description": "Run in an isolated git worktree branch to avoid file conflicts"},
@@ -304,11 +304,21 @@ type mcpRunArgs struct {
 	Cwd            string `json:"cwd,omitempty"`
 	Caller         string `json:"caller,omitempty"`
 	ConversationID string `json:"conversation_id,omitempty"`
-	ReuseSession   bool   `json:"reuse_session,omitempty"`
+	ReuseSession   *bool  `json:"reuse_session,omitempty"`
 	SessionKey     string `json:"session_key,omitempty"`
 	Model          string `json:"model,omitempty"`
 	Worktree       bool   `json:"worktree,omitempty"`
 	TimeoutSec     int    `json:"timeout_sec,omitempty"`
+}
+
+func effectiveReuseSession(flag *bool, worktree bool) bool {
+	if worktree {
+		return false
+	}
+	if flag != nil {
+		return *flag
+	}
+	return true
 }
 
 type taskBrief struct {
@@ -415,7 +425,7 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 			Cwd:               safeCwd,
 			Caller:            in.Caller,
 			ConversationID:    in.ConversationID,
-			ReuseSession:      in.ReuseSession,
+			ReuseSession:      effectiveReuseSession(in.ReuseSession, in.Worktree),
 			SessionKey:        in.SessionKey,
 			Model:             in.Model,
 			Worktree:          in.Worktree,
@@ -451,7 +461,7 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 			Cwd:               safeCwd,
 			Caller:            in.Caller,
 			ConversationID:    in.ConversationID,
-			ReuseSession:      in.ReuseSession,
+			ReuseSession:      effectiveReuseSession(in.ReuseSession, in.Worktree),
 			SessionKey:        in.SessionKey,
 			Model:             in.Model,
 			Worktree:          in.Worktree,
