@@ -34,7 +34,17 @@ description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-
 - **claude (Claude Code)**：架构设计、复杂根因排查、严谨代码审查与重构。
 - **codex (Codex CLI)**：规格明确后的快速批量改码、补单元测试、自动化验证。
 
-## 工具选用（v2 守护协调器 + 常驻流式池）
+## 优先模式：直接介入正在对话的在线终端（保留 100% 现有上下文）
+当用户在 MCore 窗口里已经打开了另一个正在对话的 CLI 标签页（例如旁边开着 ` + "`claude`" + ` / ` + "`codex`" + ` / ` + "`agy`" + `），**优先使用在线终端桥接工具**，而不是冷启一个毫无上下文的独立子进程：
+1. ` + "`term_list`" + `：查看当前工作区内所有 MCore 交互终端标签（` + "`id`" + `、` + "`title`" + `、` + "`cli_tool`" + `、` + "`share_mode`" + `、` + "`readable`" + `、` + "`writable`" + `、` + "`is_self`" + `）。默认新建终端为 ` + "`🔒 隔离`" + `，仅用户手动点选 ` + "`👁 仅读`" + ` 或 ` + "`🔓 可介入`" + ` 的同工作区终端才会开放上下文读取/写入。
+2. ` + "`term_read`" + `：读取已开放共享的目标终端最近 120~400 行干净对话记录（已去 ANSI），先看懂对方与用户正在讨论的上下文，再发言。
+3. ` + "`term_send`" + `：向已授权 ` + "`🔓 可介入`" + ` 的目标正在对话终端发送单行净化跟进消息并提交（` + "`submit: true`" + `），等待增量回复稳定后返回 ` + "`reply`" + `！
+   - 若只想把草稿填进对方输入框让用户人工确认，可设 ` + "`submit: false`" + `（底层已强制单行去控制符，绝不会误触发回车执行）。
+   - 若目标终端未授权，先提醒用户在 MCore「CLI 互调」面板点击该终端的 ` + "`🔓 可介入`" + ` 按钮，再重试。
+   - 底层强制校验不可伪造终端令牌、同工作区隔离、禁止自发、禁止 A↔B 乒乓死锁循环（30 秒回发冷却）与禁止后台子任务（` + "`HOP>=1`" + `）越权写入。
+
+## 后台派单模式：独立无界面子任务 / Worktree 并行（v2 守护协调器 + 常驻流式池）
+当目标 CLI 尚未在终端打开，或需要并行隔离改码时，使用后台派单工具：
 1. **短任务同步直调（10 秒 ~ 3 分钟）**：调用 ` + "`cli_run`" + `
    - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`reuse_session: true`" + `（对 agy/claude 自动复用常驻双向 stream-json 进程，零冷启动；对 codex 自动续聊）、` + "`session_key`" + `（逻辑会话桶，如 ` + "`review`" + `）、` + "`conversation_id`" + ` 与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
    - 返回精简 JSON：` + "`{id, status, execution_path, summary, conversation_id, changed_files, duration_ms}`" + `。
@@ -293,8 +303,23 @@ func upsertCodexTOMLMCPServer(path, name, command string, args []string) error {
 		quotedArgs[i] = string(b)
 	}
 	cmdQuoted, _ := json.Marshal(command)
-	block := fmt.Sprintf("\n%s\n[mcp_servers.%s]\ncommand = %s\nargs = [%s]\n%s\n",
-		codexBlockStart, name, string(cmdQuoted), strings.Join(quotedArgs, ", "), codexBlockEnd)
+	// Codex CLI strips unlisted env vars from stdio MCP servers by default; explicitly allowlist
+	// MCore's terminal identity token & hop-guardrail env vars so live terminal intervention works in Codex.
+	envVars := []string{
+		EnvTerminalID,
+		EnvTerminalToken,
+		EnvHop,
+		EnvMaxHop,
+		EnvChain,
+		EnvCaller,
+	}
+	quotedEnvVars := make([]string, len(envVars))
+	for i, k := range envVars {
+		b, _ := json.Marshal(k)
+		quotedEnvVars[i] = string(b)
+	}
+	block := fmt.Sprintf("\n%s\n[mcp_servers.%s]\ncommand = %s\nargs = [%s]\nenv_vars = [%s]\n%s\n",
+		codexBlockStart, name, string(cmdQuoted), strings.Join(quotedArgs, ", "), strings.Join(quotedEnvVars, ", "), codexBlockEnd)
 
 	content := strings.TrimRight(existing, "\r\n")
 	if content != "" {

@@ -92,8 +92,12 @@ func TestRegisterAndUnregisterAllCLIsPreservesExistingConfig(t *testing.T) {
 		t.Fatalf("unexpected .claude.json: %s", string(rawClaude))
 	}
 	rawCodex, _ := os.ReadFile(codexConfigPath(fakeHome))
-	if !strings.Contains(string(rawCodex), `model = "gpt-6.2"`) || !strings.Contains(string(rawCodex), `[mcp_servers.mcore-cli-mesh]`) {
-		t.Fatalf("unexpected codex config.toml: %s", string(rawCodex))
+	if !strings.Contains(string(rawCodex), `model = "gpt-6.2"`) ||
+		!strings.Contains(string(rawCodex), `[mcp_servers.mcore-cli-mesh]`) ||
+		!strings.Contains(string(rawCodex), `env_vars = [`) ||
+		!strings.Contains(string(rawCodex), `"MCORE_TERMINAL_TOKEN"`) ||
+		!strings.Contains(string(rawCodex), `"MCORE_AGENT_HOP"`) {
+		t.Fatalf("unexpected codex config.toml (must preserve model and allowlist MCORE env_vars): %s", string(rawCodex))
 	}
 
 	// Unregister removes only MCore entries & keeps user entries intact
@@ -136,8 +140,8 @@ func TestMCPStdioInitializeToolsListAndStatus(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 5 {
-		t.Fatalf("expected 5 MCP tools, got %+v err=%v", listResp.Result.Tools, err)
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 8 {
+		t.Fatalf("expected 8 MCP tools, got %+v err=%v", listResp.Result.Tools, err)
 	}
 }
 

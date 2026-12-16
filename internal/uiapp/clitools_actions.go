@@ -283,6 +283,7 @@ func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 	if id == clitools.ToolAgy || id == clitools.ToolClaude || id == clitools.ToolCodex {
 		tab.CLITool.Set(string(id))
 		a.syncRememberedTab(tab)
+		a.syncTerminalShadow()
 	}
 	t.Send([]byte(cmd + "\r"))
 	a.focusActiveTerminal()

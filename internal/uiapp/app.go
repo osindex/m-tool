@@ -61,8 +61,9 @@ type ProbeResult struct {
 
 // App owns all reactive UI signals and coordinates Proxy, Terminal, Image Studio, Code Editor, and LLM Settings.
 type App struct {
-	HomeDir string
-	Window  *mygo.Window
+	HomeDir     string
+	Window      *mygo.Window
+	windowBound atomic.Bool
 
 	cfgMu sync.Mutex
 	cfg   config.Config
@@ -73,13 +74,13 @@ type App struct {
 	pendingPosts  []func()
 
 	// System Tray, Global Hotkey & Close/Minimize lifecycle
-	trayMu              sync.Mutex
-	tray                *mygo.Tray
-	hotkeyMu            sync.Mutex
-	registeredKey       string
-	registeredNotesKey  string
-	quitting            atomic.Bool
-	closeOnce           sync.Once
+	trayMu             sync.Mutex
+	tray               *mygo.Tray
+	hotkeyMu           sync.Mutex
+	registeredKey      string
+	registeredNotesKey string
+	quitting           atomic.Bool
+	closeOnce          sync.Once
 
 	// Floating Quick Notes Window (pure local text + image paste store)
 	notesWinMu     sync.Mutex
@@ -96,25 +97,38 @@ type App struct {
 	notesDragOver  *ui.Signal[bool]
 
 	// Multi-CLI Mesh v2 (Coordinator Daemon + Warm Stream-JSON Worker Pool + Anti-Abuse Limiter)
-	meshStateMu        sync.Mutex
-	meshMgr            *climesh.Manager
-	meshDaemon         *climesh.CoordinatorDaemon
-	meshReg            *ui.Signal[climesh.RegistrationStatus]
-	meshHealth         *ui.Signal[climesh.DaemonHealth]
-	meshTasks          *ui.Signal[[]climesh.TaskRecord]
-	meshSelectedTaskID *ui.Signal[string]
-	meshSelectedLogs   *ui.Signal[[]climesh.LogEvent]
-	showCLIMesh        *ui.Signal[bool]
-	meshTargetAgent    *ui.Signal[string]
-	meshPromptDraft    *ui.Signal[string]
-	meshUseWorktree    *ui.Signal[bool]
-	meshReuseSession   *ui.Signal[bool]
-	meshPollMu         sync.Mutex
-	meshPollCancel     context.CancelFunc
-	meshDrawerOpen     atomic.Bool
-	meshRunningCount   atomic.Int32
-	meshRefreshing     atomic.Bool
-	meshSelectedID     atomic.Value // string
+	meshStateMu             sync.Mutex
+	meshMgr                 *climesh.Manager
+	meshDaemon              *climesh.CoordinatorDaemon
+	meshReg                 *ui.Signal[climesh.RegistrationStatus]
+	meshHealth              *ui.Signal[climesh.DaemonHealth]
+	meshTasks               *ui.Signal[[]climesh.TaskRecord]
+	meshSelectedTaskID      *ui.Signal[string]
+	meshSelectedLogs        *ui.Signal[[]climesh.LogEvent]
+	showCLIMesh             *ui.Signal[bool]
+	meshTargetAgent         *ui.Signal[string]
+	meshPromptDraft         *ui.Signal[string]
+	meshUseWorktree         *ui.Signal[bool]
+	meshReuseSession        *ui.Signal[bool]
+	meshPollMu              sync.Mutex
+	meshPollCancel          context.CancelFunc
+	meshDrawerOpen          atomic.Bool
+	meshRunningCount        atomic.Int32
+	meshRefreshing          atomic.Bool
+	meshSelectedID          atomic.Value // string
+	meshLiveTermEnabled     *ui.Signal[bool]
+	meshLiveTermEnabledFlag atomic.Bool
+	meshLiveTabs            *ui.Signal[[]climesh.LiveTerminalInfo]
+	meshLiveTargetID        *ui.Signal[string]
+	meshLivePromptDraft     *ui.Signal[string]
+
+	// Thread-safe shadow registry of live PTY terminals (read by CoordinatorDaemon HTTP handlers off-UI)
+	termBridgeMu       sync.Mutex
+	termShadows        map[string]*termShadowEntry
+	termShadowOrder    []string
+	termShadowActiveID string
+	activeTermSends    map[string]string
+	recentTermSends    map[string]time.Time
 
 	// Navigation & Layout
 	activeNav    *ui.Signal[string]
@@ -148,13 +162,13 @@ type App struct {
 	userStoppedProxy         bool
 	proxyHealthProbe         func(ctx context.Context, httpAddr string) (time.Duration, int, error)
 	proxyRecentNodes         *ui.Signal[[]config.RecentNode]
-	proxyDragOver      *ui.Signal[bool]
-	proxyLatencies    *ui.Signal[map[string]ProbeResult]
-	proxyLogs         *ui.Signal[[]string]
-	proxyShowLogs     *ui.Signal[bool]
-	proxyShowPorts    *ui.Signal[bool]
-	proxyBusy         *ui.Signal[bool]
-	proxyBusyFlag     atomic.Bool
+	proxyDragOver            *ui.Signal[bool]
+	proxyLatencies           *ui.Signal[map[string]ProbeResult]
+	proxyLogs                *ui.Signal[[]string]
+	proxyShowLogs            *ui.Signal[bool]
+	proxyShowPorts           *ui.Signal[bool]
+	proxyBusy                *ui.Signal[bool]
+	proxyBusyFlag            atomic.Bool
 
 	// Multi-Terminal signals (multiple tabs with independent workspace dirs, direct/proxy & memory)
 	termMu           sync.Mutex
@@ -286,20 +300,20 @@ type App struct {
 	studioCancel      context.CancelFunc
 
 	// LLM & Proxy Settings signals
-	setProvider      *ui.Signal[string]
-	setBaseURL       *ui.Signal[string]
-	setAPIKey        *ui.Signal[string]
-	setChatModel     *ui.Signal[string]
-	setImageModel    *ui.Signal[string]
-	setVisionModel   *ui.Signal[string]
-	setSystemPrompt  *ui.Signal[string]
-	setLLMUseProxy   *ui.Signal[bool]
-	fetchingModels   *ui.Signal[bool]
-	setSOCKSListen   *ui.Signal[string]
-	setHTTPListen    *ui.Signal[string]
-	setPACListen     *ui.Signal[string]
-	setRemoteDNS     *ui.Signal[string]
-	setProxyDirs     *ui.Signal[[]string]
+	setProvider       *ui.Signal[string]
+	setBaseURL        *ui.Signal[string]
+	setAPIKey         *ui.Signal[string]
+	setChatModel      *ui.Signal[string]
+	setImageModel     *ui.Signal[string]
+	setVisionModel    *ui.Signal[string]
+	setSystemPrompt   *ui.Signal[string]
+	setLLMUseProxy    *ui.Signal[bool]
+	fetchingModels    *ui.Signal[bool]
+	setSOCKSListen    *ui.Signal[string]
+	setHTTPListen     *ui.Signal[string]
+	setPACListen      *ui.Signal[string]
+	setRemoteDNS      *ui.Signal[string]
+	setProxyDirs      *ui.Signal[[]string]
 	setWorkspace      *ui.Signal[string]
 	setTheme          *ui.Signal[string]
 	setThemePreset    *ui.Signal[string]
@@ -367,11 +381,11 @@ func New(homeDir string) (*App, error) {
 		navOrder:     ui.NewSignalFunc(normalizeNavOrder(cfg.NavOrder), slices.Equal),
 		sidebarWidth: ui.NewSignal[float32](248),
 
-		proxyCatalog:      ui.NewSignalFunc(proxy.Catalog{}, nil),
-		proxySourceFilter: ui.NewSignal(""),
-		proxySearch:       ui.NewSignal(""),
-		selectedNodeID:    ui.NewSignal(cfg.LastNodeID),
-		proxySnap:         ui.NewSignalFunc(proxy.Snapshot{State: "未连接", Mode: proxy.Mode(cfg.ProxyMode)}, nil),
+		proxyCatalog:             ui.NewSignalFunc(proxy.Catalog{}, nil),
+		proxySourceFilter:        ui.NewSignal(""),
+		proxySearch:              ui.NewSignal(""),
+		selectedNodeID:           ui.NewSignal(cfg.LastNodeID),
+		proxySnap:                ui.NewSignalFunc(proxy.Snapshot{State: "未连接", Mode: proxy.Mode(cfg.ProxyMode)}, nil),
 		proxyMode:                ui.NewSignal(cfg.ProxyMode),
 		proxyAutoStart:           ui.NewSignal(cfg.AutoStartOnDrop),
 		proxyAutoReconnect:       ui.NewSignal(config.BoolOr(cfg.AutoReconnect, true)),
@@ -385,12 +399,12 @@ func New(homeDir string) (*App, error) {
 		proxyFailoverPrimaryName: ui.NewSignal(""),
 		proxyHealthStatus:        ui.NewSignal(""),
 		proxyRecentNodes:         ui.NewSignalFunc(append([]config.RecentNode(nil), cfg.RecentNodes...), nil),
-		proxyDragOver:      ui.NewSignal(false),
-		proxyLatencies:    ui.NewSignalFunc(map[string]ProbeResult{}, nil),
-		proxyLogs:         ui.NewSignalFunc([]string(nil), slices.Equal),
-		proxyShowLogs:     ui.NewSignal(false),
-		proxyShowPorts:    ui.NewSignal(false),
-		proxyBusy:         ui.NewSignal(false),
+		proxyDragOver:            ui.NewSignal(false),
+		proxyLatencies:           ui.NewSignalFunc(map[string]ProbeResult{}, nil),
+		proxyLogs:                ui.NewSignalFunc([]string(nil), slices.Equal),
+		proxyShowLogs:            ui.NewSignal(false),
+		proxyShowPorts:           ui.NewSignal(false),
+		proxyBusy:                ui.NewSignal(false),
 
 		termTabs:          ui.NewSignalFunc([]*TerminalTab(nil), nil),
 		activeTermID:      ui.NewSignal(""),
@@ -494,20 +508,20 @@ func New(homeDir string) (*App, error) {
 		studioChatInput:   ui.NewSignal(""),
 		studioChatBusy:    ui.NewSignal(false),
 
-		setProvider:     ui.NewSignal(string(cfg.Provider)),
-		setBaseURL:      ui.NewSignal(cfg.BaseURL),
-		setAPIKey:       ui.NewSignal(cfg.APIKey),
-		setChatModel:    ui.NewSignal(cfg.Model),
-		setImageModel:   ui.NewSignal(initImgModel),
-		setVisionModel:  ui.NewSignal(cfg.VisionModel),
-		setSystemPrompt: ui.NewSignal(cfg.SystemPrompt),
-		setLLMUseProxy:  ui.NewSignal(cfg.LLMUseProxy),
-		fetchingModels:  ui.NewSignal(false),
-		setSOCKSListen:  ui.NewSignal(cfg.SOCKSListen),
-		setHTTPListen:   ui.NewSignal(cfg.HTTPListen),
-		setPACListen:    ui.NewSignal(cfg.PACListen),
-		setRemoteDNS:    ui.NewSignal(cfg.RemoteDNS),
-		setProxyDirs:     ui.NewSignalFunc(append([]string(nil), cfg.ProxyDirs...), slices.Equal),
+		setProvider:       ui.NewSignal(string(cfg.Provider)),
+		setBaseURL:        ui.NewSignal(cfg.BaseURL),
+		setAPIKey:         ui.NewSignal(cfg.APIKey),
+		setChatModel:      ui.NewSignal(cfg.Model),
+		setImageModel:     ui.NewSignal(initImgModel),
+		setVisionModel:    ui.NewSignal(cfg.VisionModel),
+		setSystemPrompt:   ui.NewSignal(cfg.SystemPrompt),
+		setLLMUseProxy:    ui.NewSignal(cfg.LLMUseProxy),
+		fetchingModels:    ui.NewSignal(false),
+		setSOCKSListen:    ui.NewSignal(cfg.SOCKSListen),
+		setHTTPListen:     ui.NewSignal(cfg.HTTPListen),
+		setPACListen:      ui.NewSignal(cfg.PACListen),
+		setRemoteDNS:      ui.NewSignal(cfg.RemoteDNS),
+		setProxyDirs:      ui.NewSignalFunc(append([]string(nil), cfg.ProxyDirs...), slices.Equal),
 		setWorkspace:      ui.NewSignal(cfg.WorkspaceDir),
 		setTheme:          ui.NewSignal(cfg.Theme),
 		setThemePreset:    ui.NewSignal(cfg.ThemePreset),
@@ -539,22 +553,29 @@ func New(homeDir string) (*App, error) {
 		notesEditDraft: ui.NewSignal(""),
 		notesDragOver:  ui.NewSignal(false),
 
-		meshMgr:            climesh.NewManager(homeDir, ""),
-		meshReg:            ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
-		meshHealth:         ui.NewSignalFunc(climesh.DaemonHealth{Limiter: climesh.DefaultLimiterConfig()}, nil),
-		meshTasks:          ui.NewSignalFunc([]climesh.TaskRecord(nil), nil),
-		meshSelectedTaskID: ui.NewSignal(""),
-		meshSelectedLogs:   ui.NewSignalFunc([]climesh.LogEvent(nil), nil),
-		showCLIMesh:        ui.NewSignal(false),
-		meshTargetAgent:    ui.NewSignal(string(clitools.ToolAgy)),
-		meshPromptDraft:    ui.NewSignal(""),
-		meshUseWorktree:    ui.NewSignal(false),
-		meshReuseSession:   ui.NewSignal(true),
-		availableRelease: ui.NewSignal[*updater.ReleaseInfo](nil),
-		updateChecking:   ui.NewSignal(false),
-		updateInstalling: ui.NewSignal(false),
-		updateStatus:     ui.NewSignal(""),
-		updateProgress:   ui.NewSignal(""),
+		meshMgr:             climesh.NewManager(homeDir, ""),
+		meshReg:             ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
+		meshHealth:          ui.NewSignalFunc(climesh.DaemonHealth{Limiter: climesh.DefaultLimiterConfig()}, nil),
+		meshTasks:           ui.NewSignalFunc([]climesh.TaskRecord(nil), nil),
+		meshSelectedTaskID:  ui.NewSignal(""),
+		meshSelectedLogs:    ui.NewSignalFunc([]climesh.LogEvent(nil), nil),
+		showCLIMesh:         ui.NewSignal(false),
+		meshTargetAgent:     ui.NewSignal(string(clitools.ToolAgy)),
+		meshPromptDraft:     ui.NewSignal(""),
+		meshUseWorktree:     ui.NewSignal(false),
+		meshReuseSession:    ui.NewSignal(true),
+		meshLiveTermEnabled: ui.NewSignal(true),
+		meshLiveTabs:        ui.NewSignalFunc([]climesh.LiveTerminalInfo(nil), nil),
+		meshLiveTargetID:    ui.NewSignal(""),
+		meshLivePromptDraft: ui.NewSignal(""),
+		termShadows:         make(map[string]*termShadowEntry),
+		activeTermSends:     make(map[string]string),
+		recentTermSends:     make(map[string]time.Time),
+		availableRelease:    ui.NewSignal[*updater.ReleaseInfo](nil),
+		updateChecking:      ui.NewSignal(false),
+		updateInstalling:    ui.NewSignal(false),
+		updateStatus:        ui.NewSignal(""),
+		updateProgress:      ui.NewSignal(""),
 	}
 
 	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
@@ -570,9 +591,16 @@ func New(homeDir string) (*App, error) {
 	})
 
 	a.termUseProxyFlag.Store(cfg.TerminalUseProxy)
+	a.meshLiveTermEnabledFlag.Store(true)
 	a.meshSelectedID.Store("")
 	a.meshMgr.SetExtraEnvFunc(a.meshExtraEnv)
-	a.meshMgr.SetOnChange(a.refreshCLIMeshTasksOnly)
+	a.meshMgr.SetOnChange(func() {
+		// Guard early startup callbacks before UI context/window exists (eliminates off-UI Signal races).
+		if a.uiCtxPtr.Load() == nil && !a.windowBound.Load() {
+			return
+		}
+		a.refreshCLIMeshTasksOnly()
+	})
 	a.startCLIMeshDaemon()
 
 	a.initChatSessions()
@@ -581,11 +609,11 @@ func New(homeDir string) (*App, error) {
 	a.syncFailoverStateLocked()
 	a.reloadWorkspaceTree()
 	a.refreshCLITools()
-	a.refreshCLIMesh()
+	a.meshReg.Set(climesh.DetectRegistration(a.cliUserHome))
+	a.meshHealth.Set(a.currentMeshHealth())
 	a.refreshDevTools()
 	a.startLanShareEngine()
 	a.startProxyHealthWatchdog()
-	a.startCLIMeshPoller()
 	return a, nil
 }
 
@@ -646,6 +674,12 @@ func (a *App) Close() {
 	})
 }
 
+// SetWindow binds the main OS window safely before starting background UI pollers.
+func (a *App) SetWindow(w *mygo.Window) {
+	a.Window = w
+	a.windowBound.Store(w != nil)
+}
+
 func (a *App) post(fn func()) {
 	if fn == nil {
 		return
@@ -655,7 +689,7 @@ func (a *App) post(fn func()) {
 		return
 	}
 	// In windowed runtime before the first View() frame, queue callbacks instead of mutating UI Signals off-thread.
-	if a.Window != nil {
+	if a.windowBound.Load() {
 		a.pendingPostMu.Lock()
 		if ctx := a.uiCtxPtr.Load(); ctx != nil {
 			a.pendingPostMu.Unlock()
@@ -840,9 +874,16 @@ func (a *App) View() {
 		a.RefreshTray()
 	})
 
-	// Mirror CLI Mesh drawer open state for background poller (avoid off-UI Signal reads).
+	// Mirror CLI Mesh drawer open state & live-terminal bridge toggle for background goroutines.
 	ui.Watch(a.showCLIMesh.Get, func(on, prev bool) {
 		a.meshDrawerOpen.Store(on)
+	})
+	ui.Watch(a.meshLiveTermEnabled.Get, func(on, prev bool) {
+		a.meshLiveTermEnabledFlag.Store(on)
+		a.syncTerminalShadow()
+	})
+	ui.Watch(a.activeTermID.Get, func(_, _ string) {
+		a.syncTerminalShadow()
 	})
 
 	// Persist terminal proxy injection toggle.

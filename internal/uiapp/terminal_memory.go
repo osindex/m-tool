@@ -177,6 +177,7 @@ func (a *App) RememberTerminalTab(tab *TerminalTab, customName, overrideCLI stri
 		if strings.TrimSpace(customName) != "" {
 			tab.Title.Set(name)
 		}
+		a.syncTerminalShadow()
 	}
 	a.persistSavedTerminals(list)
 	a.termMemoryNote.Set("")
@@ -253,6 +254,7 @@ func (a *App) RenameSavedTerminal(id, newName string) {
 			tab.Title.Set(newName)
 		}
 	}
+	a.syncTerminalShadow()
 	a.persistSavedTerminals(list)
 	a.toast("已重命名记忆终端: " + newName)
 }

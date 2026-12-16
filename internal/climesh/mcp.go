@@ -259,6 +259,42 @@ func mcpToolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "term_list",
+			"description": "List all open interactive MCore terminal tabs (ID, title, dir, running CLI such as claude/codex/agy, active/writable status, and recent preview). ALWAYS call this first when collaborating with another CLI already chatting in MCore so you preserve its live conversation context.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "term_read",
+			"description": "Read the live conversation screen and scrollback of an open interactive MCore terminal tab (clean text, ANSI stripped) so you can see what the user and the other CLI are currently discussing.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target"},
+				"properties": map[string]any{
+					"target":     map[string]any{"type": "string", "description": "Target terminal ID (e.g. term-1), CLI name (claude/codex/agy), or title substring"},
+					"tail_lines": map[string]any{"type": "integer", "description": "Recent lines to read (default 120, max 400)"},
+				},
+			},
+		},
+		{
+			"name":        "term_send",
+			"description": "Directly intervene in an ALREADY-RUNNING interactive MCore terminal tab (preserving its full ongoing conversation context!). Pastes a clean single-line message into the target CLI's active prompt, optionally presses Enter, and waits for its incremental reply delta. Cannot target your own terminal, tabs outside your workspace, or tabs not explicitly authorized as 🔓 可介入.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target", "message"},
+				"properties": map[string]any{
+					"target":      map[string]any{"type": "string", "description": "Target terminal ID (e.g. term-2), CLI name (claude/codex/agy), or title substring"},
+					"message":     map[string]any{"type": "string", "description": "Follow-up question, instruction, or context handoff to inject into the live conversation"},
+					"submit":      map[string]any{"type": "boolean", "description": "Default true: press Enter to submit after pasting; set false to only pre-fill draft"},
+					"wait_reply":  map[string]any{"type": "boolean", "description": "Default true: wait for the target CLI to finish replying and return the incremental reply delta"},
+					"idle_sec":    map[string]any{"type": "integer", "description": "Seconds of screen stability to treat reply as settled (default 4, range 2..20)"},
+					"timeout_sec": map[string]any{"type": "integer", "description": "Max seconds to wait for reply (default 120, range 5..600)"},
+				},
+			},
+		},
 	}
 }
 
@@ -528,6 +564,62 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		}
 		canceled := mgr.Cancel(tid)
 		return toolJSONResp(req.ID, map[string]any{"task_id": tid, "canceled": canceled, "via": "standalone"}, false)
+
+	case "term_list":
+		var empty struct{}
+		if err := decodeStrictJSON(params.Arguments, &empty); err != nil {
+			return toolErrorResp(req.ID, "invalid term_list arguments: "+err.Error())
+		}
+		if daemon == nil {
+			return toolErrorResp(req.ID, "未连接到正在运行的 MCore 桌面端守护进程，无法读取在线交互终端（请在 MCore 窗口内使用，或改用 cli_run 后台派单）")
+		}
+		termToken := strings.TrimSpace(os.Getenv(EnvTerminalToken))
+		hp := localHop("")
+		tabs, derr := daemon.ListTerminals(ctx, termToken, hp)
+		if derr != nil {
+			return toolErrorResp(req.ID, derr.Error())
+		}
+		return toolJSONResp(req.ID, map[string]any{
+			"terminals": tabs,
+		}, false)
+
+	case "term_read":
+		var in struct {
+			Target    string `json:"target"`
+			TailLines int    `json:"tail_lines,omitempty"`
+		}
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid term_read arguments: "+err.Error())
+		}
+		if daemon == nil {
+			return toolErrorResp(req.ID, "未连接到正在运行的 MCore 桌面端守护进程，无法读取在线交互终端")
+		}
+		termToken := strings.TrimSpace(os.Getenv(EnvTerminalToken))
+		hp := localHop("")
+		info, content, derr := daemon.ReadTerminal(ctx, termToken, hp, in.Target, in.TailLines)
+		if derr != nil {
+			return toolErrorResp(req.ID, derr.Error())
+		}
+		return toolJSONResp(req.ID, map[string]any{
+			"terminal": info,
+			"content":  content,
+		}, false)
+
+	case "term_send":
+		var in TermSendRequest
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid term_send arguments: "+err.Error())
+		}
+		if daemon == nil {
+			return toolErrorResp(req.ID, "未连接到正在运行的 MCore 桌面端守护进程，无法向在线交互终端发消息")
+		}
+		termToken := strings.TrimSpace(os.Getenv(EnvTerminalToken))
+		hp := localHop("")
+		res, derr := daemon.SendToTerminal(ctx, termToken, hp, in)
+		if derr != nil {
+			return toolErrorResp(req.ID, derr.Error())
+		}
+		return toolJSONResp(req.ID, res, false)
 
 	default:
 		return toolErrorResp(req.ID, "unknown tool: "+params.Name)

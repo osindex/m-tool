@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
 )
@@ -85,16 +86,18 @@ func hasLocalClaudeOAuth(userHome string) bool {
 // TerminalTab represents one independent embedded PTY terminal session bound to its own
 // workspace directory and Direct/Proxy network mode.
 type TerminalTab struct {
-	ID       string
-	Title    *ui.Signal[string]
-	Dir      *ui.Signal[string]
-	UseProxy *ui.Signal[bool]
-	HasProxy *ui.Signal[bool]
-	CLITool  *ui.Signal[string]
-	MemoryID *ui.Signal[string]
-	Term     *ui.Signal[*terminal.Terminal]
-	Err      *ui.Signal[string]
-	viewEl   ui.Element
+	ID        string
+	Token     string // Daemon-issued 256-bit random caller identity token (rotated on restart)
+	Title     *ui.Signal[string]
+	Dir       *ui.Signal[string]
+	UseProxy  *ui.Signal[bool]
+	HasProxy  *ui.Signal[bool]
+	CLITool   *ui.Signal[string]
+	MeshShare *ui.Signal[string] // "" (private/isolated) | "read" | "allow"
+	MemoryID  *ui.Signal[string]
+	Term      *ui.Signal[*terminal.Terminal]
+	Err       *ui.Signal[string]
+	viewEl    ui.Element
 }
 
 func (a *App) currentTerminalFont() terminal.Font {
@@ -480,20 +483,28 @@ func (a *App) createTerminalTabWithOpts(dir string, useProxy bool, customTitle, 
 	id := fmt.Sprintf("term-%d", a.termCounter)
 	a.termMu.Unlock()
 
+	tok := newTerminalToken()
+	env = append(env,
+		climesh.EnvTerminalID+"="+id,
+		climesh.EnvTerminalToken+"="+tok,
+	)
+
 	title := strings.TrimSpace(customTitle)
 	if title == "" {
 		title = a.makeTerminalTitle(dir)
 	}
 	tab := &TerminalTab{
-		ID:       id,
-		Title:    ui.NewSignal(title),
-		Dir:      ui.NewSignal(dir),
-		UseProxy: ui.NewSignal(useProxy),
-		HasProxy: ui.NewSignal(injected),
-		CLITool:  ui.NewSignal(strings.TrimSpace(cliTool)),
-		MemoryID: ui.NewSignal(strings.TrimSpace(memoryID)),
-		Term:     ui.NewSignal[*terminal.Terminal](nil),
-		Err:      ui.NewSignal(""),
+		ID:        id,
+		Token:     tok,
+		Title:     ui.NewSignal(title),
+		Dir:       ui.NewSignal(dir),
+		UseProxy:  ui.NewSignal(useProxy),
+		HasProxy:  ui.NewSignal(injected),
+		CLITool:   ui.NewSignal(strings.TrimSpace(cliTool)),
+		MeshShare: ui.NewSignal(climesh.TermSharePrivate),
+		MemoryID:  ui.NewSignal(strings.TrimSpace(memoryID)),
+		Term:      ui.NewSignal[*terminal.Terminal](nil),
+		Err:       ui.NewSignal(""),
 	}
 
 	t, err := terminal.New(terminal.Options{
@@ -517,6 +528,7 @@ func (a *App) createTerminalTabWithOpts(dir string, useProxy bool, customTitle, 
 		return append(append([]*TerminalTab(nil), cur...), tab)
 	})
 	a.activeTermID.Set(tab.ID)
+	a.syncTerminalShadow()
 	return tab
 }
 
@@ -551,6 +563,7 @@ func (a *App) RenameTerminalTab(id, newName string) {
 			if memID := strings.TrimSpace(tab.MemoryID.Peek()); memID != "" {
 				a.RenameSavedTerminal(memID, newName)
 			}
+			a.syncTerminalShadow()
 			a.toast("已重命名终端: " + newName)
 			if tab.viewEl.Valid() {
 				tab.viewEl.Focus()
@@ -583,6 +596,7 @@ func (a *App) MoveTerminalTab(id string, delta int) {
 	next := append([]*TerminalTab(nil), cur...)
 	next[idx], next[target] = next[target], next[idx]
 	a.termTabs.Set(next)
+	a.syncTerminalShadow()
 }
 
 func (a *App) terminalTabIndex(id string) (idx, total int) {
@@ -661,6 +675,8 @@ func (a *App) cdTabToDir(tab *TerminalTab, dir string) {
 		return
 	}
 	tab.Dir.Set(dir)
+	// Revoke live mesh sharing when a tab switches to a different directory (prevents cross-workspace leakage).
+	tab.MeshShare.Set(climesh.TermSharePrivate)
 	if base := filepath.Base(dir); base != "" && base != "." {
 		tab.Title.Set(base)
 	}
@@ -672,6 +688,7 @@ func (a *App) cdTabToDir(tab *TerminalTab, dir string) {
 		}
 	}
 	a.syncRememberedTab(tab)
+	a.syncTerminalShadow()
 	a.toast("当前终端已切换到目录: " + filepath.Base(dir))
 }
 
@@ -710,6 +727,7 @@ func (a *App) closeTerminalTab(id string) {
 			a.activeTermID.Set(next[newIdx].ID)
 		}
 	}
+	a.syncTerminalShadow()
 }
 
 func (a *App) closeAllTerminals() {
@@ -721,6 +739,7 @@ func (a *App) closeAllTerminals() {
 	}
 	a.termTabs.Set(nil)
 	a.activeTermID.Set("")
+	a.syncTerminalShadow()
 }
 
 func (a *App) restartActiveTerminal() {
@@ -733,8 +752,17 @@ func (a *App) restartActiveTerminal() {
 		_ = old.Close()
 		tab.Term.Set(nil)
 	}
+	// Revoke prior sharing & CLI tag and rotate per-tab token on every terminal restart.
+	tab.MeshShare.Set(climesh.TermSharePrivate)
+	tab.CLITool.Set("")
+	tab.Token = newTerminalToken()
+
 	useProxy := tab.UseProxy.Peek()
 	env, injected := a.BuildTerminalEnv(useProxy)
+	env = append(env,
+		climesh.EnvTerminalID+"="+tab.ID,
+		climesh.EnvTerminalToken+"="+tab.Token,
+	)
 	dir := tab.Dir.Peek()
 	if dir == "" {
 		dir = a.activeWorkspaceDir()
@@ -751,12 +779,14 @@ func (a *App) restartActiveTerminal() {
 	})
 	if err != nil {
 		tab.Err.Set(err.Error())
+		a.syncTerminalShadow()
 		return
 	}
 	a.syncTerminalTheme(t)
 	tab.Err.Set("")
 	tab.HasProxy.Set(injected)
 	tab.Term.Set(t)
+	a.syncTerminalShadow()
 	a.toast("已重启终端: " + tab.Title.Peek())
 }
 
@@ -1267,8 +1297,8 @@ func (a *App) terminalView() {
 					for _, item := range a.cliStatuses.Peek() {
 						st := item
 						if st.Installed {
-							ui.Button("▶ " + string(st.ID)).
-								Tooltip("在当前激活的终端标签页中启动 " + st.Name + " (" + st.BinaryPath + ")").
+							ui.Button("▶ "+string(st.ID)).
+								Tooltip("在当前激活的终端标签页中启动 "+st.Name+" ("+st.BinaryPath+")").
 								Style(stPillBtn, s.BorderColor(s.Palette.Success)).
 								OnClick(func() { a.LaunchCLIToolInTerminal(st.ID) })
 						} else {
@@ -1277,7 +1307,7 @@ func (a *App) terminalView() {
 								label = "安装中 " + string(st.ID) + "…"
 							}
 							ui.Button(label).
-								Tooltip(st.InstallCmd + "（安装后自动写入配置）").
+								Tooltip(st.InstallCmd+"（安装后自动写入配置）").
 								Disabled(func() bool { return a.cliInstalling.Get() != "" }).
 								Style(stPillBtn, s.BorderColor(s.Palette.Warning), s.TextColor(s.Palette.Warning)).
 								OnClick(func() { a.InstallAndConfigureCLITool(st.ID) })
@@ -1349,7 +1379,9 @@ func (a *App) terminalView() {
 							s.TextColor(s.Palette.InverseText),
 							s.FontWeight(s.Semibold),
 						),
-						s.When(func() bool { return !a.showCLIMesh.Get() && a.runningCLIMeshCount() == 0 && a.meshReg.Get().FullyRegistered() },
+						s.When(func() bool {
+							return !a.showCLIMesh.Get() && a.runningCLIMeshCount() == 0 && a.meshReg.Get().FullyRegistered()
+						},
 							s.BorderColor(s.Palette.Success),
 							s.TextColor(s.Palette.Success),
 						),

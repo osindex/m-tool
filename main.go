@@ -55,7 +55,7 @@ func main() {
 			Vibrancy:       mygo.VibrancySidebar,
 			Content:        ui.View(app.View),
 		})
-		app.Window = win
+		app.SetWindow(win)
 
 		if err := app.InitTray(); err != nil {
 			log.Printf("初始化系统托盘失败（将按普通窗口运行）: %v", err)

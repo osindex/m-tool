@@ -39,6 +39,7 @@ func (a *App) startCLIMeshDaemon() {
 	if err != nil {
 		return
 	}
+	d.SetTerminalBridge(a)
 	a.meshStateMu.Lock()
 	old := a.meshDaemon
 	a.meshDaemon = d
@@ -47,7 +48,11 @@ func (a *App) startCLIMeshDaemon() {
 		old.Close()
 	}
 	h := d.Health()
-	a.post(func() { a.meshHealth.Set(h) })
+	if a.uiCtxPtr.Load() != nil || a.windowBound.Load() {
+		a.post(func() { a.meshHealth.Set(h) })
+	} else {
+		a.meshHealth.Set(h)
+	}
 }
 
 func (a *App) currentMeshHealth() climesh.DaemonHealth {
@@ -132,6 +137,7 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 		}
 		a.meshRunningCount.Store(int32(running))
 		health := a.currentMeshHealth()
+		liveTabs, _ := a.ListTerminals(climesh.TermCallerContext{IsInternalUI: true})
 
 		// Auto-select the newest running task if drawer is open and user hasn't picked one yet.
 		activeSel := selID
@@ -153,6 +159,7 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 			}
 			a.meshHealth.Set(health)
 			a.meshTasks.Set(tasks)
+			a.meshLiveTabs.Set(liveTabs)
 			if activeSel != selID && activeSel != "" && a.meshSelectedTaskID.Peek() == "" {
 				a.meshSelectedID.Store(activeSel)
 				a.meshSelectedTaskID.Set(activeSel)
@@ -432,11 +439,11 @@ func (a *App) cliMeshDrawer() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 					ui.Text("限流保护:").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 					for _, preset := range []struct {
-						label     string
-						maxTotal  int
-						maxPer    int
-						interval  int
-						tip       string
+						label    string
+						maxTotal int
+						maxPer   int
+						interval int
+						tip      string
 					}{
 						{"防封保守 (1/端·总2)", 2, 1, 1500, "适合 Claude Max / ChatGPT OAuth 个人订阅：单端严格串行、总并发≤2、间隔1.5s"},
 						{"均衡 (1/端·总3)", 3, 1, 1000, "三家各 1 并发同时协作，兼顾效率与账号安全"},
@@ -460,6 +467,171 @@ func (a *App) cliMeshDrawer() {
 							).
 							OnClick(func() { a.setCLIMeshLimiterPreset(p.maxTotal, p.maxPer, p.interval, p.label) })
 					}
+				})
+			})
+
+			// Live Interactive Terminal Bridge Section (intervene directly in ongoing conversations with full context)
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(8, 10),
+				s.Radius(8),
+				s.Gap(6),
+				s.Background(s.Palette.Background),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.BorderStrong),
+			).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						ui.Text("💬 介入正在对话的终端（共享实时上下文）").Style(s.FontSize(12), s.FontWeight(s.Semibold))
+						ui.Text("在任意 CLI 直接说「去看看旁边 claude/codex/agy 终端在聊啥并回复它」即可调用 term_list / term_read / term_send").Style(stMuted)
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Button(func() string {
+							if a.meshLiveTermEnabled.Get() {
+								return "🔓 允许 CLI 介入终端: 开"
+							}
+							return "🔒 允许 CLI 介入终端: 关"
+						}).
+							Tooltip("开启后，同工作区的其他 AI CLI 可访问你手动授权为「👁 仅读」或「🔓 可介入」的在线终端；新建终端默认「🔒 隔离」防止误操作 Shell").
+							Style(
+								stPillBtn,
+								s.When(a.meshLiveTermEnabled,
+									s.Background(s.Palette.Selection),
+									s.BorderColor(s.Palette.Success),
+									s.TextColor(s.Palette.Success),
+									s.FontWeight(s.Semibold),
+								),
+							).
+							OnClick(func() {
+								next := !a.meshLiveTermEnabled.Peek()
+								a.meshLiveTermEnabled.Set(next)
+								if next {
+									a.toast("已开启「允许 CLI 介入在线终端」总开关")
+								} else {
+									a.toast("已关闭「允许 CLI 介入在线终端」总开关（暂停所有 CLI 跨终端读写）")
+								}
+							})
+					})
+				})
+
+				ui.DynamicOn(func() string {
+					var b strings.Builder
+					fmt.Fprintf(&b, "en=%v|act=%s|tgt=%s|", a.meshLiveTermEnabled.Get(), a.activeTermID.Get(), a.meshLiveTargetID.Get())
+					for _, t := range a.meshLiveTabs.Get() {
+						fmt.Fprintf(&b, "%s:%s:%s:%s:%v:%v:%v:%s;", t.ID, t.Title, t.CLITool, t.ShareMode, t.Active, t.Alive, t.Writable, t.PreviewTail)
+					}
+					return b.String()
+				}, func(_ string) {
+					tabs := a.meshLiveTabs.Peek()
+					activeID := a.activeTermID.Peek()
+					targetID := a.meshLiveTargetID.Peek()
+					if len(tabs) == 0 {
+						ui.Text("暂无已打开的交互终端（新建多个终端并启动 claude / codex / agy，给需要协作的终端点「🔓 可介入」即可让它们直接互相介入对话）").Style(stMuted)
+						return
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+						for _, item := range tabs {
+							info := item
+							isSel := targetID == info.ID
+							cardStyle := s.Of(stToolRow, s.Padding(5, 9), s.Align(s.Center), s.Gap(6))
+							if isSel {
+								cardStyle = s.Of(cardStyle, s.Background(s.Palette.Selection), s.BorderColor(s.Palette.Accent))
+							}
+							ui.Row().Style(cardStyle).Children(func() {
+								ui.Column().Style(s.Gap(1)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+										ui.Text(info.Title).Style(s.FontSize(11), s.FontWeight(s.Semibold))
+										if info.CLITool != "" {
+											ui.Badge(info.CLITool).Style(stBadgeAccent)
+										} else {
+											ui.Badge("Shell")
+										}
+										if info.Active {
+											ui.Badge("当前").Style(stBadgeSuccess)
+										}
+										ui.Text(info.ID).Style(stMuted)
+									})
+									if info.PreviewTail != "" {
+										ui.Text(info.PreviewTail).Style(stMuted, s.NoWrap(true))
+									}
+								})
+								ui.Row().Style(s.Align(s.Center), s.Gap(3)).Children(func() {
+									// Explicit 3-state per-tab opt-in permission pills (default: 🔒 隔离)
+									for _, opt := range []struct {
+										mode  string
+										label string
+										tip   string
+									}{
+										{climesh.TermSharePrivate, "🔒 隔离", "默认隔离：其他 CLI 不可读取此终端屏幕，也不可写入"},
+										{climesh.TermShareRead, "👁 仅读", "仅读共享：同工作区其他 CLI 可通过 term_read 读取此终端上下文，但禁止写入"},
+										{climesh.TermShareAllow, "🔓 可介入", "允许介入：同工作区其他 CLI 可读取上下文并通过 term_send 直接向此终端发消息"},
+									} {
+										o := opt
+										selected := info.ShareMode == o.mode
+										btnStyle := s.Of(stRowBtn, s.Padding(2, 6), s.FontSize(10))
+										if selected {
+											switch o.mode {
+											case climesh.TermShareAllow:
+												btnStyle = s.Of(btnStyle, s.Background(s.Palette.Selection), s.BorderColor(s.Palette.Success), s.TextColor(s.Palette.Success), s.FontWeight(s.Semibold))
+											case climesh.TermShareRead:
+												btnStyle = s.Of(btnStyle, s.Background(s.Palette.Selection), s.BorderColor(s.Palette.Accent), s.TextColor(s.Palette.Accent), s.FontWeight(s.Semibold))
+											default:
+												btnStyle = s.Of(btnStyle, s.Background(s.Palette.Selection), s.BorderColor(s.Palette.BorderStrong), s.FontWeight(s.Semibold))
+											}
+										}
+										ui.Button(o.label).
+											Tooltip(o.tip).
+											Style(btnStyle).
+											OnClick(func() { a.SetTerminalMeshShare(info.ID, o.mode) })
+									}
+
+									if info.ID != activeID && info.Alive {
+										ui.Button("📋 带上下文切过去").
+											Tooltip("截取当前终端最近对话上下文（单行净化），粘贴到「" + info.Title + "」输入框并切换过去（不自动回车）").
+											Style(stRowBtn).
+											OnClick(func() { a.HandOffActiveTerminalContextTo(info.ID, false) })
+									}
+									if info.Alive {
+										selLbl := "选为目标"
+										if isSel {
+											selLbl = "✓ 已选"
+										}
+										ui.Button(selLbl).
+											Style(stGhostBtn).
+											OnClick(func() { a.meshLiveTargetID.Set(info.ID) })
+									}
+								})
+							})
+						}
+					})
+				})
+
+				ui.Show(func() bool { return len(a.meshLiveTabs.Get()) > 0 }, func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						ui.Text(func() string {
+							tid := a.meshLiveTargetID.Get()
+							if tid != "" {
+								for _, t := range a.meshLiveTabs.Get() {
+									if t.ID == tid {
+										return "介入目标: " + t.Title
+									}
+								}
+							}
+							return "介入目标: 自动选其他可介入终端"
+						}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+						ui.TextInput(a.meshLivePromptDraft).
+							Placeholder("直接往目标正在对话的终端里插话/补充上下文（保留该终端已有对话记忆）").
+							OnSubmit(func() { a.SendLiveTerminalMessageFromUI(true) }).
+							Label("在线终端介入消息").
+							Style(s.Grow(1), s.MinWidth(220))
+						ui.Button("仅填入草稿").
+							Tooltip("粘贴到目标终端输入框但不按回车").
+							Style(stRowBtn).
+							OnClick(func() { a.SendLiveTerminalMessageFromUI(false) })
+						ui.PrimaryButton("💬 发送并介入").
+							Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+							OnClick(func() { a.SendLiveTerminalMessageFromUI(true) })
+					})
 				})
 			})
 
@@ -674,12 +846,12 @@ func (a *App) cliMeshDrawer() {
 					// Inspector Header
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6)).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-							ui.Text("📋 任务详情与实时日志 · " + cur.ID).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+							ui.Text("📋 任务详情与实时日志 · "+cur.ID).Style(s.FontSize(12), s.FontWeight(s.Semibold))
 							if cur.PID > 0 && cur.Status == climesh.StatusRunning {
 								ui.Badge(fmt.Sprintf("PID %d", cur.PID)).Style(stBadgeAccent)
 							}
 							if cur.ConversationID != "" {
-								ui.Text("会话: "+cur.ConversationID).Style(stMuted)
+								ui.Text("会话: " + cur.ConversationID).Style(stMuted)
 							}
 						})
 						ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {

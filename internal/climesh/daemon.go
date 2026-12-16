@@ -71,6 +71,9 @@ type CoordinatorDaemon struct {
 	srv       *http.Server
 	ln        net.Listener
 
+	bridgeMu   sync.RWMutex
+	termBridge TerminalBridge
+
 	closeOnce sync.Once
 }
 
@@ -110,6 +113,9 @@ func StartCoordinatorDaemon(mgr *Manager) (*CoordinatorDaemon, error) {
 	mux.HandleFunc("/v1/tasks", d.withAuth(d.handleListTasks))
 	mux.HandleFunc("/v1/tasks/", d.withAuth(d.handleTaskSubroute))
 	mux.HandleFunc("/v1/pool/reset", d.withAuth(d.handlePoolReset))
+	mux.HandleFunc("/v1/terminals", d.withAuth(d.handleListTerminals))
+	mux.HandleFunc("/v1/terminals/read", d.withAuth(d.handleReadTerminal))
+	mux.HandleFunc("/v1/terminals/send", d.withAuth(d.handleSendTerminal))
 
 	d.srv = &http.Server{
 		Handler:           mux,
@@ -151,6 +157,27 @@ func (d *CoordinatorDaemon) Addr() string {
 		return ""
 	}
 	return d.addr
+}
+
+// SetTerminalBridge attaches (or clears) the live in-process MCore PTY terminal bridge
+// so CLIs can inspect and intervene directly in running interactive terminal conversations.
+func (d *CoordinatorDaemon) SetTerminalBridge(b TerminalBridge) {
+	if d == nil {
+		return
+	}
+	d.bridgeMu.Lock()
+	d.termBridge = b
+	d.bridgeMu.Unlock()
+}
+
+func (d *CoordinatorDaemon) getTerminalBridge() TerminalBridge {
+	if d == nil {
+		return nil
+	}
+	d.bridgeMu.RLock()
+	b := d.termBridge
+	d.bridgeMu.RUnlock()
+	return b
 }
 
 // Health returns a local snapshot of daemon & worker pool status (including HMAC identity proof).
@@ -203,7 +230,9 @@ func (d *CoordinatorDaemon) Close() {
 	d.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = d.srv.Shutdown(ctx)
+		if err := d.srv.Shutdown(ctx); err != nil {
+			_ = d.srv.Close()
+		}
 		_ = d.ln.Close()
 
 		// Remove daemon.json ONLY if it still contains this daemon's token (never clobber a newer instance).
@@ -528,6 +557,113 @@ func (d *CoordinatorDaemon) handlePoolReset(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"closed_workers": closed})
 }
 
+func (d *CoordinatorDaemon) parseTermCaller(r *http.Request) (TermCallerContext, error) {
+	hp, err := parseHopHeaders(r)
+	if err != nil {
+		return TermCallerContext{}, err
+	}
+	return TermCallerContext{
+		TerminalToken: strings.TrimSpace(r.Header.Get(hdrTerminalToken)),
+		SessionRoot:   hp.SessionRoot,
+		Hop:           hp.Hop,
+		IsInternalUI:  false,
+	}, nil
+}
+
+func (d *CoordinatorDaemon) handleListTerminals(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getTerminalBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 在线终端桥接未就绪（请确保 MCore 桌面窗口处于运行状态）"})
+		return
+	}
+	caller, herr := d.parseTermCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	tabs, err := b.ListTerminals(caller)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	if tabs == nil {
+		tabs = []LiveTerminalInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"terminals": tabs,
+	})
+}
+
+func (d *CoordinatorDaemon) handleReadTerminal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getTerminalBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 在线终端桥接未就绪（请确保 MCore 桌面窗口处于运行状态）"})
+		return
+	}
+	caller, herr := d.parseTermCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	var in struct {
+		Target    string `json:"target"`
+		TailLines int    `json:"tail_lines,omitempty"`
+	}
+	if err := decodeBodyStrict(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	info, content, err := b.ReadTerminal(caller, in.Target, in.TailLines)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"terminal": info,
+		"content":  content,
+	})
+}
+
+func (d *CoordinatorDaemon) handleSendTerminal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getTerminalBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 在线终端桥接未就绪（请确保 MCore 桌面窗口处于运行状态）"})
+		return
+	}
+	caller, herr := d.parseTermCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	if caller.Hop >= 1 {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "禁止后台子任务（MCORE_AGENT_HOP>=1）直接向在线交互终端写入介入消息"})
+		return
+	}
+	var in TermSendRequest
+	if err := decodeBodyStrict(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := b.SendToTerminal(r.Context(), caller, in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // DaemonClient connects a thin MCP stdio bridge to the running MCore Coordinator Daemon.
 type DaemonClient struct {
 	baseURL string
@@ -744,4 +880,38 @@ func (c *DaemonClient) Cancel(ctx context.Context, id string) (bool, error) {
 	}
 	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+id+"/cancel", nil, nil, &resp)
 	return resp.Canceled, err
+}
+
+func termHeaders(termToken string, hp HopPropagation) map[string]string {
+	h := hopHeadersFromProp(hp)
+	if tok := strings.TrimSpace(termToken); tok != "" {
+		h[hdrTerminalToken] = tok
+	}
+	return h
+}
+
+func (c *DaemonClient) ListTerminals(ctx context.Context, termToken string, hp HopPropagation) ([]LiveTerminalInfo, error) {
+	var resp struct {
+		Terminals []LiveTerminalInfo `json:"terminals"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/v1/terminals", termHeaders(termToken, hp), nil, &resp)
+	return resp.Terminals, err
+}
+
+func (c *DaemonClient) ReadTerminal(ctx context.Context, termToken string, hp HopPropagation, target string, tailLines int) (LiveTerminalInfo, string, error) {
+	var resp struct {
+		Terminal LiveTerminalInfo `json:"terminal"`
+		Content  string           `json:"content"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/v1/terminals/read", termHeaders(termToken, hp), map[string]any{
+		"target":     target,
+		"tail_lines": tailLines,
+	}, &resp)
+	return resp.Terminal, resp.Content, err
+}
+
+func (c *DaemonClient) SendToTerminal(ctx context.Context, termToken string, hp HopPropagation, req TermSendRequest) (TermSendResult, error) {
+	var res TermSendResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/terminals/send", termHeaders(termToken, hp), req, &res)
+	return res, err
 }

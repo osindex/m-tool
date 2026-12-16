@@ -49,6 +49,8 @@ func (a *App) StartBackgroundTasks() {
 	}
 	a.ReconnectLastProxy()
 	a.CheckForUpdates(false)
+	a.refreshCLIMesh()
+	a.startCLIMeshPoller()
 }
 
 // CheckForUpdates queries GitHub Releases (osindex/m-tool) or custom manifest URL.
