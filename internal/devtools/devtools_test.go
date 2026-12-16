@@ -3,6 +3,7 @@ package devtools
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -64,7 +65,11 @@ func TestDetectAllHostTools(t *testing.T) {
 
 func TestCustomBindingAndWindowsAliasSkip(t *testing.T) {
 	dir := t.TempDir()
-	fakePy := filepath.Join(dir, "python.exe")
+	binName := "python"
+	if runtime.GOOS == "windows" {
+		binName = "python.exe"
+	}
+	fakePy := filepath.Join(dir, binName)
 	if err := os.WriteFile(fakePy, []byte("stub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
