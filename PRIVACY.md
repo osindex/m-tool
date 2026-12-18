@@ -5,7 +5,8 @@
 ## Data Collection & Telemetry
 
 - **No Telemetry or Analytics**: MCore does **not** collect, transmit, or sell any usage telemetry, crash analytics, keystrokes, terminal content, code files, notes, or personal data to the maintainers or any third-party analytics service.
-- **Local-Only Storage**: Configuration (`data/config.json`), quick notes (`data/notes/`), CLI mesh task logs (`data/mesh/`), and remembered terminal presets are stored strictly on your local disk under the MCore data directory.
+- **Local-Only Storage**: Configuration (`data/config.json`), quick notes (`data/notes/`), CLI mesh task logs (`data/mesh/`), unified memory cards & indexed local CLI transcripts (`data/memory/`), and remembered terminal presets are stored strictly on your local disk under the MCore data directory.
+- **Unified Local Memory & Optional Browser Sync**: MCore indexes local AI CLI transcripts (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`) and MCore chats/notes purely on-device for fast workspace-isolated search and MCP recall. The optional **MCore Memo** Chrome/Edge extension communicates strictly over `http://127.0.0.1` using a dedicated 256-bit pairing token, never sends data to any remote server, and marks captured web conversations as local-only (`mcp_visible: false`) by default so untrusted web content is never exposed to local CLIs unless explicitly authorized by the user.
 
 ## Network Connections
 

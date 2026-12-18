@@ -26,16 +26,18 @@ import (
 	"mcore/internal/devtools"
 	"mcore/internal/lanshare"
 	"mcore/internal/llm"
+	"mcore/internal/memory"
 	"mcore/internal/notes"
 	"mcore/internal/proxy"
 	"mcore/internal/studio"
 	"mcore/internal/updater"
 )
 
-// Nav section IDs (8 focused modules, no login gate).
+// Nav section IDs (9 focused modules, no login gate).
 const (
 	NavProxy    = "proxy"
 	NavChat     = "chat"
+	NavMemory   = "memory"
 	NavTerminal = "terminal"
 	NavLanShare = "lanshare"
 	NavDevTools = "devtools"
@@ -348,6 +350,40 @@ type App struct {
 	updateCheckSucceeded atomic.Bool
 	updateProxyRetried   atomic.Bool
 	appVersionOverride   string
+
+	// Unified Local Memory Library (Pure-Go BM25 + Cross-CLI Sync + Isolated Chrome Extension WebSync)
+	memEngine         *memory.Engine
+	memWebSync        *memory.WebSyncServer
+	memAppCtx         context.Context
+	memAppCancel      context.CancelFunc
+	memWG             sync.WaitGroup
+	memPollMu         sync.Mutex
+	memPollCancel     context.CancelFunc
+	memSyncingFlag    atomic.Bool
+	memExtractingFlag atomic.Bool
+	memSearch         *ui.Signal[string]
+	memSourceFilter   *ui.Signal[string]
+	memScopeFilter    *ui.Signal[string]
+	memHits           *ui.Signal[[]memory.SearchHit]
+	memStats          *ui.Signal[memory.SyncStats]
+	memSelectedKind   *ui.Signal[string]
+	memSelectedID     *ui.Signal[string]
+	memSelectedCard   *ui.Signal[*memory.MemoryCard]
+	memSelectedConv   *ui.Signal[*memory.ConversationRecord]
+	memSplitPos       *ui.Signal[float32]
+	memSyncing        *ui.Signal[bool]
+	memExtracting     *ui.Signal[bool]
+	memShowNewCard    *ui.Signal[bool]
+	memCardTitle      *ui.Signal[string]
+	memCardContent    *ui.Signal[string]
+	memCardCategory   *ui.Signal[string]
+	memCardScope      *ui.Signal[string]
+	memCardTags       *ui.Signal[string]
+	memShowWebSync    *ui.Signal[bool]
+	memWebSyncOn      *ui.Signal[bool]
+	memWebSyncPort    *ui.Signal[string]
+	memWebSyncAddr    *ui.Signal[string]
+	memWebSyncToken   *ui.Signal[string]
 }
 
 // New initializes config, proxy manager, catalog, and reactive UI signals.
@@ -584,6 +620,30 @@ func New(homeDir string) (*App, error) {
 		updateProgress:      ui.NewSignal(""),
 		updateDismissedVer:  ui.NewSignal(""),
 		updateLastChecked:   ui.NewSignal(""),
+
+		memSearch:       ui.NewSignal(""),
+		memSourceFilter: ui.NewSignal("all"),
+		memScopeFilter:  ui.NewSignal("all"),
+		memHits:         ui.NewSignalFunc([]memory.SearchHit(nil), nil),
+		memStats:        ui.NewSignalFunc(memory.SyncStats{}, nil),
+		memSelectedKind: ui.NewSignal(""),
+		memSelectedID:   ui.NewSignal(""),
+		memSelectedCard: ui.NewSignal[*memory.MemoryCard](nil),
+		memSelectedConv: ui.NewSignal[*memory.ConversationRecord](nil),
+		memSplitPos:     ui.NewSignal[float32](360),
+		memSyncing:      ui.NewSignal(false),
+		memExtracting:   ui.NewSignal(false),
+		memShowNewCard:  ui.NewSignal(false),
+		memCardTitle:    ui.NewSignal(""),
+		memCardContent:  ui.NewSignal(""),
+		memCardCategory: ui.NewSignal(memory.CategoryDecision),
+		memCardScope:    ui.NewSignal(memory.ScopeWorkspace),
+		memCardTags:     ui.NewSignal(""),
+		memShowWebSync:  ui.NewSignal(false),
+		memWebSyncOn:    ui.NewSignal(false), // becomes true only after memWebSync.Start() actually succeeds
+		memWebSyncPort:  ui.NewSignal(fmt.Sprintf("%d", cfg.MemoryWebSyncPort)),
+		memWebSyncAddr:  ui.NewSignal(""),
+		memWebSyncToken: ui.NewSignal(""),
 	}
 
 	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
@@ -600,6 +660,21 @@ func New(homeDir string) (*App, error) {
 			a.appendProxyLog(line)
 		})
 	})
+
+	a.memAppCtx, a.memAppCancel = context.WithCancel(context.Background())
+	a.memEngine = memory.NewEngine(homeDir, a.cliUserHome)
+	a.memWebSync = memory.NewWebSyncServer(a.memEngine)
+	a.memWebSync.SetOnSync(func(rec memory.ConversationRecord) {
+		if a.memAppCtx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			a.refreshMemoryView()
+			a.toast("已同步网页对话: " + rec.Title)
+		})
+	})
+	a.memWebSyncToken.Set(a.memWebSync.Token())
+	a.refreshMemoryView()
 
 	a.termUseProxyFlag.Store(cfg.TerminalUseProxy)
 	a.meshLiveTermEnabledFlag.Store(true)
@@ -662,6 +737,7 @@ func (a *App) Close() {
 		a.cancelStudioGenerate()
 		a.stopCLIMeshPoller()
 		a.stopUpdatePoller()
+		a.stopMemoryBackground()
 		a.meshStateMu.Lock()
 		meshDaemon := a.meshDaemon
 		a.meshDaemon = nil
@@ -971,7 +1047,7 @@ func (a *App) View() {
 		}
 	})
 
-	// Keyboard shortcuts to switch the 8 workspaces (following user's nav order).
+	// Keyboard shortcuts to switch the 9 workspaces (following user's nav order).
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activateNavAt(0) })
 	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activateNavAt(1) })
 	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activateNavAt(2) })
@@ -979,7 +1055,8 @@ func (a *App) View() {
 	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activateNavAt(4) })
 	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activateNavAt(5) })
 	ui.Shortcut(ui.Cmd, ui.Key7, func() { a.activateNavAt(6) })
-	ui.Shortcut(ui.Cmd, ui.Key8, func() { a.activeNav.Set(NavSettings) })
+	ui.Shortcut(ui.Cmd, ui.Key8, func() { a.activateNavAt(7) })
+	ui.Shortcut(ui.Cmd, ui.Key9, func() { a.activeNav.Set(NavSettings) })
 
 	ui.Box().Style(stFill).Children(func() {
 		ui.Split(a.sidebarWidth, a.sidebarView, a.mainAreaView).
@@ -1015,6 +1092,8 @@ func (a *App) mainAreaView() {
 					switch nav {
 					case NavChat:
 						a.chatView()
+					case NavMemory:
+						a.memoryView()
 					case NavLanShare:
 						a.lanShareView()
 					case NavDevTools:
@@ -1072,6 +1151,7 @@ func (a *App) SetWorkspaceDir(chosen string) {
 	}
 	a.reloadWorkspaceTree()
 	a.reloadProxyCatalog()
+	a.refreshMemoryView()
 }
 
 func (a *App) pickWorkspaceDir() {

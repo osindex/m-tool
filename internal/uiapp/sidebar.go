@@ -18,6 +18,7 @@ var DefaultNavOrder = []string{
 	NavProxy,
 	NavTerminal,
 	NavChat,
+	NavMemory,
 	NavLanShare,
 	NavDevTools,
 	NavStudio,
@@ -32,6 +33,8 @@ func navDisplayLabel(id string) string {
 		return "终端"
 	case NavChat:
 		return "对话"
+	case NavMemory:
+		return "记忆库"
 	case NavLanShare:
 		return "局域网"
 	case NavDevTools:
@@ -234,6 +237,10 @@ func (a *App) sidebarView() {
 									case NavChat:
 										ui.Show(a.chatStreaming, func() {
 											ui.Text("生成中").Style(stSoftInfo)
+										})
+									case NavMemory:
+										ui.Show(a.memWebSyncOn, func() {
+											ui.Text("同步").Style(stSoftSuccess)
 										})
 									case NavLanShare:
 										ui.Show(func() bool {

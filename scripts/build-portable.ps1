@@ -77,6 +77,13 @@ $pluginManifest = @{
 } | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $stagingPluginDir "plugin.json"), $pluginManifest, [System.Text.UTF8Encoding]::new($false))
 
+$extSrcDir = Join-Path $appDir "extensions\mcore-memo-chrome"
+if (Test-Path $extSrcDir) {
+    $stagingExtDir = Join-Path $stagingDir "extensions"
+    New-Item -ItemType Directory -Force -Path $stagingExtDir | Out-Null
+    Copy-Item -Path $extSrcDir -Destination $stagingExtDir -Recurse -Force
+}
+
 if (Test-Path $zipPath) {
     Remove-Item -Force $zipPath
 }

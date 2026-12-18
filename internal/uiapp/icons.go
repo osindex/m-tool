@@ -15,6 +15,9 @@ var (
 	// AI Chat
 	icNavChat = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.25h10a1.25 1.25 0 0 1 1.25 1.25v6.25A1.25 1.25 0 0 1 13 12H6.5L3.25 14v-2H3a1.25 1.25 0 0 1-1.25-1.25V4.5A1.25 1.25 0 0 1 3 3.25Z"/></svg>`))
 
+	// Unified Memory Library (stacked geometric layers / memory vault)
+	icNavMemory = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.25 13.75 5.25 8 8.25 2.25 5.25 8 2.25Z"/><path d="M2.25 8.25 8 11.25 13.75 8.25"/><path d="M2.25 11.25 8 14.25 13.75 11.25"/></svg>`))
+
 	// LAN Transfer & Chat (two synced nodes / transfer arrows)
 	icNavLan = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.25h10M10.75 3 13 5.25 10.75 7.5M13 10.75H3M5.25 8.5 3 10.75 5.25 13"/></svg>`))
 
@@ -42,6 +45,8 @@ func navIconFor(id string) *ui.SVG {
 		return icNavTerminal
 	case NavChat:
 		return icNavChat
+	case NavMemory:
+		return icNavMemory
 	case NavLanShare:
 		return icNavLan
 	case NavDevTools:

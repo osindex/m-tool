@@ -83,6 +83,13 @@ jobs:
           } | ConvertTo-Json -Depth 4
           [System.IO.File]::WriteAllText((Join-Path $pluginDir "plugin.json"), $pluginManifest, [System.Text.UTF8Encoding]::new($false))
 
+          # Bundle open-source Chrome/Edge MV3 Memory Sync extension
+          if (Test-Path "extensions/mcore-memo-chrome") {
+            $extStage = Join-Path $stage "extensions"
+            New-Item -ItemType Directory -Force -Path $extStage | Out-Null
+            Copy-Item "extensions/mcore-memo-chrome" $extStage -Recurse -Force
+          }
+
           # Prepare minimal unsigned payload containing ONLY the PE executables for SignPath signing
           $unsignedPluginDir = "dist-win-unsigned\plugins\mihomo"
           New-Item -ItemType Directory -Force -Path "dist-win-unsigned", $unsignedPluginDir | Out-Null

@@ -23,9 +23,14 @@ go tool mygo vet .
 CGO_ENABLED=0 go test -count=1 ./...
 
 PLUGIN_DIR="resources/darwin/plugins/mihomo"
-rm -rf "resources/darwin/plugins"
+EXT_RES_DIR="resources/darwin/extensions"
+rm -rf "resources/darwin/plugins" "${EXT_RES_DIR}"
 mkdir -p "${PLUGIN_DIR}"
-trap 'rm -rf "resources/darwin/plugins"' EXIT
+trap 'rm -rf "resources/darwin/plugins" "${EXT_RES_DIR}"' EXIT
+if [[ -d "extensions/mcore-memo-chrome" ]]; then
+  mkdir -p "${EXT_RES_DIR}"
+  cp -R "extensions/mcore-memo-chrome" "${EXT_RES_DIR}/"
+fi
 
 echo "==> Building universal mcore-plugin-mihomo (arm64 + amd64)..."
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o "${PLUGIN_DIR}/mcore-plugin-mihomo-arm64" ./cmd/mcore-plugin-mihomo

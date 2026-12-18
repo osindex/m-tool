@@ -26,6 +26,7 @@ import (
 	"mcore/internal/config"
 	"mcore/internal/lanshare"
 	"mcore/internal/llm"
+	"mcore/internal/memory"
 	"mcore/internal/notes"
 	"mcore/internal/proxy"
 	"mcore/internal/studio"
@@ -1325,5 +1326,67 @@ func TestBackupProxyAutoFailover(t *testing.T) {
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestMemoryLibraryViewAndWebSync(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	// Seed a workspace memory card directly through the engine
+	_, err = app.MemoryEngine().UpsertCard(memory.MemoryCard{
+		Scope:      memory.ScopeWorkspace,
+		Workspace:  ws,
+		Category:   memory.CategoryRule,
+		Title:      "纯 Go 零 CGO 约束",
+		Content:    "所有新增模块必须保证 CGO_ENABLED=0 可直接交叉编译。",
+		Tags:       []string{"go", "build"},
+		Pinned:     true,
+		MCPVisible: true,
+	})
+	if err != nil {
+		t.Fatalf("seed memory card failed: %v", err)
+	}
+
+	tt := ui.NewTester(app.View, 1280, 820)
+	if err := tt.Click("记忆库"); err != nil {
+		t.Fatalf("click 记忆库: %v", err)
+	}
+	if !tt.HasText("↻ 同步本地 CLI") || !tt.HasText("+ 新建记忆") || !tt.HasText("纯 Go 零 CGO 约束") {
+		t.Fatalf("expected memory library toolbar & seeded card, texts=%q", tt.Texts())
+	}
+
+	// Open Chrome/Edge Web Sync pairing drawer
+	if err := tt.Click("🌐 网页同步"); err != nil {
+		t.Fatalf("click 🌐 网页同步: %v", err)
+	}
+	if !tt.HasText("Chrome / Edge 网页对话自动同步（MCore Memo 扩展）") || !tt.HasText("复制 Token") {
+		t.Fatalf("expected web sync pairing panel, texts=%q", tt.Texts())
+	}
+
+	// Open New Memory Card drawer
+	if err := tt.Click("+ 新建记忆"); err != nil {
+		t.Fatalf("click + 新建记忆: %v", err)
+	}
+	if !tt.HasText("新建长期记忆卡片") || !tt.HasText("保存记忆卡片") {
+		t.Fatalf("expected new card form, texts=%q", tt.Texts())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in Memory Library: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in Memory Library: %v", se)
 	}
 }

@@ -53,6 +53,12 @@ description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-
    - 用 ` + "`cli_status`" + ` 查看实时状态与协调器常驻池健康度；
    - 用 ` + "`cli_wait`" + ` 等待结果汇总；失控或超时用 ` + "`cli_cancel`" + ` 秒级中止（走协调器进程内取消，杜绝 PID 误杀）。
 
+## 跨工具共享记忆库（MCore Unified Memory）
+所有本地 CLI（` + "`claude`" + ` / ` + "`codex`" + ` / ` + "`agy`" + `）与 MCore 桌面端共享同一套纯本地记忆库（严格按当前工作区自动隔离）：
+1. ` + "`memory_timeline`" + `：新开会话或接手其他工具的进度时，先查看当前工作区的置顶规则卡片与最近跨工具对话摘要。
+2. ` + "`memory_search`" + `：按中文或英文符号检索项目记忆卡片、Claude/Codex/AGY 历史讨论、MCore 对话与速记（网页同步对话需用户在 MCore 中显式开放才可被 MCP 召回）。
+3. ` + "`memory_save`" + `：把高价值结论沉淀为长期卡片（` + "`rule`" + ` / ` + "`decision`" + ` / ` + "`preference`" + ` / ` + "`bugfix`" + ` / ` + "`checkpoint`" + `），供后续任何 CLI 秒级复用。
+
 ## 协作与账号安全纪律
 - 委派 prompt 必须写清：**目标、涉及文件路径、约束条件、期望输出格式**。
 - 严禁 A → B → A 循环互调（底层已强制 ` + "`MCORE_AGENT_HOP <= 2`" + ` 与环路拦截）。

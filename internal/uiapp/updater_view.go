@@ -66,6 +66,7 @@ func (a *App) StartBackgroundTasks() {
 	a.startUpdatePoller()
 	a.refreshCLIMesh()
 	a.startCLIMeshPoller()
+	a.startMemoryBackground()
 }
 
 func (a *App) startUpdatePoller() {

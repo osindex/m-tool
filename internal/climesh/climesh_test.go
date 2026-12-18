@@ -140,8 +140,8 @@ func TestMCPStdioInitializeToolsListAndStatus(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 8 {
-		t.Fatalf("expected 8 MCP tools, got %+v err=%v", listResp.Result.Tools, err)
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 11 {
+		t.Fatalf("expected 11 MCP tools, got %+v err=%v", listResp.Result.Tools, err)
 	}
 }
 

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MCore Memo 同步</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="hdr">
+      <div class="brand">
+        <span class="logo">M</span>
+        <div>
+          <div class="title">MCore Memo</div>
+          <div class="sub">纯本地网页 AI 对话同步</div>
+        </div>
+      </div>
+      <label class="toggle" title="暂停/恢复自动同步">
+        <input id="enabled" type="checkbox" checked />
+        <span>自动同步</span>
+      </label>
+    </header>
+
+    <div id="statusBadge" class="status warn">正在检测 MCore 同步服务…</div>
+
+    <section class="card">
+      <div class="field-row">
+        <label for="port">本地端口</label>
+        <input id="port" type="number" min="1024" max="65535" value="19477" />
+      </div>
+      <div class="field-col">
+        <label for="token">配对 Token（从 MCore → 记忆库 → 🌐 网页同步 复制）</label>
+        <input id="token" type="password" placeholder="粘贴 64 位配对 Token…" autocomplete="off" />
+      </div>
+      <div class="actions">
+        <button id="saveBtn" class="btn primary">保存并测试连接</button>
+        <button id="syncNowBtn" class="btn">同步当前页</button>
+      </div>
+      <div id="queueBar" class="queue hidden">
+        <span id="queueText">离线队列：0 条</span>
+        <button id="flushBtn" class="link-btn">立即重传</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-title">最近同步记录</div>
+      <ul id="recentList" class="recent">
+        <li class="empty">暂无同步记录（打开 ChatGPT / Claude / DeepSeek / Gemini 对话后自动同步）</li>
+      </ul>
+    </section>
+
+    <footer class="foot">
+      仅连接 <code>127.0.0.1</code>，网页对话默认不喂给 CLI（需在 MCore 手动开启）。
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

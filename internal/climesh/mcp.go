@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mcore/internal/memory"
 )
 
 // ShouldRunMCPMode reports whether argv asks MCore to run as a headless MCP stdio server.
@@ -90,6 +92,19 @@ func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) 
 		}
 	}
 
+	var standaloneMemMu sync.Mutex
+	var standaloneMem *EngineMemoryBridge
+	getStandaloneMem := func() *EngineMemoryBridge {
+		standaloneMemMu.Lock()
+		defer standaloneMemMu.Unlock()
+		if standaloneMem == nil {
+			b := NewEngineMemoryBridge(memory.NewEngine(mgrHome(mgr), ""), nil)
+			b.CrossProcess = true
+			standaloneMem = b
+		}
+		return standaloneMem
+	}
+
 	var wg sync.WaitGroup
 	for sc.Scan() {
 		if serveCtx.Err() != nil {
@@ -117,14 +132,14 @@ func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				resp := handleRPC(serveCtx, mgr, sessionRoot, rCopy)
+				resp := handleRPC(serveCtx, mgr, sessionRoot, getStandaloneMem, rCopy)
 				if rCopy.ID != nil {
 					writeResp(resp)
 				}
 			}()
 			continue
 		}
-		resp := handleRPC(serveCtx, mgr, sessionRoot, req)
+		resp := handleRPC(serveCtx, mgr, sessionRoot, getStandaloneMem, req)
 		if req.ID != nil {
 			writeResp(resp)
 		}
@@ -145,7 +160,7 @@ func ServeMCPStdio(ctx context.Context, mgr *Manager, r io.Reader, w io.Writer) 
 	return sc.Err()
 }
 
-func handleRPC(ctx context.Context, mgr *Manager, sessionRoot string, req rpcRequest) rpcResponse {
+func handleRPC(ctx context.Context, mgr *Manager, sessionRoot string, getStandaloneMem func() *EngineMemoryBridge, req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
 		return rpcResponse{
@@ -173,7 +188,7 @@ func handleRPC(ctx context.Context, mgr *Manager, sessionRoot string, req rpcReq
 			},
 		}
 	case "tools/call":
-		return handleToolCall(ctx, mgr, sessionRoot, req)
+		return handleToolCall(ctx, mgr, sessionRoot, getStandaloneMem, req)
 	default:
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -295,6 +310,48 @@ func mcpToolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "memory_search",
+			"description": "Search MCore's local unified memory hub (structured memory cards + cross-CLI history from Claude/Codex/AGY/MCore Chat/Quick Notes, plus opted-in web AI chats). Enforces workspace isolation automatically.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"query"},
+				"properties": map[string]any{
+					"query":       map[string]any{"type": "string", "description": "Keywords, Chinese terms, symbols, or error messages to search"},
+					"scope":       map[string]any{"type": "string", "enum": []string{"all", "workspace", "global"}, "description": "Optional scope filter (default all within authorized workspace + global cards)"},
+					"sources":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional source filters (e.g. card, claude, codex, agy, mcore-chat, mcore-note, web)"},
+					"include_raw": map[string]any{"type": "boolean", "description": "Default true: include indexed raw conversations alongside distilled memory cards"},
+					"limit":       map[string]any{"type": "integer", "description": "Max hits to return (default 10, max 30)"},
+				},
+			},
+		},
+		{
+			"name":        "memory_save",
+			"description": "Save a distilled, high-signal long-term memory card (project rule, architectural decision, bugfix, preference, or checkpoint) into MCore's local memory hub so Claude, Codex, AGY, and MCore Chat can recall it in future sessions.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"title", "content"},
+				"properties": map[string]any{
+					"title":    map[string]any{"type": "string", "description": "Concise title (<= 160 chars)"},
+					"content":  map[string]any{"type": "string", "description": "Clear reusable conclusion, constraint, root cause, or handoff notes"},
+					"category": map[string]any{"type": "string", "enum": []string{"rule", "decision", "preference", "bugfix", "checkpoint"}, "description": "Memory card category (default decision)"},
+					"scope":    map[string]any{"type": "string", "enum": []string{"workspace", "global"}, "description": "workspace (default, bound to current session root) or global (cross-project preferences)"},
+					"tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional short tags"},
+					"pinned":   map[string]any{"type": "boolean", "description": "Pin high-priority rules/decisions to the top of memory_timeline"},
+				},
+			},
+		},
+		{
+			"name":        "memory_timeline",
+			"description": "Fetch pinned workspace/global memory cards and recent cross-CLI conversations (Claude/Codex/AGY) for fast context handoff when starting a new session.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"sources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional conversation source filter"},
+					"limit":   map[string]any{"type": "integer", "description": "Max recent conversations (default 12, max 30)"},
+				},
+			},
+		},
 	}
 }
 
@@ -364,7 +421,7 @@ func validateMCPCwd(rawCwd, sessionRoot string) (string, error) {
 	return realCwd, nil
 }
 
-func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req rpcRequest) rpcResponse {
+func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, getStandaloneMem func() *EngineMemoryBridge, req rpcRequest) rpcResponse {
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -631,9 +688,73 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, req r
 		}
 		return toolJSONResp(req.ID, res, false)
 
+	case "memory_search":
+		var in MemorySearchRequest
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid memory_search arguments: "+err.Error())
+		}
+		hp := localHop("")
+		if daemon != nil {
+			hits, derr := daemon.SearchMemory(ctx, hp, in)
+			if derr != nil {
+				return toolErrorResp(req.ID, derr.Error())
+			}
+			return toolJSONResp(req.ID, map[string]any{"via": "daemon-v2", "hits": hits}, false)
+		}
+		hits, merr := getStandaloneMem().SearchMemory(MemoryCallerContext{SessionRoot: sessionRoot, Caller: hp.Caller, Hop: hp.Hop}, in)
+		if merr != nil {
+			return toolErrorResp(req.ID, merr.Error())
+		}
+		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "hits": hits}, false)
+
+	case "memory_save":
+		var in MemorySaveRequest
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid memory_save arguments: "+err.Error())
+		}
+		hp := localHop("")
+		if daemon != nil {
+			card, derr := daemon.SaveMemory(ctx, hp, in)
+			if derr != nil {
+				return toolErrorResp(req.ID, derr.Error())
+			}
+			return toolJSONResp(req.ID, map[string]any{"via": "daemon-v2", "card": card}, false)
+		}
+		card, merr := getStandaloneMem().SaveMemory(MemoryCallerContext{SessionRoot: sessionRoot, Caller: hp.Caller, Hop: hp.Hop}, in)
+		if merr != nil {
+			return toolErrorResp(req.ID, merr.Error())
+		}
+		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "card": card}, false)
+
+	case "memory_timeline":
+		var in MemoryTimelineRequest
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid memory_timeline arguments: "+err.Error())
+		}
+		hp := localHop("")
+		if daemon != nil {
+			tl, derr := daemon.MemoryTimeline(ctx, hp, in)
+			if derr != nil {
+				return toolErrorResp(req.ID, derr.Error())
+			}
+			return toolJSONResp(req.ID, map[string]any{"via": "daemon-v2", "timeline": tl}, false)
+		}
+		tl, merr := getStandaloneMem().MemoryTimeline(MemoryCallerContext{SessionRoot: sessionRoot, Caller: hp.Caller, Hop: hp.Hop}, in)
+		if merr != nil {
+			return toolErrorResp(req.ID, merr.Error())
+		}
+		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "timeline": tl}, false)
+
 	default:
 		return toolErrorResp(req.ID, "unknown tool: "+params.Name)
 	}
+}
+
+func mgrHome(mgr *Manager) string {
+	if mgr == nil {
+		return ""
+	}
+	return mgr.homeDir
 }
 
 func toolJSONResp(id any, payload any, isErr bool) rpcResponse {

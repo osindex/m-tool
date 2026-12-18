@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"mcore/internal/fsutil"
+	"mcore/internal/memory"
 )
 
 const (
@@ -73,6 +74,7 @@ type CoordinatorDaemon struct {
 
 	bridgeMu   sync.RWMutex
 	termBridge TerminalBridge
+	memBridge  MemoryBridge
 
 	closeOnce sync.Once
 }
@@ -116,6 +118,9 @@ func StartCoordinatorDaemon(mgr *Manager) (*CoordinatorDaemon, error) {
 	mux.HandleFunc("/v1/terminals", d.withAuth(d.handleListTerminals))
 	mux.HandleFunc("/v1/terminals/read", d.withAuth(d.handleReadTerminal))
 	mux.HandleFunc("/v1/terminals/send", d.withAuth(d.handleSendTerminal))
+	mux.HandleFunc("/v1/memory/search", d.withAuth(d.handleMemorySearch))
+	mux.HandleFunc("/v1/memory/save", d.withAuth(d.handleMemorySave))
+	mux.HandleFunc("/v1/memory/timeline", d.withAuth(d.handleMemoryTimeline))
 
 	d.srv = &http.Server{
 		Handler:           mux,
@@ -176,6 +181,27 @@ func (d *CoordinatorDaemon) getTerminalBridge() TerminalBridge {
 	}
 	d.bridgeMu.RLock()
 	b := d.termBridge
+	d.bridgeMu.RUnlock()
+	return b
+}
+
+// SetMemoryBridge attaches (or clears) the unified local memory engine bridge so MCP clients
+// share live memory cards and indexed CLI conversations with the running MCore desktop app.
+func (d *CoordinatorDaemon) SetMemoryBridge(b MemoryBridge) {
+	if d == nil {
+		return
+	}
+	d.bridgeMu.Lock()
+	d.memBridge = b
+	d.bridgeMu.Unlock()
+}
+
+func (d *CoordinatorDaemon) getMemoryBridge() MemoryBridge {
+	if d == nil {
+		return nil
+	}
+	d.bridgeMu.RLock()
+	b := d.memBridge
 	d.bridgeMu.RUnlock()
 	return b
 }
@@ -664,6 +690,105 @@ func (d *CoordinatorDaemon) handleSendTerminal(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (d *CoordinatorDaemon) parseMemoryCaller(r *http.Request) (MemoryCallerContext, error) {
+	hp, err := parseHopHeaders(r)
+	if err != nil {
+		return MemoryCallerContext{}, err
+	}
+	return MemoryCallerContext{
+		SessionRoot: hp.SessionRoot,
+		Caller:      hp.Caller,
+		Hop:         hp.Hop,
+	}, nil
+}
+
+func (d *CoordinatorDaemon) handleMemorySearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getMemoryBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 记忆库未就绪"})
+		return
+	}
+	caller, herr := d.parseMemoryCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	var in MemorySearchRequest
+	if err := decodeBodyStrict(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	hits, err := b.SearchMemory(caller, in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if hits == nil {
+		hits = []memory.SearchHit{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hits": hits})
+}
+
+func (d *CoordinatorDaemon) handleMemorySave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getMemoryBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 记忆库未就绪"})
+		return
+	}
+	caller, herr := d.parseMemoryCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	var in MemorySaveRequest
+	if err := decodeBodyStrict(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	card, err := b.SaveMemory(caller, in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"card": card})
+}
+
+func (d *CoordinatorDaemon) handleMemoryTimeline(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getMemoryBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 记忆库未就绪"})
+		return
+	}
+	caller, herr := d.parseMemoryCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	var in MemoryTimelineRequest
+	if err := decodeBodyStrict(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	tl, err := b.MemoryTimeline(caller, in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, tl)
+}
+
 // DaemonClient connects a thin MCP stdio bridge to the running MCore Coordinator Daemon.
 type DaemonClient struct {
 	baseURL string
@@ -913,5 +1038,27 @@ func (c *DaemonClient) ReadTerminal(ctx context.Context, termToken string, hp Ho
 func (c *DaemonClient) SendToTerminal(ctx context.Context, termToken string, hp HopPropagation, req TermSendRequest) (TermSendResult, error) {
 	var res TermSendResult
 	err := c.doJSON(ctx, http.MethodPost, "/v1/terminals/send", termHeaders(termToken, hp), req, &res)
+	return res, err
+}
+
+func (c *DaemonClient) SearchMemory(ctx context.Context, hp HopPropagation, req MemorySearchRequest) ([]memory.SearchHit, error) {
+	var resp struct {
+		Hits []memory.SearchHit `json:"hits"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memory/search", hopHeadersFromProp(hp), req, &resp)
+	return resp.Hits, err
+}
+
+func (c *DaemonClient) SaveMemory(ctx context.Context, hp HopPropagation, req MemorySaveRequest) (memory.MemoryCard, error) {
+	var resp struct {
+		Card memory.MemoryCard `json:"card"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memory/save", hopHeadersFromProp(hp), req, &resp)
+	return resp.Card, err
+}
+
+func (c *DaemonClient) MemoryTimeline(ctx context.Context, hp HopPropagation, req MemoryTimelineRequest) (memory.TimelineResult, error) {
+	var res memory.TimelineResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memory/timeline", hopHeadersFromProp(hp), req, &res)
 	return res, err
 }

@@ -13,6 +13,7 @@ import (
 
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
+	"mcore/internal/memory"
 )
 
 func (a *App) meshExtraEnv() []string {
@@ -40,6 +41,11 @@ func (a *App) startCLIMeshDaemon() {
 		return
 	}
 	d.SetTerminalBridge(a)
+	if a.memEngine != nil {
+		d.SetMemoryBridge(climesh.NewEngineMemoryBridge(a.memEngine, func(_ memory.MemoryCard) {
+			a.post(func() { a.refreshMemoryView() })
+		}))
+	}
 	a.meshStateMu.Lock()
 	old := a.meshDaemon
 	a.meshDaemon = d

@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "MCore Memo — AI 对话本地记忆同步",
+  "version": "0.1.0",
+  "description": "将 ChatGPT、Claude、DeepSeek、Gemini 网页对话纯本地同步到 MCore 统一记忆库（零云端、默认隔离 MCP）。",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://claude.ai/*",
+    "https://chat.deepseek.com/*",
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "MCore Memo 同步",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+      "js": ["adapters/common.js", "adapters/chatgpt.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://claude.ai/*"],
+      "js": ["adapters/common.js", "adapters/claude.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chat.deepseek.com/*"],
+      "js": ["adapters/common.js", "adapters/deepseek.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["adapters/common.js", "adapters/gemini.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

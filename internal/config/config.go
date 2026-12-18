@@ -53,27 +53,27 @@ type Config struct {
 	LLMUseProxy  bool           `json:"llm_use_proxy"`
 
 	// Proxy runtime & catalog settings.
-	ProxyMode        string   `json:"proxy_mode"` // pac | global | local | tun | tun-global
-	SOCKSListen      string   `json:"socks_listen"`
-	HTTPListen       string   `json:"http_listen"`
-	PACListen        string   `json:"pac_listen"`
-	RemoteDNS        string   `json:"remote_dns"`
-	AutoStartOnDrop   bool         `json:"auto_start_on_drop"`
-	TerminalUseProxy  bool         `json:"terminal_use_proxy"`
-	TerminalInjectLLM bool         `json:"terminal_inject_llm,omitempty"`
-	TerminalFont      string          `json:"terminal_font,omitempty"`
-	TerminalFontSize  float32         `json:"terminal_font_size,omitempty"`
-	SavedTerminals    []SavedTerminal `json:"saved_terminals,omitempty"`
-	CLIAutoApprove    *bool           `json:"cli_auto_approve,omitempty"`
-	ProxyDirs        []string     `json:"proxy_dirs,omitempty"`
-	ImportedFiles    []string     `json:"imported_files,omitempty"`
-	LastNodeID             string       `json:"last_node_id,omitempty"`
-	LastConnected          bool         `json:"last_connected,omitempty"`
-	AutoReconnect          *bool        `json:"auto_reconnect,omitempty"`
-	BackupNodeID           string       `json:"backup_node_id,omitempty"`
-	BackupAutoFailover     bool         `json:"backup_auto_failover,omitempty"`
-	BackupCheckIntervalSec int          `json:"backup_check_interval_sec,omitempty"`
-	RecentNodes            []RecentNode `json:"recent_nodes,omitempty"`
+	ProxyMode              string          `json:"proxy_mode"` // pac | global | local | tun | tun-global
+	SOCKSListen            string          `json:"socks_listen"`
+	HTTPListen             string          `json:"http_listen"`
+	PACListen              string          `json:"pac_listen"`
+	RemoteDNS              string          `json:"remote_dns"`
+	AutoStartOnDrop        bool            `json:"auto_start_on_drop"`
+	TerminalUseProxy       bool            `json:"terminal_use_proxy"`
+	TerminalInjectLLM      bool            `json:"terminal_inject_llm,omitempty"`
+	TerminalFont           string          `json:"terminal_font,omitempty"`
+	TerminalFontSize       float32         `json:"terminal_font_size,omitempty"`
+	SavedTerminals         []SavedTerminal `json:"saved_terminals,omitempty"`
+	CLIAutoApprove         *bool           `json:"cli_auto_approve,omitempty"`
+	ProxyDirs              []string        `json:"proxy_dirs,omitempty"`
+	ImportedFiles          []string        `json:"imported_files,omitempty"`
+	LastNodeID             string          `json:"last_node_id,omitempty"`
+	LastConnected          bool            `json:"last_connected,omitempty"`
+	AutoReconnect          *bool           `json:"auto_reconnect,omitempty"`
+	BackupNodeID           string          `json:"backup_node_id,omitempty"`
+	BackupAutoFailover     bool            `json:"backup_auto_failover,omitempty"`
+	BackupCheckIntervalSec int             `json:"backup_check_interval_sec,omitempty"`
+	RecentNodes            []RecentNode    `json:"recent_nodes,omitempty"`
 
 	// LAN Share & Chat settings.
 	LanDeviceName  string            `json:"lan_device_name,omitempty"`
@@ -83,6 +83,10 @@ type Config struct {
 	// Update source (GitHub "owner/repo" or custom manifest URL).
 	UpdateSource string `json:"update_source,omitempty"`
 
+	// Unified Local Memory Library & isolated Chrome/Edge extension Web Sync bridge.
+	MemoryWebSyncEnabled bool `json:"memory_web_sync_enabled,omitempty"`
+	MemoryWebSyncPort    int  `json:"memory_web_sync_port,omitempty"`
+
 	// Manual DevTools executable path bindings (e.g. {"python": "D:\\ProgramData\\miniconda3\\python.exe"}).
 	DevToolPaths map[string]string `json:"dev_tool_paths,omitempty"`
 
@@ -90,16 +94,16 @@ type Config struct {
 	WorkspaceDir   string   `json:"workspace_dir"`
 	NavOrder       []string `json:"nav_order,omitempty"`
 	Theme          string   `json:"theme"` // system | light | dark
-	ThemePreset    string  `json:"theme_preset,omitempty"`
-	CustomAccent   string  `json:"custom_accent,omitempty"`
-	CustomBg       string  `json:"custom_bg,omitempty"`
-	CustomSurface  string  `json:"custom_surface,omitempty"`
-	ThemeRadius    float32 `json:"theme_radius,omitempty"`
-	ThemeDensity   string  `json:"theme_density,omitempty"` // compact | normal | roomy
-	MinimizeToTray *bool   `json:"minimize_to_tray,omitempty"`
-	CloseToTray    *bool   `json:"close_to_tray,omitempty"`
-	ToggleHotkey   *string `json:"toggle_hotkey,omitempty"`
-	NotesHotkey    *string `json:"notes_hotkey,omitempty"`
+	ThemePreset    string   `json:"theme_preset,omitempty"`
+	CustomAccent   string   `json:"custom_accent,omitempty"`
+	CustomBg       string   `json:"custom_bg,omitempty"`
+	CustomSurface  string   `json:"custom_surface,omitempty"`
+	ThemeRadius    float32  `json:"theme_radius,omitempty"`
+	ThemeDensity   string   `json:"theme_density,omitempty"` // compact | normal | roomy
+	MinimizeToTray *bool    `json:"minimize_to_tray,omitempty"`
+	CloseToTray    *bool    `json:"close_to_tray,omitempty"`
+	ToggleHotkey   *string  `json:"toggle_hotkey,omitempty"`
+	NotesHotkey    *string  `json:"notes_hotkey,omitempty"`
 }
 
 // StringPtr returns a pointer to s.
@@ -130,6 +134,9 @@ func BoolOr(p *bool, def bool) bool {
 // 3. ~/.mcore otherwise.
 func DefaultHomeDir() string {
 	if v := strings.TrimSpace(os.Getenv("MCORE_HOME")); v != "" {
+		if abs, err := filepath.Abs(v); err == nil {
+			return abs
+		}
 		return v
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
@@ -176,36 +183,37 @@ func DefaultConfig() Config {
 		}
 	}
 	return Config{
-		Provider:         ProviderOpenAI,
-		BaseURL:          PresetBaseURL(ProviderOpenAI),
-		APIKey:           strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
-		Model:            "gpt-4.1-mini",
-		ImageModel:       "gpt-image-2.6",
-		SystemPrompt:     "你是专业高效的视觉提示词与工程助手。回答简洁直接，不输出多余寒暄。",
-		LLMUseProxy:      true,
-		ProxyMode:        "pac",
-		SOCKSListen:      "127.0.0.1:10808",
-		HTTPListen:       "127.0.0.1:10809",
-		PACListen:        "127.0.0.1:10810",
-		RemoteDNS:        "1.1.1.1:53",
+		Provider:               ProviderOpenAI,
+		BaseURL:                PresetBaseURL(ProviderOpenAI),
+		APIKey:                 strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+		Model:                  "gpt-4.1-mini",
+		ImageModel:             "gpt-image-2.6",
+		SystemPrompt:           "你是专业高效的视觉提示词与工程助手。回答简洁直接，不输出多余寒暄。",
+		LLMUseProxy:            true,
+		ProxyMode:              "pac",
+		SOCKSListen:            "127.0.0.1:10808",
+		HTTPListen:             "127.0.0.1:10809",
+		PACListen:              "127.0.0.1:10810",
+		RemoteDNS:              "1.1.1.1:53",
 		AutoStartOnDrop:        true,
 		AutoReconnect:          BoolPtr(true),
 		BackupCheckIntervalSec: 30,
-		TerminalUseProxy:  true,
-		TerminalInjectLLM: false,
-		TerminalFont:      "",
-		TerminalFontSize:  13,
-		CLIAutoApprove:    BoolPtr(true),
-		UpdateSource:     "osindex/m-tool",
-		WorkspaceDir:     cwd,
-		Theme:            "system",
-		ThemePreset:      "default",
-		ThemeRadius:      6,
-		ThemeDensity:     "normal",
-		MinimizeToTray:    BoolPtr(true),
-		CloseToTray:       BoolPtr(true),
-		ToggleHotkey:      StringPtr("Alt+M"),
-		NotesHotkey:       StringPtr("Alt+N"),
+		TerminalUseProxy:       true,
+		TerminalInjectLLM:      false,
+		TerminalFont:           "",
+		TerminalFontSize:       13,
+		CLIAutoApprove:         BoolPtr(true),
+		UpdateSource:           "osindex/m-tool",
+		MemoryWebSyncPort:      19477,
+		WorkspaceDir:           cwd,
+		Theme:                  "system",
+		ThemePreset:            "default",
+		ThemeRadius:            6,
+		ThemeDensity:           "normal",
+		MinimizeToTray:         BoolPtr(true),
+		CloseToTray:            BoolPtr(true),
+		ToggleHotkey:           StringPtr("Alt+M"),
+		NotesHotkey:            StringPtr("Alt+N"),
 	}
 }
 
@@ -259,6 +267,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.UpdateSource == "" {
 		cfg.UpdateSource = def.UpdateSource
+	}
+	if cfg.MemoryWebSyncPort < 1024 || cfg.MemoryWebSyncPort > 65535 {
+		cfg.MemoryWebSyncPort = def.MemoryWebSyncPort
 	}
 	if cfg.Theme == "" {
 		cfg.Theme = def.Theme
