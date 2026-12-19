@@ -189,13 +189,7 @@ func (a *App) RefreshTray() {
 			Checked: curMode == string(m),
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				a.post(func() {
-					a.proxyMode.Set(string(m))
-					cur := a.proxySnap.Peek()
-					if cur.Running && cur.ActiveEntry != nil && cur.Mode != m {
-						a.startProxyEntry(*cur.ActiveEntry)
-					} else {
-						a.RefreshTray()
-					}
+					a.SwitchProxyMode(string(m))
 				})
 			},
 		}

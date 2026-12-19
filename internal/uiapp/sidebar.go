@@ -351,18 +351,22 @@ func (a *App) sidebarView() {
 						return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 					}))
 
-					ui.Text(func() string {
+					ui.Button(func() string {
 						snap := a.proxySnap.Get()
 						if snap.Running {
-							return proxy.ModeLabel(snap.Mode)
+							return proxy.ModeLabel(snap.Mode) + " ↻"
 						}
-						return "未代理"
-					}).Style(s.Dynamic(func() s.Attr {
-						if a.proxySnap.Get().Running {
-							return stSoftSuccess
-						}
-						return stSoftMuted
-					}))
+						return proxy.ModeLabel(proxy.Mode(a.proxyMode.Get())) + " ↻"
+					}).
+						Tooltip("点击一键切换代理模式：PAC 智能分流 → 全局系统代理 → 仅本地端口（运行中直接热切换，不中断连接）").
+						Disabled(a.proxyBusy).
+						Style(s.Dynamic(func() s.Attr {
+							if a.proxySnap.Get().Running {
+								return s.Of(stSoftSuccess, s.BorderWidth(0), s.Padding(2, 7))
+							}
+							return s.Of(stSoftMuted, s.BorderWidth(0), s.Padding(2, 7))
+						})).
+						OnClick(a.CycleProxyMode)
 				})
 
 				ui.Text(func() string {

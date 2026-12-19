@@ -56,7 +56,8 @@ func (m *Manager) BackupSummary() string {
 }
 
 // Enable sets a fixed global proxy; EnablePAC installs a PAC URL so only
-// non-mainland destinations use the proxy. Both snapshot current settings.
+// non-mainland destinations use the proxy. Both snapshot original settings once
+// and support live in-place switching between Global and PAC without losing the original backup.
 func (m *Manager) Enable(addr string) error {
 	return m.apply(func() error { return m.backend.Enable(addr) })
 }
@@ -66,14 +67,28 @@ func (m *Manager) EnablePAC(url string) error {
 func (m *Manager) apply(enable func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// Live mode switch (e.g. Global <-> PAC) while already active: keep original snapshot file untouched!
 	if m.active {
-		return nil
+		return enable()
 	}
-	if _, err := os.Stat(m.path); err == nil {
-		return errors.New("存在未恢复的代理快照，请先点击恢复代理")
+
+	// If a valid durable backup snapshot already exists on disk (e.g. after an unexpected crash),
+	// preserve that original pre-MCore snapshot instead of blocking mode switches; reject corrupt/truncated snapshots.
+	if existing, err := os.ReadFile(m.path); err == nil {
+		if len(existing) == 0 || !json.Valid(existing) {
+			return errors.New("存在损坏的代理快照文件，请先检查或清理 system-proxy.json 后重试")
+		}
+		if err = enable(); err != nil {
+			restoreErr := m.backend.Restore(existing)
+			return errors.Join(err, restoreErr)
+		}
+		m.active = true
+		return nil
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+
 	saved, err := m.backend.Snapshot()
 	if err != nil {
 		return err

@@ -271,9 +271,6 @@ func (a *App) ReconnectLastProxy() bool {
 	}
 	for _, r := range recents {
 		if ent, ok := a.findEntryByID(r.ID); ok {
-			if r.Mode != "" {
-				a.proxyMode.Set(r.Mode)
-			}
 			a.startProxyEntry(ent)
 			return true
 		}
@@ -287,10 +284,93 @@ func (a *App) connectRecentNode(r config.RecentNode) {
 		a.toast("节点 " + r.Name + " 已不在当前列表中（源文件可能被移走）")
 		return
 	}
-	if r.Mode != "" {
-		a.proxyMode.Set(r.Mode)
-	}
+	// Preserve user's currently selected ProxyMode instead of reverting to an older mode from history.
 	a.startProxyEntry(ent)
+}
+
+// SwitchProxyMode updates the active proxy routing mode (PAC / Global / Local).
+// When the proxy is already running, it hot-switches OS system proxy settings in-place without restarting the core!
+func (a *App) SwitchProxyMode(mode string) {
+	m := proxy.Mode(strings.TrimSpace(mode))
+	switch m {
+	case proxy.ModePAC, proxy.ModeGlobal, proxy.ModeLocal:
+	default:
+		m = proxy.ModePAC
+	}
+
+	snap := a.proxySnap.Peek()
+	if snap.Connecting {
+		return
+	}
+	if !snap.Running {
+		if !a.proxyBusyFlag.CompareAndSwap(false, true) {
+			return
+		}
+		defer a.proxyBusyFlag.Store(false)
+		a.proxyMode.Set(string(m))
+		a.cfgMu.Lock()
+		a.cfg.ProxyMode = string(m)
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+		a.RefreshTray()
+		a.toast("已切换代理模式为: " + proxy.ModeLabel(m) + "（开启代理后生效）")
+		return
+	}
+	if snap.Mode == m && a.proxyMode.Peek() == string(m) {
+		a.toast("当前已是: " + proxy.ModeLabel(m))
+		return
+	}
+	// Acquire busy gate BEFORE mutating/persisting mode so concurrent tray/UI clicks never desync config vs live OS state!
+	if !a.proxyBusyFlag.CompareAndSwap(false, true) {
+		return
+	}
+	prevMode := snap.Mode
+	a.proxyBusy.Set(true)
+	a.cfgMu.Lock()
+	pacListen := strings.TrimSpace(a.setPACListen.Peek())
+	if pacListen == "" {
+		pacListen = a.cfg.PACListen
+	}
+	a.cfgMu.Unlock()
+
+	go func() {
+		err := a.proxyMgr.SwitchMode(m, pacListen)
+		a.post(func() {
+			defer func() {
+				a.proxyBusy.Set(false)
+				a.proxyBusyFlag.Store(false)
+			}()
+			if err != nil {
+				a.proxyMode.Set(string(prevMode))
+				a.RefreshTray()
+				a.toast("切换代理模式失败: " + err.Error())
+				return
+			}
+			a.proxyMode.Set(string(m))
+			a.cfgMu.Lock()
+			a.cfg.ProxyMode = string(m)
+			_ = config.Save(a.HomeDir, a.cfg)
+			a.cfgMu.Unlock()
+			a.RefreshTray()
+			a.toast("已热切换为: " + proxy.ModeLabel(m))
+		})
+	}()
+}
+
+// CycleProxyMode cycles PAC 智能分流 -> 全局系统代理 -> 仅本地端口 -> PAC 智能分流.
+func (a *App) CycleProxyMode() {
+	cur := proxy.Mode(a.proxyMode.Peek())
+	if snap := a.proxySnap.Peek(); snap.Running {
+		cur = snap.Mode
+	}
+	switch cur {
+	case proxy.ModePAC:
+		a.SwitchProxyMode(string(proxy.ModeGlobal))
+	case proxy.ModeGlobal:
+		a.SwitchProxyMode(string(proxy.ModeLocal))
+	default:
+		a.SwitchProxyMode(string(proxy.ModePAC))
+	}
 }
 
 func (a *App) applyProxyPorts() {
@@ -791,7 +871,7 @@ func (a *App) proxyView() {
 
 							for _, item := range modeItems {
 								m := item
-								ui.Button("● " + m.Label).
+								ui.Button("● "+m.Label).
 									Tooltip(m.Tip).
 									Style(
 										stPillBtn,
@@ -815,11 +895,7 @@ func (a *App) proxyView() {
 									).
 									Disabled(a.proxyBusy).
 									OnClick(func() {
-										a.proxyMode.Set(m.Key)
-										snap := a.proxySnap.Peek()
-										if snap.Running && snap.ActiveEntry != nil && string(snap.Mode) != m.Key {
-											a.startProxyEntry(*snap.ActiveEntry)
-										}
+										a.SwitchProxyMode(m.Key)
 									})
 							}
 						})

@@ -48,15 +48,15 @@ type StartOptions struct {
 
 // Snapshot is an immutable point-in-time status of the proxy engine for UI binding.
 type Snapshot struct {
-	Running        bool
-	Connecting     bool
-	State          string
-	LastError      string
-	PortNotice     string
-	Mode           Mode
-	ActiveEntry    *Entry
-	SOCKSAddr      string
-	HTTPAddr       string
+	Running          bool
+	Connecting       bool
+	State            string
+	LastError        string
+	PortNotice       string
+	Mode             Mode
+	ActiveEntry      *Entry
+	SOCKSAddr        string
+	HTTPAddr         string
 	PACAddr          string
 	PACURL           string
 	SysProxyActive   bool
@@ -408,6 +408,132 @@ func (m *Manager) startLocked(entry Entry, opts StartOptions) error {
 	return nil
 }
 
+// SwitchMode hot-switches OS system proxy routing (PAC <-> Global <-> Local) in-place
+// without restarting the running proxy gateway or dropping active connections.
+func (m *Manager) SwitchMode(mode Mode, pacListen string) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	switch mode {
+	case ModePAC, ModeGlobal, ModeLocal:
+	default:
+		mode = ModePAC
+	}
+	if strings.TrimSpace(pacListen) == "" {
+		pacListen = "127.0.0.1:10810"
+	}
+
+	m.mu.Lock()
+	if !m.snap.Running {
+		m.snap.Mode = mode
+		snapNow := m.copySnapLocked()
+		m.mu.Unlock()
+		m.emitChange(snapNow)
+		return nil
+	}
+	httpAddr := m.snap.HTTPAddr
+	socksAddr := m.snap.SOCKSAddr
+	var pacURL, pacActual string
+	var portNotice string
+	if mode == ModePAC {
+		if m.pacSrv != nil && m.pacListen != pacListen {
+			m.pacSrv.Close()
+			m.pacSrv = nil
+		}
+		if m.pacSrv == nil {
+			reserved := map[string]bool{}
+			if socksAddr != "" {
+				reserved[socksAddr] = true
+			}
+			if httpAddr != "" {
+				reserved[httpAddr] = true
+			}
+			actualPAC, fb, rerr := ResolveAvailableAddr(pacListen, reserved)
+			if rerr != nil {
+				m.mu.Unlock()
+				return fmt.Errorf("PAC 端口不可用: %w", rerr)
+			}
+			ps, err := StartPACServer(actualPAC, httpAddr)
+			if err != nil {
+				m.mu.Unlock()
+				return err
+			}
+			m.pacSrv = ps
+			m.pacListen = pacListen
+			pacActual = ps.addr
+			if fb || ps.addr != pacListen {
+				portNotice = fmt.Sprintf("PAC %s 已占用→改用 %s", pacListen, ps.addr)
+			}
+		} else {
+			m.pacSrv.UpdateProxy(httpAddr)
+			pacActual = m.pacSrv.addr
+		}
+		pacURL = m.pacSrv.URL()
+	}
+	gen := m.generation
+	m.mu.Unlock()
+
+	var sysErr error
+	var sysActive bool
+	var backupLbl string
+	m.sysMu.Lock()
+	m.mu.Lock()
+	stillCurrent := m.generation == gen && m.snap.Running
+	m.mu.Unlock()
+	if !stillCurrent {
+		m.sysMu.Unlock()
+		return fmt.Errorf("代理已停止，无法切换模式")
+	}
+	switch mode {
+	case ModeGlobal:
+		sysErr = m.sysProxy.Enable(httpAddr)
+	case ModePAC:
+		sysErr = m.sysProxy.EnablePAC(pacURL)
+	case ModeLocal:
+		sysErr = m.sysProxy.Restore()
+	}
+	sysActive = m.sysProxy.Active()
+	backupLbl = m.sysProxy.BackupSummary()
+
+	var snapUpdated Snapshot
+	var shouldEmit bool
+	m.mu.Lock()
+	if m.generation == gen && m.snap.Running {
+		if sysErr == nil {
+			m.snap.Mode = mode
+			if mode == ModePAC {
+				m.snap.PACAddr = pacActual
+				m.snap.PACURL = pacURL
+			}
+			m.snap.LastError = ""
+		} else {
+			m.snap.LastError = sysErr.Error()
+		}
+		if portNotice != "" {
+			m.snap.PortNotice = portNotice
+		}
+		m.snap.SysProxyActive = sysActive
+		m.snap.BackupProxyLabel = backupLbl
+		snapUpdated = m.copySnapLocked()
+		shouldEmit = true
+	}
+	m.mu.Unlock()
+	m.sysMu.Unlock()
+
+	if shouldEmit {
+		m.emitChange(snapUpdated)
+	} else {
+		return fmt.Errorf("代理在切换模式期间已停止")
+	}
+
+	if sysErr != nil {
+		m.logf("切换代理模式失败 (%s): %v", ModeLabel(mode), sysErr)
+		return sysErr
+	}
+	m.logf("已热切换代理模式为: %s（未重启代理内核）", ModeLabel(mode))
+	return nil
+}
+
 // Stop terminates the active proxy session and restores system proxy settings.
 func (m *Manager) Stop() error {
 	m.opMu.Lock()
@@ -461,16 +587,23 @@ func (m *Manager) stopLocked() error {
 
 // RestoreSystemProxy explicitly restores any persisted system proxy snapshot.
 func (m *Manager) RestoreSystemProxy() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.sysMu.Lock()
 	err := m.sysProxy.Restore()
 	sysActive := m.sysProxy.Active()
 	backupLbl := m.sysProxy.BackupSummary()
-	m.sysMu.Unlock()
 	m.mu.Lock()
 	m.snap.SysProxyActive = sysActive
 	m.snap.BackupProxyLabel = backupLbl
+	if err == nil && m.snap.Running {
+		m.snap.Mode = ModeLocal
+	}
 	snapNow := m.copySnapLocked()
 	m.mu.Unlock()
+	m.sysMu.Unlock()
+
 	m.emitChange(snapNow)
 	if err == nil {
 		m.logf("已恢复系统代理设置")
