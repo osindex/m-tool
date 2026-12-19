@@ -44,6 +44,7 @@ type StartOptions struct {
 	HTTPListen  string
 	PACListen   string
 	RemoteDNS   string
+	Rules       RoutingRules
 }
 
 // Snapshot is an immutable point-in-time status of the proxy engine for UI binding.
@@ -74,6 +75,7 @@ type Manager struct {
 	sysProxy   *sysproxy.Manager
 	pacSrv     *PACServer
 	pacListen  string
+	rules      RoutingRules
 	cancel     context.CancelFunc
 	done       chan struct{}
 	generation int
@@ -101,6 +103,21 @@ func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.copySnapLocked()
+}
+
+// Rules returns a normalized copy of the currently active custom routing rules.
+func (m *Manager) Rules() RoutingRules {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rules.Normalize()
+}
+
+// SetRules stores custom routing rules without touching the OS system proxy (used at startup before Start).
+func (m *Manager) SetRules(rules RoutingRules) {
+	norm := rules.Normalize()
+	m.mu.Lock()
+	m.rules = norm
+	m.mu.Unlock()
 }
 
 // Start launches (or seamlessly switches to) the specified proxy entry.
@@ -180,7 +197,9 @@ func (m *Manager) startLocked(entry Entry, opts StartOptions) error {
 		}
 	}
 
+	normRules := opts.Rules.Normalize()
 	m.mu.Lock()
+	m.rules = normRules
 	var pacURL, pacActual string
 	if opts.Mode == ModePAC {
 		if m.pacSrv != nil && m.pacListen != opts.PACListen {
@@ -194,7 +213,7 @@ func (m *Manager) startLocked(entry Entry, opts StartOptions) error {
 				m.mu.Unlock()
 				return fmt.Errorf("PAC 端口不可用: %w", rerr)
 			}
-			ps, err := StartPACServer(actualPAC, httpAddr)
+			ps, err := StartPACServer(actualPAC, httpAddr, normRules)
 			if err != nil {
 				m.mu.Unlock()
 				return err
@@ -206,7 +225,7 @@ func (m *Manager) startLocked(entry Entry, opts StartOptions) error {
 				notices = append(notices, fmt.Sprintf("PAC %s 已占用→改用 %s", origPAC, ps.addr))
 			}
 		} else {
-			m.pacSrv.UpdateProxy(httpAddr)
+			m.pacSrv.Update(httpAddr, normRules)
 			pacActual = m.pacSrv.addr
 		}
 		pacURL = m.pacSrv.URL()
@@ -364,7 +383,7 @@ func (m *Manager) startLocked(entry Entry, opts StartOptions) error {
 	}
 	switch opts.Mode {
 	case ModeGlobal:
-		sysErr = m.sysProxy.Enable(httpAddr)
+		sysErr = m.sysProxy.EnableWithBypass(httpAddr, normRules.DirectDomains)
 	case ModePAC:
 		sysErr = m.sysProxy.EnablePAC(pacURL)
 	case ModeLocal:
@@ -433,6 +452,7 @@ func (m *Manager) SwitchMode(mode Mode, pacListen string) error {
 	}
 	httpAddr := m.snap.HTTPAddr
 	socksAddr := m.snap.SOCKSAddr
+	rules := m.rules.Normalize()
 	var pacURL, pacActual string
 	var portNotice string
 	if mode == ModePAC {
@@ -453,7 +473,7 @@ func (m *Manager) SwitchMode(mode Mode, pacListen string) error {
 				m.mu.Unlock()
 				return fmt.Errorf("PAC 端口不可用: %w", rerr)
 			}
-			ps, err := StartPACServer(actualPAC, httpAddr)
+			ps, err := StartPACServer(actualPAC, httpAddr, rules)
 			if err != nil {
 				m.mu.Unlock()
 				return err
@@ -465,7 +485,7 @@ func (m *Manager) SwitchMode(mode Mode, pacListen string) error {
 				portNotice = fmt.Sprintf("PAC %s 已占用→改用 %s", pacListen, ps.addr)
 			}
 		} else {
-			m.pacSrv.UpdateProxy(httpAddr)
+			m.pacSrv.Update(httpAddr, rules)
 			pacActual = m.pacSrv.addr
 		}
 		pacURL = m.pacSrv.URL()
@@ -486,7 +506,7 @@ func (m *Manager) SwitchMode(mode Mode, pacListen string) error {
 	}
 	switch mode {
 	case ModeGlobal:
-		sysErr = m.sysProxy.Enable(httpAddr)
+		sysErr = m.sysProxy.EnableWithBypass(httpAddr, rules.DirectDomains)
 	case ModePAC:
 		sysErr = m.sysProxy.EnablePAC(pacURL)
 	case ModeLocal:
@@ -531,6 +551,92 @@ func (m *Manager) SwitchMode(mode Mode, pacListen string) error {
 		return sysErr
 	}
 	m.logf("已热切换代理模式为: %s（未重启代理内核）", ModeLabel(mode))
+	return nil
+}
+
+// UpdateRules hot-applies custom direct/proxy domain rules without restarting the proxy gateway.
+// In PAC mode it regenerates /proxy.pac with a bumped ?v=N URL and re-notifies the OS so browsers reload immediately.
+// In Global mode it updates the OS system proxy bypass list (ProxyOverride / proxybypassdomains).
+func (m *Manager) UpdateRules(rules RoutingRules) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	norm := rules.Normalize()
+	m.mu.Lock()
+	m.rules = norm
+	running := m.snap.Running
+	mode := m.snap.Mode
+	httpAddr := m.snap.HTTPAddr
+	gen := m.generation
+	var pacURL string
+	if m.pacSrv != nil {
+		m.pacSrv.Update(httpAddr, norm)
+		pacURL = m.pacSrv.URL()
+	}
+	if !running || mode == ModeLocal {
+		if pacURL != "" {
+			m.snap.PACURL = pacURL
+		}
+		snapNow := m.copySnapLocked()
+		m.mu.Unlock()
+		if running {
+			m.emitChange(snapNow)
+			m.logf("已更新自定义分流规则（直连 %d 条 / 代理 %d 条）", len(norm.DirectDomains), len(norm.ProxyDomains))
+		}
+		return nil
+	}
+	m.mu.Unlock()
+
+	var sysErr error
+	var sysActive bool
+	var backupLbl string
+	m.sysMu.Lock()
+	m.mu.Lock()
+	stillCurrent := m.generation == gen && m.snap.Running && m.snap.Mode == mode
+	m.mu.Unlock()
+	if !stillCurrent {
+		m.sysMu.Unlock()
+		return nil
+	}
+	switch mode {
+	case ModePAC:
+		if pacURL != "" {
+			sysErr = m.sysProxy.EnablePAC(pacURL)
+		}
+	case ModeGlobal:
+		sysErr = m.sysProxy.EnableWithBypass(httpAddr, norm.DirectDomains)
+	}
+	sysActive = m.sysProxy.Active()
+	backupLbl = m.sysProxy.BackupSummary()
+
+	var snapUpdated Snapshot
+	var shouldEmit bool
+	m.mu.Lock()
+	if m.generation == gen && m.snap.Running {
+		if sysErr == nil {
+			if mode == ModePAC && pacURL != "" {
+				m.snap.PACURL = pacURL
+			}
+			m.snap.LastError = ""
+		} else {
+			m.snap.LastError = sysErr.Error()
+		}
+		m.snap.SysProxyActive = sysActive
+		m.snap.BackupProxyLabel = backupLbl
+		snapUpdated = m.copySnapLocked()
+		shouldEmit = true
+	}
+	m.mu.Unlock()
+	m.sysMu.Unlock()
+
+	if shouldEmit {
+		m.emitChange(snapUpdated)
+	}
+	if sysErr != nil {
+		m.logf("热更新分流规则失败: %v", sysErr)
+		return sysErr
+	}
+	m.logf("已热更新自定义分流规则（直连 %d 条 / 代理 %d 条，模式: %s）", len(norm.DirectDomains), len(norm.ProxyDomains), ModeLabel(mode))
 	return nil
 }
 
@@ -647,9 +753,10 @@ func (m *Manager) EnvVars() []string {
 			"all_proxy="+socksURL,
 		)
 	}
+	noProxy := BuildNOProxy(m.Rules().DirectDomains)
 	env = append(env,
-		"NO_PROXY=localhost,127.0.0.1,::1",
-		"no_proxy=localhost,127.0.0.1,::1",
+		"NO_PROXY="+noProxy,
+		"no_proxy="+noProxy,
 	)
 	return env
 }
@@ -658,12 +765,17 @@ func (m *Manager) EnvVars() []string {
 func (m *Manager) HTTPProxyFunc(enabled func() bool) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
 		if enabled != nil && enabled() {
-			snap := m.Snapshot()
-			if snap.Running && snap.HTTPAddr != "" {
+			m.mu.Lock()
+			running := m.snap.Running
+			httpAddr := m.snap.HTTPAddr
+			rules := m.rules
+			m.mu.Unlock()
+			if running && httpAddr != "" {
 				host := req.URL.Hostname()
-				if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-					return url.Parse("http://" + snap.HTTPAddr)
+				if host == "localhost" || host == "127.0.0.1" || host == "::1" || rules.MatchesDirect(host) {
+					return nil, nil
 				}
+				return url.Parse("http://" + httpAddr)
 			}
 		}
 		return http.ProxyFromEnvironment(req)

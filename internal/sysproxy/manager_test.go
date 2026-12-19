@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
 type fakeBackend struct {
 	cur     string
+	bypass  []string
 	history []string
 }
 
@@ -16,9 +19,14 @@ func (f *fakeBackend) Snapshot() (json.RawMessage, error) {
 	return json.Marshal(map[string]string{"state": f.cur})
 }
 
-func (f *fakeBackend) Enable(addr string) error {
+func (f *fakeBackend) Enable(addr string, bypassDomains []string) error {
 	f.cur = "global:" + addr
-	f.history = append(f.history, f.cur)
+	f.bypass = append([]string(nil), bypassDomains...)
+	entry := f.cur
+	if len(bypassDomains) > 0 {
+		entry += "|bypass=" + strings.Join(bypassDomains, ",")
+	}
+	f.history = append(f.history, entry)
 	return nil
 }
 
@@ -89,11 +97,11 @@ type failingBackend struct {
 	failEnable bool
 }
 
-func (f *failingBackend) Enable(addr string) error {
+func (f *failingBackend) Enable(addr string, bypassDomains []string) error {
 	if f.failEnable {
 		return os.ErrPermission
 	}
-	return f.fakeBackend.Enable(addr)
+	return f.fakeBackend.Enable(addr, bypassDomains)
 }
 
 func TestManagerRejectsCorruptSnapshotAndHandlesEnableFailure(t *testing.T) {
@@ -129,5 +137,31 @@ func TestManagerRejectsCorruptSnapshotAndHandlesEnableFailure(t *testing.T) {
 	}
 	if fb.cur != "orig" {
 		t.Fatalf("expected original state 'orig' restored, got %q", fb.cur)
+	}
+}
+
+func TestManagerEnableWithBypassDomains(t *testing.T) {
+	fb := &fakeBackend{cur: "orig"}
+	mgr := &Manager{path: filepath.Join(t.TempDir(), "system-proxy.json"), backend: fb}
+	want := []string{"example.com", "internal.corp"}
+	if err := mgr.EnableWithBypass("127.0.0.1:10809", want); err != nil {
+		t.Fatalf("EnableWithBypass failed: %v", err)
+	}
+	if !slices.Equal(fb.bypass, want) {
+		t.Fatalf("expected bypass domains %v, got %v", want, fb.bypass)
+	}
+	// Updating bypass live preserves original snapshot
+	want2 := []string{"example.com", "example.org"}
+	if err := mgr.EnableWithBypass("127.0.0.1:10809", want2); err != nil {
+		t.Fatalf("second EnableWithBypass failed: %v", err)
+	}
+	if !slices.Equal(fb.bypass, want2) {
+		t.Fatalf("expected updated bypass domains %v, got %v", want2, fb.bypass)
+	}
+	if err := mgr.Restore(); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	if fb.cur != "orig" {
+		t.Fatalf("expected original state restored, got %q", fb.cur)
 	}
 }

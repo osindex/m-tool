@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version override (e.g. 0.2.2)"
+        description: "Version override (e.g. 0.2.3)"
         required: false
         default: ""
 
@@ -239,7 +239,8 @@ jobs:
 
   build-macos:
     name: macOS Universal
-    runs-on: macos-15
+    runs-on: macos-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -269,11 +270,17 @@ jobs:
             VER="${GITHUB_REF_NAME#v}"
           fi
           # Build universal (arm64 + amd64) mcore-plugin-mihomo into resources/darwin/plugins/mihomo/
-          # so mygo embeds and signs it directly inside MCore.app/Contents/Resources/plugins/mihomo/.
+          # and bundle extensions/mcore-memo-chrome into resources/darwin/extensions/
+          # so mygo embeds and signs them directly inside MCore.app/Contents/Resources/.
           PLUGIN_DIR="resources/darwin/plugins/mihomo"
-          rm -rf "resources/darwin/plugins"
+          EXT_RES_DIR="resources/darwin/extensions"
+          rm -rf "resources/darwin/plugins" "${EXT_RES_DIR}"
           mkdir -p "${PLUGIN_DIR}"
-          trap 'rm -rf "resources/darwin/plugins"' EXIT
+          trap 'rm -rf "resources/darwin/plugins" "${EXT_RES_DIR}"' EXIT
+          if [[ -d "extensions/mcore-memo-chrome" ]]; then
+            mkdir -p "${EXT_RES_DIR}"
+            cp -R "extensions/mcore-memo-chrome" "${EXT_RES_DIR}/"
+          fi
 
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o "${PLUGIN_DIR}/mcore-plugin-mihomo-arm64" ./cmd/mcore-plugin-mihomo
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o "${PLUGIN_DIR}/mcore-plugin-mihomo-amd64" ./cmd/mcore-plugin-mihomo

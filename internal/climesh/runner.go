@@ -23,6 +23,7 @@ import (
 	"mcore/internal/clitools"
 	"mcore/internal/config"
 	"mcore/internal/fsutil"
+	"mcore/internal/proxy"
 )
 
 const (
@@ -1732,7 +1733,9 @@ func buildMeshSubprocessEnv(homeDir string, nextHop, maxHop int, nextChain, self
 						setKV("ALL_PROXY", "socks5h://"+sAddr)
 						setKV("all_proxy", "socks5h://"+sAddr)
 					}
-					setKV("NO_PROXY", "localhost,127.0.0.1,::1")
+					noProxy := proxy.BuildNOProxy(cfg.ProxyDirectDomains)
+					setKV("NO_PROXY", noProxy)
+					setKV("no_proxy", noProxy)
 				}
 			}
 		}

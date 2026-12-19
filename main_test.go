@@ -1390,3 +1390,53 @@ func TestMemoryLibraryViewAndWebSync(t *testing.T) {
 		t.Errorf("static effects in Memory Library: %v", se)
 	}
 }
+
+func TestProxyCustomRoutingRulesUIAndPersistence(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.ProxyDirectDomains = []string{"example.com"}
+	cfg.ProxyForceDomains = []string{"ip.cn"}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	tt := ui.NewTester(app.View, 1280, 820)
+	if !tt.HasText("分流规则 (2)") {
+		t.Fatalf("expected routing rules button with badge (2), texts=%q", tt.Texts())
+	}
+	if err := tt.Click("分流规则 (2)"); err != nil {
+		t.Fatalf("click 分流规则: %v", err)
+	}
+	if !tt.HasText("自定义直连域名（DIRECT，自动匹配全部子域名）") || !tt.HasText("保存并立即生效") {
+		t.Fatalf("expected custom routing rules panel open, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("保存并立即生效"); err != nil {
+		t.Fatalf("click 保存并立即生效: %v", err)
+	}
+
+	saved, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if len(saved.ProxyDirectDomains) != 1 || saved.ProxyDirectDomains[0] != "example.com" {
+		t.Fatalf("expected persisted ProxyDirectDomains=[example.com], got %v", saved.ProxyDirectDomains)
+	}
+	if len(saved.ProxyForceDomains) != 1 || saved.ProxyForceDomains[0] != "ip.cn" {
+		t.Fatalf("expected persisted ProxyForceDomains=[ip.cn], got %v", saved.ProxyForceDomains)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in Proxy Routing Rules: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in Proxy Routing Rules: %v", se)
+	}
+}

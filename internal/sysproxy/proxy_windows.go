@@ -3,9 +3,12 @@ package sysproxy
 import (
 	"encoding/json"
 	"fmt"
-	"golang.org/x/sys/windows"
+	"net"
 	"runtime"
+	"strings"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var wininet = windows.NewLazySystemDLL("wininet.dll")
@@ -99,8 +102,71 @@ func apply(s winSnapshot) error {
 	setOption.Call(0, 37, 0, 0)
 	return nil
 }
-func (winBackend) Enable(addr string) error {
-	return apply(winSnapshot{Flags: 3, Server: "http=" + addr + ";https=" + addr, Bypass: "localhost;127.*;[::1];<local>"})
+func sanitizeWindowsBypassEntry(raw string) (entry string, isIP bool, ok bool) {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(d, "[") && strings.HasSuffix(d, "]") {
+		d = d[1 : len(d)-1]
+	}
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.Trim(d, ".")
+	if d == "" || len(d) > 253 {
+		return "", false, false
+	}
+	if ip := net.ParseIP(d); ip != nil {
+		canon := ip.String()
+		if strings.ContainsRune(canon, ':') {
+			return "[" + canon + "]", true, true
+		}
+		return canon, true, true
+	}
+	if strings.ContainsRune(d, ':') {
+		return "", false, false
+	}
+	for _, lbl := range strings.Split(d, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", false, false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return "", false, false
+			}
+		}
+	}
+	return d, false, true
+}
+
+func buildWindowsBypassList(extra []string) string {
+	entries := []string{"localhost", "127.*", "[::1]", "<local>"}
+	seen := map[string]bool{
+		"localhost": true,
+		"127.*":     true,
+		"[::1]":     true,
+		"<local>":   true,
+	}
+	for _, raw := range extra {
+		d, isIP, ok := sanitizeWindowsBypassEntry(raw)
+		if !ok {
+			continue
+		}
+		if !seen[d] {
+			seen[d] = true
+			entries = append(entries, d)
+		}
+		// Match subdomains in WinINet ProxyOverride too (e.g. example.com -> example.com;*.example.com, corp -> corp;*.corp), skipping IP literals & localhost.
+		if !isIP && d != "localhost" {
+			sub := "*." + d
+			if !seen[sub] {
+				seen[sub] = true
+				entries = append(entries, sub)
+			}
+		}
+	}
+	return strings.Join(entries, ";")
+}
+
+func (winBackend) Enable(addr string, bypassDomains []string) error {
+	return apply(winSnapshot{Flags: 3, Server: "http=" + addr + ";https=" + addr, Bypass: buildWindowsBypassList(bypassDomains)})
 }
 func (winBackend) EnablePAC(url string) error {
 	return apply(winSnapshot{Flags: 5, AutoURL: url})

@@ -29,3 +29,20 @@ func TestWindowsOptionLayoutAndSnapshot(t *testing.T) {
 	}
 	t.Logf("read Windows system proxy snapshot OK: flags=%d server=%q autoURL=%q", snap.Flags, snap.Server, snap.AutoURL)
 }
+
+func TestBuildWindowsBypassListSanitization(t *testing.T) {
+	got := buildWindowsBypassList([]string{
+		"*.example.com.",
+		"*.cn",
+		"203.0.113.10",
+		"2001:db8::1",
+		"-flag.bad.com",
+		"bad\x00nul.com",
+		"*",
+		"a;b",
+	})
+	want := "localhost;127.*;[::1];<local>;example.com;*.example.com;cn;*.cn;203.0.113.10;[2001:db8::1]"
+	if got != want {
+		t.Fatalf("buildWindowsBypassList mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}

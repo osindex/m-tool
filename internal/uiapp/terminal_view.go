@@ -19,6 +19,7 @@ import (
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
+	"mcore/internal/proxy"
 )
 
 // TerminalFontPreset defines a curated monospace font stack option for the embedded terminal.
@@ -812,10 +813,11 @@ func (a *App) applyEnvInCurrentTerminal() {
 	if wantProxy {
 		httpURL := "http://" + snap.HTTPAddr
 		socksURL := "socks5h://" + snap.SOCKSAddr
+		noProxy := proxy.BuildNOProxy(a.currentProxyRules().DirectDomains)
 		if runtime.GOOS == "windows" {
-			cmd = fmt.Sprintf(`$env:HTTP_PROXY="%s"; $env:HTTPS_PROXY="%s"; $env:ALL_PROXY="%s"; $env:NO_PROXY="localhost,127.0.0.1,::1"`, httpURL, httpURL, socksURL)
+			cmd = fmt.Sprintf(`$env:HTTP_PROXY="%s"; $env:HTTPS_PROXY="%s"; $env:ALL_PROXY="%s"; $env:NO_PROXY="%s"; $env:no_proxy="%s"`, httpURL, httpURL, socksURL, noProxy, noProxy)
 		} else {
-			cmd = fmt.Sprintf(`export HTTP_PROXY="%s" HTTPS_PROXY="%s" ALL_PROXY="%s" http_proxy="%s" https_proxy="%s" all_proxy="%s" NO_PROXY="localhost,127.0.0.1,::1"`, httpURL, httpURL, socksURL, httpURL, httpURL, socksURL)
+			cmd = fmt.Sprintf(`export HTTP_PROXY="%s" HTTPS_PROXY="%s" ALL_PROXY="%s" http_proxy="%s" https_proxy="%s" all_proxy="%s" NO_PROXY="%s" no_proxy="%s"`, httpURL, httpURL, socksURL, httpURL, httpURL, socksURL, noProxy, noProxy)
 		}
 		t.Send([]byte(cmd + "\r"))
 		tab.HasProxy.Set(true)

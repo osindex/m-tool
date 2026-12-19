@@ -169,6 +169,10 @@ type App struct {
 	proxyLogs                *ui.Signal[[]string]
 	proxyShowLogs            *ui.Signal[bool]
 	proxyShowPorts           *ui.Signal[bool]
+	proxyShowRules           *ui.Signal[bool]
+	proxyDirectInput         *ui.Signal[string]
+	proxyForceInput          *ui.Signal[string]
+	proxyRuleCount           *ui.Signal[int]
 	proxyBusy                *ui.Signal[bool]
 	proxyBusyFlag            atomic.Bool
 
@@ -446,6 +450,10 @@ func New(homeDir string) (*App, error) {
 		proxyLogs:                ui.NewSignalFunc([]string(nil), slices.Equal),
 		proxyShowLogs:            ui.NewSignal(false),
 		proxyShowPorts:           ui.NewSignal(false),
+		proxyShowRules:           ui.NewSignal(false),
+		proxyDirectInput:         ui.NewSignal(proxy.FormatDomainRules(cfg.ProxyDirectDomains)),
+		proxyForceInput:          ui.NewSignal(proxy.FormatDomainRules(cfg.ProxyForceDomains)),
+		proxyRuleCount:           ui.NewSignal(len(proxy.NormalizeDomainList(cfg.ProxyDirectDomains)) + len(proxy.NormalizeDomainList(cfg.ProxyForceDomains))),
 		proxyBusy:                ui.NewSignal(false),
 
 		termTabs:          ui.NewSignalFunc([]*TerminalTab(nil), nil),
@@ -659,6 +667,10 @@ func New(homeDir string) (*App, error) {
 		a.post(func() {
 			a.appendProxyLog(line)
 		})
+	})
+	a.proxyMgr.SetRules(proxy.RoutingRules{
+		DirectDomains: cfg.ProxyDirectDomains,
+		ProxyDomains:  cfg.ProxyForceDomains,
 	})
 
 	a.memAppCtx, a.memAppCancel = context.WithCancel(context.Background())

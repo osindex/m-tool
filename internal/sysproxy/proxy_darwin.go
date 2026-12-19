@@ -15,6 +15,9 @@ type macService struct {
 	Name           string
 	HTTP, HTTPS    macProxy
 	PAC, Discovery string
+	AutoURL        string   `json:",omitempty"`
+	Bypass         []string `json:",omitempty"`
+	BypassKnown    bool     `json:",omitempty"`
 }
 type macBackend struct{}
 
@@ -70,12 +73,28 @@ func (macBackend) Snapshot() (json.RawMessage, error) {
 		if e != nil {
 			return nil, e
 		}
-		s.PAC = fields(pac)["Enabled"]
+		pacFields := fields(pac)
+		s.PAC = pacFields["Enabled"]
+		if u := strings.TrimSpace(pacFields["URL"]); u != "" && !strings.EqualFold(u, "(null)") {
+			s.AutoURL = u
+		}
 		discovery, e := network("-getproxyautodiscovery", name)
 		if e != nil {
 			return nil, e
 		}
 		s.Discovery = fields(discovery)["Auto Proxy Discovery"]
+		bp, berr := network("-getproxybypassdomains", name)
+		if berr != nil {
+			return nil, berr
+		}
+		s.BypassKnown = true
+		for _, line := range strings.Split(strings.TrimSpace(bp), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "There aren't any") {
+				continue
+			}
+			s.Bypass = append(s.Bypass, line)
+		}
 		all = append(all, s)
 	}
 	if len(all) == 0 {
@@ -83,7 +102,37 @@ func (macBackend) Snapshot() (json.RawMessage, error) {
 	}
 	return json.Marshal(all)
 }
-func (b macBackend) Enable(addr string) error {
+func sanitizeDarwinBypassEntry(raw string) (entry string, isIP bool, ok bool) {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(d, "[") && strings.HasSuffix(d, "]") {
+		d = d[1 : len(d)-1]
+	}
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.Trim(d, ".")
+	if d == "" || len(d) > 253 || strings.EqualFold(d, "empty") {
+		return "", false, false
+	}
+	if ip := net.ParseIP(d); ip != nil {
+		return ip.String(), true, true
+	}
+	if strings.ContainsRune(d, ':') {
+		return "", false, false
+	}
+	for _, lbl := range strings.Split(d, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", false, false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return "", false, false
+			}
+		}
+	}
+	return d, false, true
+}
+
+func (b macBackend) Enable(addr string, bypassDomains []string) error {
 	host, port, e := net.SplitHostPort(addr)
 	if e != nil {
 		return e
@@ -96,6 +145,25 @@ func (b macBackend) Enable(addr string) error {
 	if e = json.Unmarshal(raw, &all); e != nil {
 		return e
 	}
+	bypass := []string{"localhost", "127.0.0.1", "::1", "*.local", "169.254/16"}
+	seen := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true, "*.local": true, "169.254/16": true}
+	for _, rawD := range bypassDomains {
+		d, isIP, ok := sanitizeDarwinBypassEntry(rawD)
+		if !ok {
+			continue
+		}
+		if !seen[d] {
+			seen[d] = true
+			bypass = append(bypass, d)
+		}
+		if !isIP && d != "localhost" {
+			sub := "*." + d
+			if !seen[sub] {
+				seen[sub] = true
+				bypass = append(bypass, sub)
+			}
+		}
+	}
 	for _, s := range all {
 		for _, kind := range []string{"webproxy", "securewebproxy"} {
 			if _, e = network("-set"+kind, s.Name, host, port); e != nil {
@@ -104,6 +172,10 @@ func (b macBackend) Enable(addr string) error {
 			if _, e = network("-set"+kind+"state", s.Name, "on"); e != nil {
 				return e
 			}
+		}
+		args := append([]string{"-setproxybypassdomains", s.Name}, bypass...)
+		if _, e = network(args...); e != nil {
+			return e
 		}
 		for _, kind := range []string{"autoproxystate", "proxyautodiscovery"} {
 			if _, e = network("-set"+kind, s.Name, "off"); e != nil {
@@ -165,11 +237,32 @@ func (macBackend) Restore(raw json.RawMessage) error {
 				return e
 			}
 		}
-		if _, e := network("-setautoproxystate", s.Name, on(s.PAC)); e != nil {
+		pacState := on(s.PAC)
+		if s.AutoURL != "" {
+			if _, e := network("-setautoproxyurl", s.Name, s.AutoURL); e != nil {
+				return e
+			}
+		} else if pacState == "on" {
+			// Legacy snapshot lacks original AutoURL: keep autoproxy off so MCore's stopped PAC URL is never reactivated.
+			pacState = "off"
+		}
+		if _, e := network("-setautoproxystate", s.Name, pacState); e != nil {
 			return e
 		}
 		if _, e := network("-setproxyautodiscovery", s.Name, on(s.Discovery)); e != nil {
 			return e
+		}
+		if s.BypassKnown {
+			if len(s.Bypass) > 0 {
+				args := append([]string{"-setproxybypassdomains", s.Name}, s.Bypass...)
+				if _, e := network(args...); e != nil {
+					return e
+				}
+			} else {
+				if _, e := network("-setproxybypassdomains", s.Name, "Empty"); e != nil {
+					return e
+				}
+			}
 		}
 	}
 	return nil

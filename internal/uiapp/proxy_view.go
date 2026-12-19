@@ -151,6 +151,10 @@ func (a *App) startProxyEntryInternal(ent proxy.Entry, isFailover bool, failover
 		HTTPListen:  httpAddr,
 		PACListen:   pacAddr,
 		RemoteDNS:   a.cfg.RemoteDNS,
+		Rules: proxy.RoutingRules{
+			DirectDomains: append([]string(nil), a.cfg.ProxyDirectDomains...),
+			ProxyDomains:  append([]string(nil), a.cfg.ProxyForceDomains...),
+		},
 	}
 	a.cfgMu.Unlock()
 
@@ -373,6 +377,81 @@ func (a *App) CycleProxyMode() {
 	}
 }
 
+func (a *App) currentProxyRules() proxy.RoutingRules {
+	a.cfgMu.Lock()
+	rules := proxy.RoutingRules{
+		DirectDomains: append([]string(nil), a.cfg.ProxyDirectDomains...),
+		ProxyDomains:  append([]string(nil), a.cfg.ProxyForceDomains...),
+	}
+	a.cfgMu.Unlock()
+	return rules.Normalize()
+}
+
+// applyProxyRules saves user-configured direct/proxy domain rules and hot-applies them
+// across PAC (?v=N reload), Global system proxy bypass list, and terminal NO_PROXY without restarting the core.
+func (a *App) applyProxyRules() {
+	a.saveProxyRulesInternal(a.proxyDirectInput.Peek(), a.proxyForceInput.Peek())
+}
+
+func (a *App) clearProxyRules() {
+	a.saveProxyRulesInternal("", "")
+}
+
+func (a *App) saveProxyRulesInternal(directRaw, forceRaw string) {
+	if !a.proxyBusyFlag.CompareAndSwap(false, true) {
+		return
+	}
+	direct := proxy.ParseDomainRules(directRaw)
+	force := proxy.ParseDomainRules(forceRaw)
+	rules := proxy.RoutingRules{
+		DirectDomains: direct,
+		ProxyDomains:  force,
+	}
+
+	a.cfgMu.Lock()
+	nextCfg := a.cfg
+	nextCfg.ProxyDirectDomains = append([]string(nil), direct...)
+	nextCfg.ProxyForceDomains = append([]string(nil), force...)
+	saveErr := config.Save(a.HomeDir, nextCfg)
+	if saveErr == nil {
+		a.cfg = nextCfg
+	}
+	a.cfgMu.Unlock()
+
+	if saveErr != nil {
+		a.proxyBusyFlag.Store(false)
+		a.toast("保存分流规则失败: " + saveErr.Error())
+		return
+	}
+
+	a.proxyDirectInput.Set(proxy.FormatDomainRules(direct))
+	a.proxyForceInput.Set(proxy.FormatDomainRules(force))
+	a.proxyRuleCount.Set(len(direct) + len(force))
+
+	snap := a.proxySnap.Peek()
+	if !snap.Running {
+		a.proxyMgr.SetRules(rules)
+		a.proxyBusyFlag.Store(false)
+		a.toast(fmt.Sprintf("已保存分流规则（直连 %d / 强制代理 %d），开启代理后生效", len(direct), len(force)))
+		return
+	}
+	a.proxyBusy.Set(true)
+	go func() {
+		err := a.proxyMgr.UpdateRules(rules)
+		a.post(func() {
+			defer func() {
+				a.proxyBusy.Set(false)
+				a.proxyBusyFlag.Store(false)
+			}()
+			if err != nil {
+				a.toast("分流规则已保存，但热更新系统代理失败: " + err.Error())
+				return
+			}
+			a.toast(fmt.Sprintf("分流规则已热生效（直连 %d / 强制代理 %d，无需重启内核）", len(direct), len(force)))
+		})
+	}()
+}
+
 func (a *App) applyProxyPorts() {
 	socks := strings.TrimSpace(a.setSOCKSListen.Peek())
 	httpAddr := strings.TrimSpace(a.setHTTPListen.Peek())
@@ -580,11 +659,12 @@ func (a *App) copyProxyEnvSnippet() {
 		socksAddr = a.cfg.SOCKSListen
 		a.cfgMu.Unlock()
 	}
+	noProxy := proxy.BuildNOProxy(a.currentProxyRules().DirectDomains)
 	var snippet string
 	if runtime.GOOS == "windows" {
-		snippet = fmt.Sprintf("$env:HTTP_PROXY=\"http://%s\"; $env:HTTPS_PROXY=\"http://%s\"; $env:ALL_PROXY=\"socks5h://%s\"", httpAddr, httpAddr, socksAddr)
+		snippet = fmt.Sprintf("$env:HTTP_PROXY=\"http://%s\"; $env:HTTPS_PROXY=\"http://%s\"; $env:ALL_PROXY=\"socks5h://%s\"; $env:NO_PROXY=\"%s\"", httpAddr, httpAddr, socksAddr, noProxy)
 	} else {
-		snippet = fmt.Sprintf("export HTTP_PROXY=http://%s HTTPS_PROXY=http://%s ALL_PROXY=socks5h://%s", httpAddr, httpAddr, socksAddr)
+		snippet = fmt.Sprintf("export HTTP_PROXY=http://%s HTTPS_PROXY=http://%s ALL_PROXY=socks5h://%s NO_PROXY=%q", httpAddr, httpAddr, socksAddr, noProxy)
 	}
 	a.copyTextToClipboard(snippet)
 }
@@ -653,6 +733,20 @@ func (a *App) proxyView() {
 					Style(stGhostBtn).
 					OnClick(func() {
 						a.proxyShowPorts.Set(!a.proxyShowPorts.Peek())
+					})
+				ui.Button(func() string {
+					if a.proxyShowRules.Get() {
+						return "收起分流规则"
+					}
+					if n := a.proxyRuleCount.Get(); n > 0 {
+						return fmt.Sprintf("分流规则 (%d)", n)
+					}
+					return "分流规则"
+				}).
+					Tooltip("配置自定义直连域名（如 example.com）和强制走代理域名；PAC/全局代理立即热生效，内置终端新开标签自动生效").
+					Style(stGhostBtn).
+					OnClick(func() {
+						a.proxyShowRules.Set(!a.proxyShowRules.Peek())
 					})
 				ui.Button("刷新").
 					Style(stGhostBtn).
@@ -728,10 +822,14 @@ func (a *App) proxyView() {
 
 							ui.Text(func() string {
 								snap := a.proxySnap.Get()
+								ruleCnt := a.proxyRuleCount.Get()
 								if snap.Running {
 									info := fmt.Sprintf("SOCKS5: %s  ·  HTTP: %s  ·  系统路由: %s", snap.SOCKSAddr, snap.HTTPAddr, proxy.ModeLabel(snap.Mode))
 									if snap.PACURL != "" && snap.Mode == proxy.ModePAC {
 										info += "（PAC 已生效）"
+									}
+									if ruleCnt > 0 {
+										info += fmt.Sprintf("  ·  自定义规则 %d 条", ruleCnt)
 									}
 									if snap.BackupProxyLabel != "" {
 										info += "  ·  已备份原系统代理: " + snap.BackupProxyLabel
@@ -739,7 +837,11 @@ func (a *App) proxyView() {
 									return info
 								}
 								if ent, ok := a.selectedEntry(); ok {
-									return "当前直连未代理  ·  目标节点: " + ent.DisplaySubtitle()
+									base := "当前直连未代理  ·  目标节点: " + ent.DisplaySubtitle()
+									if ruleCnt > 0 {
+										base += fmt.Sprintf("  ·  已配分流规则 %d 条", ruleCnt)
+									}
+									return base
 								}
 								return "内置标准协议（VLESS / Shadowsocks / SOCKS5 / HTTP / Clash YAML），自定义协议可放入 plugins/ 目录扩展"
 							}).Style(stMuted)
@@ -841,6 +943,51 @@ func (a *App) proxyView() {
 								Style(s.Padding(5, 12), s.Radius(7), s.FontSize(12)).
 								Disabled(a.proxyBusy).
 								OnClick(a.applyProxyPorts)
+						})
+					})
+
+					// Inline custom routing rules editor (hot-applies across PAC, Global ProxyOverride & terminal NO_PROXY).
+					ui.Show(a.proxyShowRules, func() {
+						ui.Column().Style(stToolRow, s.Gap(8), s.Width(s.Fill)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+								ui.Text("自定义分流规则（PAC / 全局绕过实时生效；内置终端新开标签自动注入 NO_PROXY）").
+									Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+								ui.Text("支持域名、*.子域名、IP 或粘贴 URL，每行/逗号分隔").
+									Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							})
+							ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Wrap(true)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(4)).Children(func() {
+									ui.Text("自定义直连域名（DIRECT，自动匹配全部子域名）").
+										Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.Success))
+									ui.TextArea(a.proxyDirectInput).
+										Placeholder("例如：\nexample.com\ninternal.corp\n203.0.113.10").
+										Label("自定义直连域名").
+										Style(s.Width(s.Fill), s.Height(84), s.FontSize(12))
+								})
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(4)).Children(func() {
+									ui.Text("自定义强制走代理域名（PROXY，覆盖内置国内直连）").
+										Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
+									ui.TextArea(a.proxyForceInput).
+										Placeholder("例如：\nip.cn\nexample.cn").
+										Label("自定义强制代理域名").
+										Style(s.Width(s.Fill), s.Height(84), s.FontSize(12))
+								})
+							})
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+								ui.Text("匹配顺序：本机/局域网 → 自定义直连 → 自定义强制代理 → 内置国内直连 → 其余走代理").
+									Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+									ui.Button("清空规则").
+										Style(stGhostBtn).
+										Disabled(a.proxyBusy).
+										OnClick(a.clearProxyRules)
+									ui.PrimaryButton("保存并立即生效").
+										Tooltip("写入 config.json；PAC 模式下自动递增 ?v=N 令浏览器立即刷新，全局模式下立即更新系统绕过列表").
+										Style(s.Padding(5, 14), s.Radius(7), s.FontSize(12)).
+										Disabled(a.proxyBusy).
+										OnClick(a.applyProxyRules)
+								})
+							})
 						})
 					})
 

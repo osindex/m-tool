@@ -12,7 +12,7 @@ import (
 
 type Backend interface {
 	Snapshot() (json.RawMessage, error)
-	Enable(string) error
+	Enable(addr string, bypassDomains []string) error
 	EnablePAC(string) error
 	Restore(json.RawMessage) error
 }
@@ -59,7 +59,10 @@ func (m *Manager) BackupSummary() string {
 // non-mainland destinations use the proxy. Both snapshot original settings once
 // and support live in-place switching between Global and PAC without losing the original backup.
 func (m *Manager) Enable(addr string) error {
-	return m.apply(func() error { return m.backend.Enable(addr) })
+	return m.EnableWithBypass(addr, nil)
+}
+func (m *Manager) EnableWithBypass(addr string, bypassDomains []string) error {
+	return m.apply(func() error { return m.backend.Enable(addr, bypassDomains) })
 }
 func (m *Manager) EnablePAC(url string) error {
 	return m.apply(func() error { return m.backend.EnablePAC(url) })

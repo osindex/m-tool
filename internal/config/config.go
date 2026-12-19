@@ -58,6 +58,8 @@ type Config struct {
 	HTTPListen             string          `json:"http_listen"`
 	PACListen              string          `json:"pac_listen"`
 	RemoteDNS              string          `json:"remote_dns"`
+	ProxyDirectDomains     []string        `json:"proxy_direct_domains,omitempty"`
+	ProxyForceDomains      []string        `json:"proxy_force_domains,omitempty"`
 	AutoStartOnDrop        bool            `json:"auto_start_on_drop"`
 	TerminalUseProxy       bool            `json:"terminal_use_proxy"`
 	TerminalInjectLLM      bool            `json:"terminal_inject_llm,omitempty"`
