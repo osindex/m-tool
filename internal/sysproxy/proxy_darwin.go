@@ -226,25 +226,29 @@ func (macBackend) Restore(raw json.RawMessage) error {
 			if i == 1 {
 				p = s.HTTPS
 			}
-			port := p.Port
-			if port == "" {
-				port = "0"
+			state := on(p.Enabled)
+			if state == "on" && strings.TrimSpace(p.Server) != "" {
+				port := p.Port
+				if port == "" {
+					port = "0"
+				}
+				if _, e := network("-set"+kind, s.Name, p.Server, port); e != nil {
+					return e
+				}
 			}
-			if _, e := network("-set"+kind, s.Name, p.Server, port); e != nil {
-				return e
-			}
-			if _, e := network("-set"+kind+"state", s.Name, on(p.Enabled)); e != nil {
+			if _, e := network("-set"+kind+"state", s.Name, state); e != nil {
 				return e
 			}
 		}
 		pacState := on(s.PAC)
-		if s.AutoURL != "" {
+		if pacState == "on" && strings.TrimSpace(s.AutoURL) != "" {
 			if _, e := network("-setautoproxyurl", s.Name, s.AutoURL); e != nil {
 				return e
 			}
-		} else if pacState == "on" {
-			// Legacy snapshot lacks original AutoURL: keep autoproxy off so MCore's stopped PAC URL is never reactivated.
+		} else {
+			// Clear stale AutoURL before disabling autoproxystate (macOS -setautoproxyurl implicitly turns state on).
 			pacState = "off"
+			_, _ = network("-setautoproxyurl", s.Name, "")
 		}
 		if _, e := network("-setautoproxystate", s.Name, pacState); e != nil {
 			return e
@@ -262,6 +266,28 @@ func (macBackend) Restore(raw json.RawMessage) error {
 				if _, e := network("-setproxybypassdomains", s.Name, "Empty"); e != nil {
 					return e
 				}
+			}
+		}
+	}
+	return nil
+}
+
+func (b macBackend) Clear() error {
+	raw, e := b.Snapshot()
+	if e != nil {
+		return e
+	}
+	var all []macService
+	if e = json.Unmarshal(raw, &all); e != nil {
+		return e
+	}
+	for _, s := range all {
+		// Clear URL & bypass BEFORE turning *state off, because networksetup -setautoproxyurl re-enables autoproxystate.
+		_, _ = network("-setautoproxyurl", s.Name, "")
+		_, _ = network("-setproxybypassdomains", s.Name, "Empty")
+		for _, kind := range []string{"webproxystate", "securewebproxystate", "autoproxystate", "proxyautodiscovery"} {
+			if _, e = network("-set"+kind, s.Name, "off"); e != nil {
+				return e
 			}
 		}
 	}

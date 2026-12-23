@@ -13,11 +13,12 @@ import (
 	"mcore/internal/proxy"
 )
 
-// DefaultNavOrder defines the default primary sidebar ordering ("对话" placed right after "终端").
+// DefaultNavOrder defines the default primary sidebar ordering ("对话" right after "终端", followed by "Agent 调试").
 var DefaultNavOrder = []string{
 	NavProxy,
 	NavTerminal,
 	NavChat,
+	NavOpsDebug,
 	NavMemory,
 	NavLanShare,
 	NavDevTools,
@@ -33,6 +34,8 @@ func navDisplayLabel(id string) string {
 		return "终端"
 	case NavChat:
 		return "对话"
+	case NavOpsDebug:
+		return "Agent 调试"
 	case NavMemory:
 		return "记忆库"
 	case NavLanShare:
@@ -237,6 +240,16 @@ func (a *App) sidebarView() {
 									case NavChat:
 										ui.Show(a.chatStreaming, func() {
 											ui.Text("生成中").Style(stSoftInfo)
+										})
+									case NavOpsDebug:
+										ui.Show(a.opsConnected, func() {
+											ui.Text(func() string {
+												n := len(a.opsServers.Get())
+												if n > 0 {
+													return fmt.Sprintf("%d台", n)
+												}
+												return "已连"
+											}).Style(stSoftSuccess)
 										})
 									case NavMemory:
 										ui.Show(a.memWebSyncOn, func() {

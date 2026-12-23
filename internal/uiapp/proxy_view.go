@@ -849,12 +849,13 @@ func (a *App) stopProxy() {
 func (a *App) restoreSystemProxy() {
 	go func() {
 		err := a.proxyMgr.RestoreSystemProxy()
+		a.clearGitProxyIfApplied()
 		a.post(func() {
 			if err != nil {
 				a.toast("恢复失败: " + err.Error())
 				return
 			}
-			a.toast("已恢复系统代理")
+			a.toast("已彻底清空系统代理（直连无残留，其他代理程序可直接使用）")
 		})
 	}()
 }
@@ -1168,7 +1169,18 @@ func (a *App) proxyView() {
 							}).Style(stMuted)
 						})
 
-						ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+							ui.Button(func() string {
+								if a.proxyProbingExitIP.Get() {
+									return "检测出口中…"
+								}
+								return "检测出口 IP"
+							}).
+								Tooltip("探测当前真实出口公网 IP、地区与延迟（代理运行时自动经本地代理通道检测）").
+								Disabled(a.proxyProbingExitIP).
+								Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12), s.TextColor(s.Palette.Text)).
+								OnClick(a.ProbeProxyExitIP)
+
 							ui.Button("复制代理变量").
 								Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12), s.TextColor(s.Palette.Text)).
 								OnClick(a.copyProxyEnvSnippet)
@@ -1219,6 +1231,14 @@ func (a *App) proxyView() {
 										OnClick(a.startSelectedProxy)
 								},
 							)
+						})
+					})
+
+					// Observed exit IP readout (when user clicks "检测出口 IP").
+					ui.Show(func() bool { return a.proxyExitIP.Get() != "" }, func() {
+						ui.Row().Style(stToolRow, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+							ui.Text(a.proxyExitIP).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							ui.Button("清除").Style(stGhostBtn).OnClick(func() { a.proxyExitIP.Set("") })
 						})
 					})
 

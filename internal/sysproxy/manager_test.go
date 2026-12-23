@@ -46,6 +46,12 @@ func (f *fakeBackend) Restore(raw json.RawMessage) error {
 	return nil
 }
 
+func (f *fakeBackend) Clear() error {
+	f.cur = "cleared-direct"
+	f.history = append(f.history, "clear")
+	return nil
+}
+
 func TestManagerLiveModeSwitchPreservesOriginalSnapshot(t *testing.T) {
 	fb := &fakeBackend{cur: "direct-original"}
 	snapPath := filepath.Join(t.TempDir(), "system-proxy.json")
@@ -163,5 +169,34 @@ func TestManagerEnableWithBypassDomains(t *testing.T) {
 	}
 	if fb.cur != "orig" {
 		t.Fatalf("expected original state restored, got %q", fb.cur)
+	}
+}
+
+func TestManagerClearWorksWithoutSnapshotAndBackupSummaryIgnoresDisabledFlags(t *testing.T) {
+	fb := &fakeBackend{cur: "stale-pac"}
+	snapPath := filepath.Join(t.TempDir(), "system-proxy.json")
+	mgr := &Manager{path: snapPath, backend: fb}
+
+	// Even when system-proxy.json does not exist, Clear() must still reset OS proxy cleanly.
+	if err := mgr.Clear(); err != nil {
+		t.Fatalf("Clear without snapshot failed: %v", err)
+	}
+	if fb.cur != "cleared-direct" {
+		t.Fatalf("expected cleared-direct, got %q", fb.cur)
+	}
+
+	// Legacy dirty snapshot with Flags=1 (disabled) + historical Server/AutoURL must report direct, not stale proxy.
+	dirty := `{"Flags":1,"Server":"127.0.0.1:7897","Bypass":"localhost;<local>","AutoURL":"http://127.0.0.1:12899/proxy.pac"}`
+	if err := os.WriteFile(snapPath, []byte(dirty), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.BackupSummary(); got != "系统原有直连配置" {
+		t.Fatalf("expected BackupSummary to ignore inactive Flags=1 strings, got %q", got)
+	}
+	if err := mgr.Clear(); err != nil {
+		t.Fatalf("Clear with legacy snapshot failed: %v", err)
+	}
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected Clear to remove leftover snapshot file, stat err=%v", err)
 	}
 }

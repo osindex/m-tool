@@ -3,6 +3,7 @@ package uiapp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -116,6 +117,8 @@ func (a *App) saveSettings() {
 	a.cfg.ThemeDensity = a.setThemeDensity.Peek()
 	a.cfg.MinimizeToTray = config.BoolPtr(a.setMinimizeToTray.Peek())
 	a.cfg.CloseToTray = config.BoolPtr(a.setCloseToTray.Peek())
+	a.cfg.AutoStart = a.setAutoStart.Peek()
+	a.cfg.SyncGitProxy = a.setSyncGitProxy.Peek()
 	a.cfg.ToggleHotkey = config.StringPtr(strings.TrimSpace(a.setToggleHotkey.Peek()))
 	a.cfg.NotesHotkey = config.StringPtr(strings.TrimSpace(a.setNotesHotkey.Peek()))
 	a.cfg.UpdateSource = strings.TrimSpace(a.setUpdateSource.Peek())
@@ -613,6 +616,29 @@ func (a *App) settingsView() {
 							ui.Text("点击右上角关闭时不中断代理与局域网服务，右键托盘菜单可彻底退出").Style(stMuted)
 						})
 						ui.Switch(a.setCloseToTray, "").Label("关闭时隐藏到托盘")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("开机自启动（参考 OpsDock 客户端）").Style(s.FontSize(13))
+							ui.Text("登录系统后自动启动 MCore（Windows 注册表 HKCU Run / macOS LaunchAgent / Linux autostart），同时启用单实例互斥防重复启动").Style(stMuted)
+						})
+						ui.Switch(a.setAutoStart, "").Label("开机自启动")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("代理运行时自动同步 Git 全局代理").Style(s.FontSize(13))
+							ui.Text("开启后在代理启动时自动写入 git config --global http(s).proxy，断开代理或退出 MCore 时自动清理还原").Style(stMuted)
+						})
+						ui.Switch(a.setSyncGitProxy, "").Label("同步 Git 全局代理")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("本地配置文件（config.json）").Style(s.FontSize(13))
+							ui.Text(filepath.Join(a.HomeDir, "config.json")).Style(stMuted)
+						})
+						ui.Button("打开配置文件").
+							Style(stGhostBtn).
+							OnClick(a.OpenConfigFile)
 					})
 
 					// Global Show / Hide Panel Hotkey (Boss Key)

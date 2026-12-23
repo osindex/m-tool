@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/clientops"
 	"mcore/internal/climesh"
 	"mcore/internal/config"
 	"mcore/internal/uiapp"
@@ -16,6 +17,17 @@ func main() {
 	// Headless stdio MCP mode (`MCore.exe --mcp-cli-mesh --home <dir>`) for cross-CLI orchestration.
 	if climesh.ShouldRunMCPMode(os.Args[1:]) {
 		os.Exit(climesh.RunMCPStdioFromArgs(os.Args[1:]))
+	}
+
+	// Single-instance guard (GUI mode only) prevents duplicate MCore windows clashing on ports & tray.
+	singleGuard, acquired, guardErr := clientops.AcquireSingleInstance()
+	if guardErr != nil {
+		log.Printf("单实例检测跳过: %v", guardErr)
+	} else if !acquired {
+		log.Printf("MCore 已在运行中（可从系统托盘或全局快捷键唤出）")
+		os.Exit(0)
+	} else if singleGuard != nil {
+		defer singleGuard.Release()
 	}
 
 	home := config.DefaultHomeDir()

@@ -15,6 +15,9 @@ var (
 	// AI Chat
 	icNavChat = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.25h10a1.25 1.25 0 0 1 1.25 1.25v6.25A1.25 1.25 0 0 1 13 12H6.5L3.25 14v-2H3a1.25 1.25 0 0 1-1.25-1.25V4.5A1.25 1.25 0 0 1 3 3.25Z"/></svg>`))
 
+	// Remote Agent Debug & OpsDock MCP Workbench (server node + diagnostic pulse)
+	icNavOpsDebug = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2.25" y="2.5" width="11.5" height="4.5" rx="1.25"/><rect x="2.25" y="9" width="11.5" height="4.5" rx="1.25"/><path d="M5 4.75h.01M5 11.25h.01M8 4.75h3.25M8 11.25h3.25"/></svg>`))
+
 	// Unified Memory Library (stacked geometric layers / memory vault)
 	icNavMemory = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.25 13.75 5.25 8 8.25 2.25 5.25 8 2.25Z"/><path d="M2.25 8.25 8 11.25 13.75 8.25"/><path d="M2.25 11.25 8 14.25 13.75 11.25"/></svg>`))
 
@@ -45,6 +48,8 @@ func navIconFor(id string) *ui.SVG {
 		return icNavTerminal
 	case NavChat:
 		return icNavChat
+	case NavOpsDebug:
+		return icNavOpsDebug
 	case NavMemory:
 		return icNavMemory
 	case NavLanShare:

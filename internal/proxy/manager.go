@@ -691,13 +691,15 @@ func (m *Manager) stopLocked() error {
 	return restoreErr
 }
 
-// RestoreSystemProxy explicitly restores any persisted system proxy snapshot.
+// RestoreSystemProxy explicitly clears OS system proxy settings back to a clean direct state
+// (removing stale ProxyServer / ProxyOverride / AutoConfigURL entries instead of re-writing old proxy variables),
+// and drops any persisted system proxy snapshot so other proxy applications work cleanly.
 func (m *Manager) RestoreSystemProxy() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
 	m.sysMu.Lock()
-	err := m.sysProxy.Restore()
+	err := m.sysProxy.Clear()
 	sysActive := m.sysProxy.Active()
 	backupLbl := m.sysProxy.BackupSummary()
 	m.mu.Lock()
@@ -712,7 +714,7 @@ func (m *Manager) RestoreSystemProxy() error {
 
 	m.emitChange(snapNow)
 	if err == nil {
-		m.logf("已恢复系统代理设置")
+		m.logf("已清空系统代理设置（恢复直连，不写入残留代理/PAC 变量）")
 	}
 	return err
 }

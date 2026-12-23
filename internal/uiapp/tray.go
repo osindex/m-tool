@@ -272,6 +272,14 @@ func (a *App) RefreshTray() {
 	items = append(items,
 		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
 		&mygo.MenuItem{
+			ID:    "open-config",
+			Label: "打开配置文件 (config.json)",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				a.post(func() { a.OpenConfigFile() })
+			},
+		},
+		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
+		&mygo.MenuItem{
 			ID:    "quit-mcore",
 			Label: "彻底退出 MCore",
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {

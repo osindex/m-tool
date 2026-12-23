@@ -15,19 +15,29 @@ type Backend interface {
 	Enable(addr string, bypassDomains []string) error
 	EnablePAC(string) error
 	Restore(json.RawMessage) error
+	Clear() error
 }
+
+// ownershipAwareBackend is an optional extension allowing Restore() to avoid clobbering
+// another proxy application that took over the OS system proxy while MCore was running.
+type ownershipAwareBackend interface {
+	RestorePreservingForeign(saved json.RawMessage, appliedGlobal, appliedPAC string) error
+}
+
 type Manager struct {
-	mu      sync.Mutex
-	path    string
-	backend Backend
-	active  bool
+	mu            sync.Mutex
+	path          string
+	backend       Backend
+	active        bool
+	appliedGlobal string
+	appliedPAC    string
 }
 
 func New(path string) *Manager  { return &Manager{path: path, backend: platformBackend()} }
 func (m *Manager) Active() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.active }
 
 // BackupSummary returns a short human-readable summary of the backed-up previous OS proxy
-// snapshot (if any), e.g. "127.0.0.1:7897" or "PAC: http://...".
+// snapshot (if any), only reporting proxy/PAC values that were actually enabled before MCore.
 func (m *Manager) BackupSummary() string {
 	m.mu.Lock()
 	p := m.path
@@ -37,20 +47,23 @@ func (m *Manager) BackupSummary() string {
 		return ""
 	}
 	var snap struct {
-		Flags   uint32 `json:"flags"`
-		Server  string `json:"server"`
-		AutoURL string `json:"auto_url"`
+		Flags   uint32 `json:"Flags"`
+		Server  string `json:"Server"`
+		AutoURL string `json:"AutoURL"`
 	}
-	if json.Unmarshal(raw, &snap) == nil {
-		if snap.Server != "" && snap.AutoURL != "" {
+	if json.Unmarshal(raw, &snap) == nil && snap.Flags != 0 {
+		hasProxy := (snap.Flags&2) != 0 && snap.Server != ""
+		hasPAC := (snap.Flags&4) != 0 && snap.AutoURL != ""
+		if hasProxy && hasPAC {
 			return snap.Server + " / PAC"
 		}
-		if snap.Server != "" {
+		if hasProxy {
 			return snap.Server
 		}
-		if snap.AutoURL != "" {
+		if hasPAC {
 			return "PAC: " + snap.AutoURL
 		}
+		return "系统原有直连配置"
 	}
 	return "系统原有直连配置"
 }
@@ -62,18 +75,23 @@ func (m *Manager) Enable(addr string) error {
 	return m.EnableWithBypass(addr, nil)
 }
 func (m *Manager) EnableWithBypass(addr string, bypassDomains []string) error {
-	return m.apply(func() error { return m.backend.Enable(addr, bypassDomains) })
+	return m.apply(func() error { return m.backend.Enable(addr, bypassDomains) }, addr, "")
 }
 func (m *Manager) EnablePAC(url string) error {
-	return m.apply(func() error { return m.backend.EnablePAC(url) })
+	return m.apply(func() error { return m.backend.EnablePAC(url) }, "", url)
 }
-func (m *Manager) apply(enable func() error) error {
+func (m *Manager) apply(enable func() error, globalAddr, pacURL string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	// Live mode switch (e.g. Global <-> PAC) while already active: keep original snapshot file untouched!
 	if m.active {
-		return enable()
+		if err := enable(); err != nil {
+			return err
+		}
+		m.appliedGlobal = globalAddr
+		m.appliedPAC = pacURL
+		return nil
 	}
 
 	// If a valid durable backup snapshot already exists on disk (e.g. after an unexpected crash),
@@ -87,6 +105,8 @@ func (m *Manager) apply(enable func() error) error {
 			return errors.Join(err, restoreErr)
 		}
 		m.active = true
+		m.appliedGlobal = globalAddr
+		m.appliedPAC = pacURL
 		return nil
 	} else if !os.IsNotExist(err) {
 		return err
@@ -123,6 +143,8 @@ func (m *Manager) apply(enable func() error) error {
 		return errors.Join(err, restoreErr)
 	}
 	m.active = true
+	m.appliedGlobal = globalAddr
+	m.appliedPAC = pacURL
 	return nil
 }
 func (m *Manager) Restore() error {
@@ -131,17 +153,43 @@ func (m *Manager) Restore() error {
 	saved, err := os.ReadFile(m.path)
 	if os.IsNotExist(err) {
 		m.active = false
+		m.appliedGlobal = ""
+		m.appliedPAC = ""
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err = m.backend.Restore(saved); err != nil {
+	if aware, ok := m.backend.(ownershipAwareBackend); ok {
+		err = aware.RestorePreservingForeign(saved, m.appliedGlobal, m.appliedPAC)
+	} else {
+		err = m.backend.Restore(saved)
+	}
+	if err != nil {
 		return err
 	}
-	if err = os.Remove(m.path); err != nil {
+	if err = os.Remove(m.path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	m.active = false
+	m.appliedGlobal = ""
+	m.appliedPAC = ""
+	return nil
+}
+
+// Clear explicitly disables OS system proxy & deletes stale proxy/PAC entries (clean direct state),
+// removing any leftover backup snapshot so other proxy applications can take over cleanly.
+func (m *Manager) Clear() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.backend.Clear(); err != nil {
+		return err
+	}
+	if err := os.Remove(m.path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	m.active = false
+	m.appliedGlobal = ""
+	m.appliedPAC = ""
 	return nil
 }

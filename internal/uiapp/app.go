@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"mcore/internal/agent"
+	"mcore/internal/clientops"
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
@@ -28,15 +29,17 @@ import (
 	"mcore/internal/llm"
 	"mcore/internal/memory"
 	"mcore/internal/notes"
+	"mcore/internal/opsagent"
 	"mcore/internal/proxy"
 	"mcore/internal/studio"
 	"mcore/internal/updater"
 )
 
-// Nav section IDs (9 focused modules, no login gate).
+// Nav section IDs (10 focused modules, no login gate).
 const (
 	NavProxy    = "proxy"
 	NavChat     = "chat"
+	NavOpsDebug = "ops-debug"
 	NavMemory   = "memory"
 	NavTerminal = "terminal"
 	NavLanShare = "lanshare"
@@ -177,6 +180,8 @@ type App struct {
 	proxyRuleCount           *ui.Signal[int]
 	proxyBusy                *ui.Signal[bool]
 	proxyBusyFlag            atomic.Bool
+	proxyExitIP              *ui.Signal[string]
+	proxyProbingExitIP       *ui.Signal[bool]
 
 	// Multi-Terminal signals (multiple tabs with independent workspace dirs, direct/proxy & memory)
 	termMu           sync.Mutex
@@ -338,6 +343,15 @@ type App struct {
 	setTermFontSize   *ui.Signal[float32]
 	setMinimizeToTray *ui.Signal[bool]
 	setCloseToTray    *ui.Signal[bool]
+	setAutoStart      *ui.Signal[bool]
+	autoStartApplied  bool
+	setSyncGitProxy   *ui.Signal[bool]
+	gitProxyMu        sync.Mutex
+	gitProxyApplied   string
+	gitProxyClosing   bool
+	autoStartHook     func(bool) error
+	gitProxyHook      func(bool, string) error
+	exitIPProbeHook   func(context.Context, string) (clientops.ExitIPResult, error)
 	setToggleHotkey   *ui.Signal[string]
 	hotkeyActive      *ui.Signal[string]
 	hotkeyErr         *ui.Signal[string]
@@ -393,6 +407,41 @@ type App struct {
 	memWebSyncPort    *ui.Signal[string]
 	memWebSyncAddr    *ui.Signal[string]
 	memWebSyncToken   *ui.Signal[string]
+
+	// Remote Agent Debug & OpsDock MCP Workbench signals
+	opsMu             sync.Mutex
+	opsClient         *opsagent.Client
+	opsClosed         bool
+	opsCmdHistSeq     atomic.Int64
+	opsPanelURL       *ui.Signal[string]
+	opsMCPToken       *ui.Signal[string]
+	opsShowToken      *ui.Signal[bool]
+	opsUseProxy       *ui.Signal[bool]
+	opsCmdTimeoutSec  *ui.Signal[string]
+	opsTab            *ui.Signal[int]
+	opsConnecting     *ui.Signal[bool]
+	opsConnected      *ui.Signal[bool]
+	opsServerMeta     *ui.Signal[string]
+	opsErr            *ui.Signal[string]
+	opsServers        *ui.Signal[[]opsagent.RemoteServer]
+	opsServerFilter   *ui.Signal[string]
+	opsSelectedTarget *ui.Signal[string]
+	opsCmdInput       *ui.Signal[string]
+	opsCmdRunning     *ui.Signal[bool]
+	opsCmdOutput      *ui.Signal[string]
+	opsCmdMeta        *ui.Signal[string]
+	opsCmdHistory     *ui.Signal[[]opsCmdHistoryItem]
+	opsTools          *ui.Signal[[]opsagent.ToolDef]
+	opsToolCategory   *ui.Signal[string]
+	opsToolSearch     *ui.Signal[string]
+	opsSelectedTool   *ui.Signal[string]
+	opsToolArgs       *ui.Signal[string]
+	opsToolRunning    *ui.Signal[bool]
+	opsToolResult     *ui.Signal[string]
+	opsToolMeta       *ui.Signal[string]
+	opsSnippetClient  *ui.Signal[string]
+	opsSnippetReveal  *ui.Signal[bool]
+	opsSyncStatus     *ui.Signal[string]
 }
 
 // New initializes config, proxy manager, catalog, and reactive UI signals.
@@ -462,6 +511,8 @@ func New(homeDir string) (*App, error) {
 		proxyForceInput:          ui.NewSignal(proxy.FormatDomainRules(cfg.ProxyForceDomains)),
 		proxyRuleCount:           ui.NewSignal(len(proxy.NormalizeDomainList(cfg.ProxyDirectDomains)) + len(proxy.NormalizeDomainList(cfg.ProxyForceDomains))),
 		proxyBusy:                ui.NewSignal(false),
+		proxyExitIP:              ui.NewSignal(""),
+		proxyProbingExitIP:       ui.NewSignal(false),
 
 		termTabs:          ui.NewSignalFunc([]*TerminalTab(nil), nil),
 		activeTermID:      ui.NewSignal(""),
@@ -594,6 +645,9 @@ func New(homeDir string) (*App, error) {
 		setTermFontSize:   ui.NewSignal(cfg.TerminalFontSize),
 		setMinimizeToTray: ui.NewSignal(config.BoolOr(cfg.MinimizeToTray, true)),
 		setCloseToTray:    ui.NewSignal(config.BoolOr(cfg.CloseToTray, true)),
+		setAutoStart:      ui.NewSignal(cfg.AutoStart),
+		autoStartApplied:  cfg.AutoStart,
+		setSyncGitProxy:   ui.NewSignal(cfg.SyncGitProxy),
 		setToggleHotkey:   ui.NewSignal(config.StringOr(cfg.ToggleHotkey, "Alt+M")),
 		hotkeyActive:      ui.NewSignal(""),
 		hotkeyErr:         ui.NewSignal(""),
@@ -661,9 +715,40 @@ func New(homeDir string) (*App, error) {
 		memWebSyncPort:  ui.NewSignal(fmt.Sprintf("%d", cfg.MemoryWebSyncPort)),
 		memWebSyncAddr:  ui.NewSignal(""),
 		memWebSyncToken: ui.NewSignal(""),
+
+		opsPanelURL:       ui.NewSignal(cfg.OpsPanelURL),
+		opsMCPToken:       ui.NewSignal(cfg.OpsMCPToken),
+		opsShowToken:      ui.NewSignal(false),
+		opsUseProxy:       ui.NewSignal(config.BoolOr(cfg.OpsUseProxy, true)),
+		opsCmdTimeoutSec:  ui.NewSignal(fmt.Sprintf("%d", cfg.OpsCmdTimeoutSec)),
+		opsTab:            ui.NewSignal(0),
+		opsConnecting:     ui.NewSignal(false),
+		opsConnected:      ui.NewSignal(false),
+		opsServerMeta:     ui.NewSignal(""),
+		opsErr:            ui.NewSignal(""),
+		opsServers:        ui.NewSignalFunc([]opsagent.RemoteServer(nil), nil),
+		opsServerFilter:   ui.NewSignal(""),
+		opsSelectedTarget: ui.NewSignal(""),
+		opsCmdInput:       ui.NewSignal("uname -a && uptime"),
+		opsCmdRunning:     ui.NewSignal(false),
+		opsCmdOutput:      ui.NewSignal(""),
+		opsCmdMeta:        ui.NewSignal(""),
+		opsCmdHistory:     ui.NewSignalFunc([]opsCmdHistoryItem(nil), nil),
+		opsTools:          ui.NewSignalFunc([]opsagent.ToolDef(nil), nil),
+		opsToolCategory:   ui.NewSignal("all"),
+		opsToolSearch:     ui.NewSignal(""),
+		opsSelectedTool:   ui.NewSignal(""),
+		opsToolArgs:       ui.NewSignal("{}"),
+		opsToolRunning:    ui.NewSignal(false),
+		opsToolResult:     ui.NewSignal(""),
+		opsToolMeta:       ui.NewSignal(""),
+		opsSnippetClient:  ui.NewSignal("antigravity"),
+		opsSnippetReveal:  ui.NewSignal(false),
+		opsSyncStatus:     ui.NewSignal(""),
 	}
 
 	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
+		a.syncGitProxyForSnapshot(snap)
 		a.post(func() {
 			a.proxySnap.Set(snap)
 			a.RefreshTray()
@@ -775,6 +860,8 @@ func (a *App) Close() {
 		if a.proxyMgr != nil {
 			a.proxyMgr.Close()
 		}
+		a.closeGitProxy()
+		a.closeOpsClient()
 		a.closeAllTerminals()
 		a.UnregisterToggleHotkey()
 		a.UnregisterNotesHotkey()
@@ -1060,6 +1147,18 @@ func (a *App) View() {
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})
+	ui.Watch(a.setAutoStart.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.applyAutoStartChange(on)
+	})
+	ui.Watch(a.setSyncGitProxy.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.applySyncGitProxyChange(on)
+	})
 
 	// Clear LAN unread badge when entering LAN tab.
 	ui.Watch(a.activeNav.Get, func(nav, _ string) {
@@ -1068,7 +1167,7 @@ func (a *App) View() {
 		}
 	})
 
-	// Keyboard shortcuts to switch the 9 workspaces (following user's nav order).
+	// Keyboard shortcuts to switch workspaces (following user's nav order).
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activateNavAt(0) })
 	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activateNavAt(1) })
 	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activateNavAt(2) })
@@ -1113,6 +1212,8 @@ func (a *App) mainAreaView() {
 					switch nav {
 					case NavChat:
 						a.chatView()
+					case NavOpsDebug:
+						a.opsDebugView()
 					case NavMemory:
 						a.memoryView()
 					case NavLanShare:

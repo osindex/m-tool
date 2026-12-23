@@ -95,7 +95,7 @@ type Config struct {
 	// Manual DevTools executable path bindings (e.g. {"python": "D:\\ProgramData\\miniconda3\\python.exe"}).
 	DevToolPaths map[string]string `json:"dev_tool_paths,omitempty"`
 
-	// Workspace, Navigation Order, Tray & Theme customization.
+	// Workspace, Navigation Order, Tray, Client Lifecycle & Theme customization.
 	WorkspaceDir   string   `json:"workspace_dir"`
 	NavOrder       []string `json:"nav_order,omitempty"`
 	Theme          string   `json:"theme"` // system | light | dark
@@ -105,10 +105,18 @@ type Config struct {
 	CustomSurface  string   `json:"custom_surface,omitempty"`
 	ThemeRadius    float32  `json:"theme_radius,omitempty"`
 	ThemeDensity   string   `json:"theme_density,omitempty"` // compact | normal | roomy
+	AutoStart      bool     `json:"auto_start,omitempty"`
+	SyncGitProxy   bool     `json:"sync_git_proxy,omitempty"`
 	MinimizeToTray *bool    `json:"minimize_to_tray,omitempty"`
 	CloseToTray    *bool    `json:"close_to_tray,omitempty"`
 	ToggleHotkey   *string  `json:"toggle_hotkey,omitempty"`
 	NotesHotkey    *string  `json:"notes_hotkey,omitempty"`
+
+	// Remote Agent Debugging & OpsDock MCP Workbench settings.
+	OpsPanelURL      string `json:"ops_panel_url,omitempty"`
+	OpsMCPToken      string `json:"ops_mcp_token,omitempty"`
+	OpsUseProxy      *bool  `json:"ops_use_proxy,omitempty"`
+	OpsCmdTimeoutSec int    `json:"ops_cmd_timeout_sec,omitempty"`
 }
 
 // StringPtr returns a pointer to s.
@@ -219,6 +227,8 @@ func DefaultConfig() Config {
 		CloseToTray:            BoolPtr(true),
 		ToggleHotkey:           StringPtr("Alt+M"),
 		NotesHotkey:            StringPtr("Alt+N"),
+		OpsUseProxy:            BoolPtr(true),
+		OpsCmdTimeoutSec:       30,
 	}
 }
 
@@ -305,6 +315,14 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.CLIAutoApprove == nil {
 		cfg.CLIAutoApprove = BoolPtr(true)
+	}
+	if cfg.OpsUseProxy == nil {
+		cfg.OpsUseProxy = BoolPtr(true)
+	}
+	if cfg.OpsCmdTimeoutSec <= 0 {
+		cfg.OpsCmdTimeoutSec = def.OpsCmdTimeoutSec
+	} else if cfg.OpsCmdTimeoutSec > 300 {
+		cfg.OpsCmdTimeoutSec = 300
 	}
 	if cfg.TerminalFontSize <= 0 {
 		cfg.TerminalFontSize = def.TerminalFontSize

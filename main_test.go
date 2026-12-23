@@ -21,6 +21,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"mcore/internal/clientops"
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
@@ -1760,5 +1761,337 @@ func TestProxySelectAndRemoveNodesAndSources(t *testing.T) {
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Errorf("static effects in Proxy Select & Remove: %v", se)
+	}
+}
+
+func TestOpsAgentDebugViewAndClientSettings(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	fakeUserHome := t.TempDir()
+
+	const wantToken = "odmcp_test_secret_1234567890"
+	var probeLatencyCalled bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+wantToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess-ops-test")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"serverInfo":      map[string]any{"name": "opsdock-mcp", "version": "1.2.0"},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "list_servers",
+							"description": "列出所有纳管远端 Agent 服务器",
+							"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+						},
+						{
+							"name":        "exec_command",
+							"description": "在远端 Agent 执行 Shell 诊断命令",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"target":  map[string]any{"type": "integer"},
+									"command": map[string]any{"type": "string"},
+								},
+								"required": []string{"target", "command"},
+							},
+						},
+						{
+							"name":        "probe_latency",
+							"description": "探测远端实例延迟",
+							"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+						},
+						{
+							"name":        "get_host_overview",
+							"description": "查看目标主机 CPU/内存/负载概览",
+							"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			name, _ := req.Params["name"].(string)
+			args, _ := req.Params["arguments"].(map[string]any)
+			var text string
+			switch name {
+			case "list_servers":
+				text = `[{"id":1,"name":"prod-sg-01","agent_id":"ag-sg01","public_ip":"203.0.113.10","os_name":"Ubuntu 24.04","arch":"amd64","group_name":"prod","online":true,"latency_ms":18,"agent_version":"0.9.3"},{"id":2,"name":"dev-jp-02","agent_id":"ag-jp02","public_ip":"203.0.113.20","os_name":"Debian 12","arch":"arm64","group_name":"dev","online":false,"latency_ms":0,"agent_version":"0.9.3"}]`
+			case "exec_command":
+				cmdStr, _ := args["command"].(string)
+				b, _ := json.Marshal(map[string]any{
+					"ok":        true,
+					"exit_code": 0,
+					"stdout":    "Linux prod-sg-01 6.8.0-generic (" + cmdStr + ")\n",
+					"stderr":    "",
+				})
+				text = string(b)
+			case "probe_latency":
+				probeLatencyCalled = true
+				text = `{"ok":true,"probed":2}`
+			case "get_host_overview":
+				text = `{"cpu_pct":12.5,"mem_pct":41.2,"load":"0.18 0.22 0.19"}`
+			default:
+				text = `{"ok":true}`
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"isError": false,
+					"content": []map[string]any{{"type": "text", "text": text}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	// Seed existing mcore-cli-mesh in fake ~/.claude.json to verify sync preserves it.
+	if err := os.WriteFile(filepath.Join(fakeUserHome, ".claude.json"), []byte(`{"mcpServers":{"mcore-cli-mesh":{"command":"MCore.exe","args":["--mcp-cli-mesh"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.OpsPanelURL = srv.URL
+	cfg.OpsMCPToken = wantToken
+	cfg.OpsUseProxy = config.BoolPtr(false)
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+	app.SetCLIUserHome(fakeUserHome)
+
+	var autoStartCalls []bool
+	var openedPath string
+	app.SetOpenPathHook(func(p string) error {
+		openedPath = p
+		return nil
+	})
+	app.SetClientOpsHooks(
+		func(on bool) error {
+			autoStartCalls = append(autoStartCalls, on)
+			return nil
+		},
+		func(enabled bool, addr string) error { return nil },
+		func(ctx context.Context, proxyHTTP string) (clientops.ExitIPResult, error) {
+			return clientops.ExitIPResult{
+				IP:       "203.0.113.7",
+				Location: "JP · Tokyo",
+				ViaProxy: proxyHTTP != "",
+				Millis:   42,
+			}, nil
+		},
+	)
+
+	tt := ui.NewTester(app.View, 1280, 2600)
+
+	// 1. Proxy Workbench: Exit IP probe button works cleanly.
+	if err := tt.Click("检测出口 IP"); err != nil {
+		t.Fatalf("click 检测出口 IP: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("直连出口: 203.0.113.7") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("直连出口: 203.0.113.7") {
+		t.Fatalf("expected mocked exit IP readout, texts=%q", tt.Texts())
+	}
+
+	// 2. Settings: Auto-start, Git Global Proxy sync & Open config.json controls exist & work.
+	if err := tt.Click("大模型与主题设置"); err != nil {
+		t.Fatalf("click settings: %v", err)
+	}
+	if !tt.HasText("开机自启动（参考 OpsDock 客户端）") || !tt.HasText("代理运行时自动同步 Git 全局代理") {
+		t.Fatalf("expected OpsDock-inspired client settings toggles, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("打开配置文件"); err != nil {
+		t.Fatalf("click 打开配置文件: %v", err)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(openedPath), "/config.json") {
+		t.Fatalf("expected config.json opened via hook, got %q", openedPath)
+	}
+	app.SetAutoStartEnabled(true)
+	app.SetSyncGitProxyEnabled(true)
+	tt.Frame()
+	if len(autoStartCalls) != 1 || !autoStartCalls[0] {
+		t.Fatalf("expected autoStartHook called with true, got %v", autoStartCalls)
+	}
+	reloadedOpsCfg, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if !reloadedOpsCfg.AutoStart || !reloadedOpsCfg.SyncGitProxy {
+		t.Fatalf("expected AutoStart and SyncGitProxy persisted, got %+v", reloadedOpsCfg)
+	}
+
+	// 3. Agent Debug Workbench: Connect, inspect remote servers, probe latency, exec command.
+	if err := tt.Click("Agent 调试"); err != nil {
+		t.Fatalf("click Agent 调试: %v", err)
+	}
+	if !tt.HasText("远端 Agent 调试台（OpsDock / MCP）") {
+		t.Fatalf("expected Agent Debug topbar, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("保存并连接"); err != nil {
+		t.Fatalf("click 保存并连接: %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("● 已连接 (2 台)") && tt.HasText("prod-sg-01") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("● 已连接 (2 台)") || !tt.HasText("prod-sg-01") {
+		t.Fatalf("expected connected remote servers list, texts=%q", tt.Texts())
+	}
+
+	if err := tt.Click("延迟探测"); err != nil {
+		t.Fatalf("click 延迟探测: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !probeLatencyCalled {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !probeLatencyCalled {
+		t.Fatalf("expected probe_latency MCP tool to be called")
+	}
+
+	if err := tt.Click("执行命令"); err != nil {
+		t.Fatalf("click 执行命令: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("Linux prod-sg-01 6.8.0-generic") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("Linux prod-sg-01 6.8.0-generic") {
+		t.Fatalf("expected exec_command stdout in output panel, texts=%q", tt.Texts())
+	}
+
+	// 4. Generic MCP Tool Interactive Debugger tab.
+	if err := tt.Click("MCP 工具交互调试器"); err != nil {
+		t.Fatalf("click MCP 工具交互调试器: %v", err)
+	}
+	if err := tt.Click("get_host_overview"); err != nil {
+		t.Fatalf("click get_host_overview tool: %v", err)
+	}
+	if err := tt.Click("执行工具"); err != nil {
+		t.Fatalf("click 执行工具: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText(`"cpu_pct":12.5`) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText(`"cpu_pct":12.5`) {
+		t.Fatalf("expected get_host_overview result, texts=%q", tt.Texts())
+	}
+
+	// 5. Client MCP Snippet & One-Click CLI Sync tab.
+	if err := tt.Click("客户端接入模板与 CLI 同步"); err != nil {
+		t.Fatalf("click 客户端接入模板与 CLI 同步: %v", err)
+	}
+	if tt.HasText(wantToken) {
+		t.Fatalf("expected MCP token masked by default in client snippet")
+	}
+	if err := tt.Click("显示明文 Token"); err != nil {
+		t.Fatalf("click 显示明文 Token: %v", err)
+	}
+	if !tt.HasText(wantToken) {
+		t.Fatalf("expected raw MCP token revealed after clicking 显示明文 Token")
+	}
+	if err := tt.Click("一键同步到本机 AI CLI"); err != nil {
+		t.Fatalf("click 一键同步到本机 AI CLI: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("已写入本机 CLI MCP 配置") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	rawClaude, err := os.ReadFile(filepath.Join(fakeUserHome, ".claude.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawClaude), "mcore-cli-mesh") || !strings.Contains(string(rawClaude), "opsdock") {
+		t.Fatalf("expected both mcore-cli-mesh and opsdock in .claude.json, got %s", string(rawClaude))
+	}
+
+	if err := tt.Click("移除 CLI 同步"); err != nil {
+		t.Fatalf("click 移除 CLI 同步: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("已从以下 CLI 移除 opsdock MCP") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	rawClaudeAfter, err := os.ReadFile(filepath.Join(fakeUserHome, ".claude.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawClaudeAfter), "mcore-cli-mesh") || strings.Contains(string(rawClaudeAfter), "opsdock") {
+		t.Fatalf("expected opsdock removed while preserving mcore-cli-mesh, got %s", string(rawClaudeAfter))
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in Ops Agent Debug & Client Settings: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in Ops Agent Debug & Client Settings: %v", se)
 	}
 }
