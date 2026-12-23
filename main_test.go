@@ -1921,7 +1921,8 @@ func TestOpsAgentDebugViewAndClientSettings(t *testing.T) {
 		},
 	)
 
-	tt := ui.NewTester(app.View, 1280, 2600)
+	// Use ample vertical height so all Settings cards stay in-viewport across Windows/macOS font metrics.
+	tt := ui.NewTester(app.View, 1280, 4800)
 
 	// 1. Proxy Workbench: Exit IP probe button works cleanly.
 	if err := tt.Click("检测出口 IP"); err != nil {
