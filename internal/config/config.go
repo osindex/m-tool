@@ -63,12 +63,15 @@ type Config struct {
 	AutoStartOnDrop        bool            `json:"auto_start_on_drop"`
 	TerminalUseProxy       bool            `json:"terminal_use_proxy"`
 	TerminalInjectLLM      bool            `json:"terminal_inject_llm,omitempty"`
+	TermSkipCLIEnv         []string        `json:"term_skip_cli_env,omitempty"`
 	TerminalFont           string          `json:"terminal_font,omitempty"`
 	TerminalFontSize       float32         `json:"terminal_font_size,omitempty"`
 	SavedTerminals         []SavedTerminal `json:"saved_terminals,omitempty"`
 	CLIAutoApprove         *bool           `json:"cli_auto_approve,omitempty"`
 	ProxyDirs              []string        `json:"proxy_dirs,omitempty"`
 	ImportedFiles          []string        `json:"imported_files,omitempty"`
+	HiddenProxyNodeIDs     []string        `json:"hidden_proxy_node_ids,omitempty"`
+	HiddenProxySources     []string        `json:"hidden_proxy_sources,omitempty"`
 	LastNodeID             string          `json:"last_node_id,omitempty"`
 	LastConnected          bool            `json:"last_connected,omitempty"`
 	AutoReconnect          *bool           `json:"auto_reconnect,omitempty"`

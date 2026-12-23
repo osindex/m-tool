@@ -10,6 +10,7 @@ import (
 
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
+	"mcore/internal/config"
 )
 
 // SetCLIUserHome overrides the home directory used for CLI detection/configuration (for tests).
@@ -85,16 +86,50 @@ func (a *App) buildCLISyncConfig() clitools.SyncConfig {
 	return sc
 }
 
+func (a *App) setCLIToolEnvSkipped(id clitools.ToolID, skip bool) {
+	target := strings.ToLower(strings.TrimSpace(string(id)))
+	if target == "" {
+		return
+	}
+	a.cfgMu.Lock()
+	var next []string
+	found := false
+	for _, item := range a.cfg.TermSkipCLIEnv {
+		clean := strings.ToLower(strings.TrimSpace(item))
+		if clean == "" {
+			continue
+		}
+		if clean == target {
+			found = true
+			if !skip {
+				continue
+			}
+		}
+		next = append(next, clean)
+	}
+	if skip && !found {
+		next = append(next, target)
+	}
+	a.cfg.TermSkipCLIEnv = next
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+	a.post(func() {
+		a.termSkipCLIEnv.Set(append([]string(nil), next...))
+	})
+}
+
 // ConfigureCLITool writes the current LLM & proxy config into the tool's native config file
 // (preserving existing native OAuth unless InjectCLIRelayConfig is explicitly called).
 func (a *App) ConfigureCLITool(id clitools.ToolID) {
 	sc := a.buildCLISyncConfig()
-	path, err := clitools.Configure(id, a.cliUserHome, sc)
+	home, _ := a.getMeshState()
+	path, err := clitools.Configure(id, home, sc)
 	if err != nil {
 		a.toast(fmt.Sprintf("配置 %s 失败: %v", id, err))
 		a.appendCLILog(fmt.Sprintf("配置 %s 失败: %v", id, err))
 		return
 	}
+	a.setCLIToolEnvSkipped(id, false)
 	a.appendCLILog(fmt.Sprintf("已写入 %s 配置: %s", id, path))
 	a.toast(fmt.Sprintf("已一键配置 %s", id))
 	a.refreshCLITools()
@@ -116,21 +151,109 @@ func (a *App) InjectCLIRelayConfig(id clitools.ToolID) {
 		a.appendCLILog(fmt.Sprintf("注入 %s 中转配置失败: %v", id, err))
 		return
 	}
-	a.appendCLILog(fmt.Sprintf("已为 %s 注入自定义中转配置: %s（随时可点「还原 OAuth」切回原生登录）", id, path))
-	a.toast(fmt.Sprintf("已注入 %s 中转配置（可随时点击「还原 OAuth」恢复）", id))
+	a.setCLIToolEnvSkipped(id, false)
+	a.appendCLILog(fmt.Sprintf("已为 %s 注入自定义中转配置: %s（随时可点「清理配置」或「还原 OAuth」切回原生环境）", id, path))
+	a.toast(fmt.Sprintf("已注入 %s 中转配置（可随时点击「清理配置」恢复原生环境）", id))
 	a.refreshCLITools()
 }
 
 // RestoreCLIOAuthConfig removes MCore relay/API overrides from codex or claude so native OAuth login works cleanly.
 func (a *App) RestoreCLIOAuthConfig(id clitools.ToolID) {
-	path, summary, err := clitools.RestoreOAuthConfig(id, a.cliUserHome)
+	home, _ := a.getMeshState()
+	path, summary, err := clitools.RestoreOAuthConfig(id, home)
 	if err != nil {
 		a.toast(fmt.Sprintf("还原 %s OAuth 配置失败: %v", id, err))
 		a.appendCLILog(fmt.Sprintf("还原 %s OAuth 配置失败: %v", id, err))
 		return
 	}
+	if id == clitools.ToolCodex || id == clitools.ToolClaude {
+		a.setCLIToolEnvSkipped(id, true)
+	}
 	a.appendCLILog(fmt.Sprintf("✓ %s（%s）", summary, path))
 	a.toast(summary)
+	a.refreshCLITools()
+}
+
+// CleanCLIToolConfig surgically backs up and removes MCore-managed gateway/model configuration for id,
+// preserving unrelated user settings (projects, mcp_servers, OAuth, hooks, plugins) and isolating
+// built-in terminal env injection for Codex/Claude so native official CLIs run without conflicts.
+func (a *App) CleanCLIToolConfig(id clitools.ToolID) {
+	home, _ := a.getMeshState()
+	res, err := clitools.CleanConfig(id, home)
+	if err != nil {
+		a.toast(fmt.Sprintf("清理 %s 配置失败: %v", id, err))
+		a.appendCLILog(fmt.Sprintf("清理 %s 配置失败: %v", id, err))
+		return
+	}
+	envDisabled := false
+	if id == clitools.ToolCodex || id == clitools.ToolClaude {
+		a.setCLIToolEnvSkipped(id, true)
+		envDisabled = true
+	}
+	for _, bak := range res.Backups {
+		a.appendCLILog(fmt.Sprintf("已备份 %s 原配置: %s", id, bak))
+	}
+	for _, item := range res.Cleaned {
+		a.appendCLILog(fmt.Sprintf("已清理 %s: %s", id, item))
+	}
+	if envDisabled {
+		if id == clitools.ToolCodex {
+			a.appendCLILog("已关闭内置终端自动注入 OPENAI_API_KEY / OPENAI_BASE_URL（新开终端生效，可使用官方自带 Codex）")
+		} else {
+			a.appendCLILog("已关闭内置终端自动注入 ANTHROPIC_* 环境变量（新开终端生效，可使用官方自带 Claude）")
+		}
+	}
+	if len(res.EnvWarnings) > 0 {
+		a.appendCLILog(fmt.Sprintf("注意：检测到系统/Shell 环境变量仍设置了 %s，如需完全使用官方自带工具请一并取消", strings.Join(res.EnvWarnings, ", ")))
+	}
+	switch {
+	case res.Changed && envDisabled:
+		a.toast(fmt.Sprintf("已清理 %s 的 MCore 配置并切换为原生环境（重启已开终端标签生效）", id))
+	case res.Changed:
+		a.toast(fmt.Sprintf("已清理 %s 的 MCore 配置", id))
+	case envDisabled:
+		a.toast(fmt.Sprintf("未发现 %s 配置文件残留，已切换为内置终端原生环境", id))
+	default:
+		a.toast(fmt.Sprintf("未发现 %s 的 MCore 配置残留", id))
+	}
+	a.refreshCLITools()
+}
+
+// SyncCLIToolsLatestModels updates already-configured CLI tools to the latest available models.
+func (a *App) SyncCLIToolsLatestModels() {
+	a.cfgMu.Lock()
+	models := append([]string(nil), a.cfg.CachedModels...)
+	baseURL := a.cfg.BaseURL
+	apiKey := a.cfg.APIKey
+	chatModel := a.cfg.Model
+	useProxy := a.cfg.LLMUseProxy
+	a.cfgMu.Unlock()
+
+	if len(models) == 0 && strings.TrimSpace(chatModel) == "" {
+		a.toast("当前暂无已同步的模型列表，请先点击顶部「拉取模型列表」")
+		return
+	}
+	proxyHTTP := ""
+	if useProxy && a.proxyMgr != nil {
+		if snap := a.proxyMgr.Snapshot(); snap.Running && snap.HTTPAddr != "" {
+			proxyHTTP = "http://" + snap.HTTPAddr
+		}
+	}
+	home, _ := a.getMeshState()
+	res, err := clitools.SyncInstalledCLIModels(home, baseURL, apiKey, proxyHTTP, chatModel, models)
+	if err != nil {
+		a.appendCLILog("同步最新模型失败: " + err.Error())
+		a.toast("同步最新模型失败: " + err.Error())
+		return
+	}
+	if len(res.UpdatedClients) == 0 {
+		a.toast("未检测到已配置 MCore 网关的 CLI 工具，无需更新")
+		return
+	}
+	for _, u := range res.UpdatedClients {
+		a.appendCLILog("已同步最新模型: " + u)
+	}
+	a.toast(fmt.Sprintf("已更新 %d 个 CLI 工具到最新模型", len(res.UpdatedClients)))
 	a.refreshCLITools()
 }
 
@@ -167,6 +290,9 @@ func (a *App) InstallAndConfigureCLITool(id clitools.ToolID) {
 		}
 
 		cfgPath, cerr := clitools.Configure(id, userHome, sc)
+		if cerr == nil {
+			a.setCLIToolEnvSkipped(id, false)
+		}
 		statuses := clitools.DetectAll(userHome)
 		a.post(func() {
 			a.cliInstalling.Set("")
@@ -224,6 +350,7 @@ func (a *App) InstallAllMissingCLITools() {
 				continue
 			}
 			if cfgPath, cerr := clitools.Configure(id, userHome, sc); cerr == nil {
+				a.setCLIToolEnvSkipped(id, false)
 				a.post(func() { a.appendCLILog(fmt.Sprintf("已写入 %s 配置: %s", id, cfgPath)) })
 			}
 		}

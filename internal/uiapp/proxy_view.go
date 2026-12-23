@@ -34,10 +34,34 @@ func (a *App) reloadProxyCatalog() {
 	ws := a.cfg.WorkspaceDir
 	extraDirs := append([]string(nil), a.cfg.ProxyDirs...)
 	imported := append([]string(nil), a.cfg.ImportedFiles...)
+	hiddenSrcs := append([]string(nil), a.cfg.HiddenProxySources...)
+	hiddenIDs := append([]string(nil), a.cfg.HiddenProxyNodeIDs...)
 	a.cfgMu.Unlock()
 
-	cat := proxy.LoadCatalog(a.HomeDir, ws, extraDirs, imported)
+	rawCat := proxy.LoadCatalog(a.HomeDir, ws, extraDirs, imported)
+	cat := proxy.FilterCatalog(rawCat, hiddenSrcs, hiddenIDs)
 	a.proxyCatalog.Set(cat)
+	a.proxyHiddenCount.Set(len(hiddenSrcs) + len(hiddenIDs))
+
+	// Prune checked IDs that no longer exist in the catalog.
+	validIDs := make(map[string]bool, len(cat.Entries))
+	for _, e := range cat.Entries {
+		validIDs[e.ID] = true
+	}
+	if curChecked := a.proxyCheckedIDs.Peek(); len(curChecked) > 0 {
+		pruned := make(map[string]bool, len(curChecked))
+		changed := false
+		for id := range curChecked {
+			if validIDs[id] {
+				pruned[id] = true
+			} else {
+				changed = true
+			}
+		}
+		if changed {
+			a.proxyCheckedIDs.Set(pruned)
+		}
+	}
 
 	// Keep current source filter valid.
 	if sf := a.proxySourceFilter.Peek(); sf != "" {
@@ -70,6 +94,303 @@ func (a *App) reloadProxyCatalog() {
 		}
 	}
 	a.syncFailoverStateLocked()
+}
+
+func sameFilePath(a, b string) bool {
+	na := strings.TrimSpace(a)
+	nb := strings.TrimSpace(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if abs, err := filepath.Abs(na); err == nil {
+		na = abs
+	}
+	if abs, err := filepath.Abs(nb); err == nil {
+		nb = abs
+	}
+	return strings.EqualFold(filepath.Clean(na), filepath.Clean(nb))
+}
+
+// ToggleProxyChecked toggles multi-selection checkbox state for a proxy node ID.
+func (a *App) ToggleProxyChecked(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	a.proxyCheckedIDs.Update(func(cur map[string]bool) map[string]bool {
+		next := make(map[string]bool, len(cur)+1)
+		for k, v := range cur {
+			if v {
+				next[k] = true
+			}
+		}
+		if next[id] {
+			delete(next, id)
+		} else {
+			next[id] = true
+		}
+		return next
+	})
+}
+
+// ToggleAllVisibleProxiesChecked selects all visible entries if any are unchecked, or clears them all.
+func (a *App) ToggleAllVisibleProxiesChecked(visible []proxy.Entry) {
+	if len(visible) == 0 {
+		return
+	}
+	cur := a.proxyCheckedIDs.Peek()
+	allSelected := true
+	for _, e := range visible {
+		if !cur[e.ID] {
+			allSelected = false
+			break
+		}
+	}
+	next := make(map[string]bool, len(cur)+len(visible))
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	if allSelected {
+		for _, e := range visible {
+			delete(next, e.ID)
+		}
+	} else {
+		for _, e := range visible {
+			next[e.ID] = true
+		}
+	}
+	a.proxyCheckedIDs.Set(next)
+}
+
+// RemoveSelectedProxies removes all checked proxy nodes, or falls back to the currently highlighted node.
+func (a *App) RemoveSelectedProxies() int {
+	checked := a.proxyCheckedIDs.Peek()
+	if len(checked) > 0 {
+		ids := make([]string, 0, len(checked))
+		for id, ok := range checked {
+			if ok {
+				ids = append(ids, id)
+			}
+		}
+		return a.RemoveProxyNodes(ids)
+	}
+	if sel := strings.TrimSpace(a.selectedNodeID.Peek()); sel != "" {
+		return a.RemoveProxyNodes([]string{sel})
+	}
+	a.toast("请先勾选或点击选择要移除的代理节点")
+	return 0
+}
+
+// RemoveProxyNodes removes the specified proxy node IDs from MCore's catalog.
+// Stored copies inside <homeDir>/proxies are deleted once all their nodes are removed;
+// external files in watched/workspace folders are never deleted from disk and are cleanly hidden in config.json.
+func (a *App) RemoveProxyNodes(ids []string) int {
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if clean := strings.TrimSpace(id); clean != "" {
+			want[clean] = true
+		}
+	}
+	if len(want) == 0 {
+		a.toast("请先选择要移除的代理节点")
+		return 0
+	}
+
+	cat := a.proxyCatalog.Peek()
+	var matched []proxy.Entry
+	perSourceTotal := map[string]int{}
+	perSourceRemoved := map[string]int{}
+	sourceOriginalPath := map[string]string{}
+	for _, e := range cat.Entries {
+		srcKey := strings.ToLower(filepath.Clean(e.SourcePath))
+		perSourceTotal[srcKey]++
+		sourceOriginalPath[srcKey] = e.SourcePath
+		if want[e.ID] {
+			matched = append(matched, e)
+			perSourceRemoved[srcKey]++
+		}
+	}
+	if len(matched) == 0 {
+		a.toast("未找到要移除的代理节点")
+		return 0
+	}
+
+	// Disconnect cleanly if the active running/connecting proxy is among the removed nodes.
+	// If a connect/switch operation is currently in-flight for the target node, refuse removal cleanly
+	// instead of silently letting the in-flight connect re-populate LastNodeID / RecentNodes.
+	snap := a.proxySnap.Peek()
+	if (snap.Running || snap.Connecting) && snap.ActiveEntry != nil && want[snap.ActiveEntry.ID] {
+		if snap.Connecting || a.proxyBusyFlag.Load() {
+			a.toast("该节点正在连接或切换中，请稍候完成后再移除")
+			return 0
+		}
+		a.stopProxy()
+	}
+	if want[a.proxyBackupNodeID.Peek()] {
+		a.ClearBackupProxyNode()
+	}
+
+	// Determine which sources became completely empty after this removal.
+	removedStoredSources := map[string]bool{}
+	removedExternalSources := map[string]string{}
+	for srcKey, remCnt := range perSourceRemoved {
+		if remCnt >= perSourceTotal[srcKey] {
+			origPath := sourceOriginalPath[srcKey]
+			if deleted, _ := proxy.RemoveStoredProxyFile(a.HomeDir, origPath); deleted {
+				removedStoredSources[srcKey] = true
+			} else {
+				removedExternalSources[srcKey] = origPath
+			}
+		}
+	}
+
+	a.cfgMu.Lock()
+	// Filter ImportedFiles for any fully removed source.
+	if len(removedStoredSources) > 0 || len(removedExternalSources) > 0 {
+		var nextImported []string
+		for _, f := range a.cfg.ImportedFiles {
+			skip := false
+			for srcKey := range removedStoredSources {
+				if sameFilePath(f, sourceOriginalPath[srcKey]) {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				for _, origPath := range removedExternalSources {
+					if sameFilePath(f, origPath) {
+						skip = true
+						break
+					}
+				}
+			}
+			if !skip {
+				nextImported = append(nextImported, f)
+			}
+		}
+		a.cfg.ImportedFiles = nextImported
+	}
+
+	// Record hidden external sources ONLY if they reside in an auto-scanned directory (default dirs or ProxyDirs);
+	// standalone in-place imported files outside watched dirs are already gone once removed from ImportedFiles.
+	watchedDirs := proxy.DiscoverDefaultDirs(a.HomeDir, a.cfg.WorkspaceDir)
+	watchedDirs = append(watchedDirs, a.cfg.ProxyDirs...)
+	isUnderWatchedDir := func(p string) bool {
+		parent := filepath.Dir(p)
+		for _, d := range watchedDirs {
+			if sameFilePath(parent, d) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, origPath := range removedExternalSources {
+		if !isUnderWatchedDir(origPath) {
+			continue
+		}
+		already := false
+		for _, hs := range a.cfg.HiddenProxySources {
+			if sameFilePath(hs, origPath) {
+				already = true
+				break
+			}
+		}
+		if !already {
+			a.cfg.HiddenProxySources = append(a.cfg.HiddenProxySources, filepath.Clean(origPath))
+		}
+	}
+
+	// Record hidden node IDs only for partially remaining files (drop IDs whose stored copy was deleted).
+	for _, e := range matched {
+		srcKey := strings.ToLower(filepath.Clean(e.SourcePath))
+		if removedStoredSources[srcKey] {
+			continue
+		}
+		if _, wholeExt := removedExternalSources[srcKey]; wholeExt {
+			continue
+		}
+		if !slices.Contains(a.cfg.HiddenProxyNodeIDs, e.ID) {
+			a.cfg.HiddenProxyNodeIDs = append(a.cfg.HiddenProxyNodeIDs, e.ID)
+		}
+	}
+	if len(removedStoredSources) > 0 {
+		var keptIDs []string
+		for _, hid := range a.cfg.HiddenProxyNodeIDs {
+			srcPart, _, _ := strings.Cut(hid, "::")
+			if removedStoredSources[strings.ToLower(filepath.Clean(srcPart))] {
+				continue
+			}
+			keptIDs = append(keptIDs, hid)
+		}
+		a.cfg.HiddenProxyNodeIDs = keptIDs
+	}
+
+	// Clean recent nodes & LastNodeID referencing removed nodes.
+	var nextRecent []config.RecentNode
+	for _, r := range a.cfg.RecentNodes {
+		if !want[r.ID] {
+			nextRecent = append(nextRecent, r)
+		}
+	}
+	a.cfg.RecentNodes = nextRecent
+	if want[a.cfg.LastNodeID] {
+		a.cfg.LastNodeID = ""
+		a.cfg.LastConnected = false
+	}
+	_ = config.Save(a.HomeDir, a.cfg)
+	recentCopy := append([]config.RecentNode(nil), nextRecent...)
+	a.cfgMu.Unlock()
+
+	a.proxyRecentNodes.Set(recentCopy)
+	a.proxyCheckedIDs.Update(func(cur map[string]bool) map[string]bool {
+		next := make(map[string]bool, len(cur))
+		for k, v := range cur {
+			if v && !want[k] {
+				next[k] = true
+			}
+		}
+		return next
+	})
+	a.reloadProxyCatalog()
+	a.RefreshTray()
+	a.toast(fmt.Sprintf("已移除 %d 个代理节点", len(matched)))
+	return len(matched)
+}
+
+// RemoveProxySource removes an entire proxy source file/group from MCore.
+func (a *App) RemoveProxySource(sourcePath string) int {
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" {
+		return 0
+	}
+	var ids []string
+	for _, e := range a.proxyCatalog.Peek().Entries {
+		if sameFilePath(e.SourcePath, sourcePath) {
+			ids = append(ids, e.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return 0
+	}
+	n := a.RemoveProxyNodes(ids)
+	if n > 0 {
+		base := strings.TrimSuffix(filepath.Base(sourcePath), filepath.Ext(sourcePath))
+		a.toast(fmt.Sprintf("已移除代理分组「%s」（共 %d 个节点）", base, n))
+	}
+	return n
+}
+
+// RestoreHiddenProxies restores all previously hidden proxy nodes and auto-discovered sources.
+func (a *App) RestoreHiddenProxies() {
+	a.cfgMu.Lock()
+	a.cfg.HiddenProxyNodeIDs = nil
+	a.cfg.HiddenProxySources = nil
+	_ = config.Save(a.HomeDir, a.cfg)
+	a.cfgMu.Unlock()
+	a.reloadProxyCatalog()
+	a.toast("已恢复全部已隐藏的代理节点与来源")
 }
 
 func (a *App) selectedEntry() (proxy.Entry, bool) {
@@ -1133,28 +1454,105 @@ func (a *App) proxyView() {
 						for _, item := range a.proxyCatalog.Peek().Sources {
 							src := item
 							label := fmt.Sprintf("%s (%d)", src.Name, src.Count)
-							ui.Button(label).
-								Tooltip(src.Path).
-								Style(
-									stPillBtn,
-									s.When(func() bool { return a.proxySourceFilter.Get() == src.Path },
-										s.Background(s.Palette.Selection),
-										s.BorderColor(s.Palette.Accent),
-									),
-								).
-								OnClick(func() { a.proxySourceFilter.Set(src.Path) })
+							ui.Row().Style(
+								s.Align(s.Center),
+								s.Gap(2),
+								s.Padding(2, 5, 2, 8),
+								s.Radius(14),
+								s.BorderWidth(1),
+								s.Dynamic(func() s.Attr {
+									if a.proxySourceFilter.Get() == src.Path {
+										return s.Of(s.Background(s.Palette.Selection), s.BorderColor(s.Palette.Accent))
+									}
+									return s.Of(s.Background(s.Palette.Surface), s.BorderColor(s.Palette.Border))
+								}),
+							).Children(func() {
+								ui.Button(label).
+									Tooltip(src.Path).
+									Style(
+										s.Padding(1, 3),
+										s.Background(s.Transparent),
+										s.BorderWidth(0),
+										s.FontSize(12),
+										s.TextColor(s.Palette.Text),
+									).
+									OnClick(func() { a.proxySourceFilter.Set(src.Path) })
+								ui.Button("×").
+									Label("移除分组 "+src.Name).
+									Tooltip("移除整个代理分组「"+src.Name+"」（仅删除导入副本或隐藏外部文件，不会删除工作区原文件）").
+									Style(
+										s.Padding(0, 4),
+										s.Radius(6),
+										s.FontSize(11),
+										s.Background(s.Transparent),
+										s.BorderWidth(0),
+										s.TextColor(s.Palette.TextMuted),
+										s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Danger)),
+									).
+									OnClick(func() { a.RemoveProxySource(src.Path) })
+							})
 						}
 					})
 				})
 
-				// Search & Batch Probe Toolbar.
-				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+				// Search, Multi-Select Remove & Batch Probe Toolbar.
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
 					ui.TextInput(a.proxySearch).
 						Placeholder("搜索节点名称、地区、运营商、IP 或加密方式…").
 						Label("搜索代理节点").
-						Style(s.Grow(1))
+						Style(s.Grow(1), s.MinWidth(180))
 					ui.Show(func() bool { return strings.TrimSpace(a.proxySearch.Get()) != "" }, func() {
 						ui.Button("清空").Style(stGhostBtn).OnClick(func() { a.proxySearch.Set("") })
+					})
+					ui.Show(func() bool { return len(filteredNodes.Get()) > 0 }, func() {
+						ui.Button(func() string {
+							vis := filteredNodes.Get()
+							checked := a.proxyCheckedIDs.Get()
+							allSel := len(vis) > 0
+							for _, e := range vis {
+								if !checked[e.ID] {
+									allSel = false
+									break
+								}
+							}
+							if allSel {
+								return "取消全选"
+							}
+							return "全选"
+						}).
+							Tooltip("勾选或取消勾选当前列表中全部可见节点，配合「移除所选」批量删除").
+							Style(stRowBtn).
+							OnClick(func() { a.ToggleAllVisibleProxiesChecked(filteredNodes.Peek()) })
+
+						ui.Button(func() string {
+							n := len(a.proxyCheckedIDs.Get())
+							if n > 0 {
+								return fmt.Sprintf("移除所选 (%d)", n)
+							}
+							return "移除所选"
+						}).
+							Tooltip("移除勾选的代理节点；未勾选时将移除当前高亮选中的节点").
+							Disabled(func() bool {
+								return len(a.proxyCheckedIDs.Get()) == 0 && strings.TrimSpace(a.selectedNodeID.Get()) == ""
+							}).
+							Style(
+								stRowBtn,
+								s.When(func() bool {
+									return len(a.proxyCheckedIDs.Get()) > 0 || strings.TrimSpace(a.selectedNodeID.Get()) != ""
+								},
+									s.BorderColor(s.Palette.Danger),
+									s.TextColor(s.Palette.Danger),
+								),
+							).
+							OnClick(func() { a.RemoveSelectedProxies() })
+					})
+					ui.Show(func() bool { return a.proxyHiddenCount.Get() > 0 }, func() {
+						ui.Button(func() string {
+							return fmt.Sprintf("恢复隐藏 (%d)", a.proxyHiddenCount.Get())
+						}).
+							Tooltip("恢复已隐藏的外部代理文件与节点").
+							Style(stGhostBtn).
+							OnClick(a.RestoreHiddenProxies)
 					})
 					ui.Button("批量测速(前10)").
 						Style(s.Padding(5, 10), s.Radius(7), s.FontSize(12), s.TextColor(s.Palette.Text)).
@@ -1200,6 +1598,29 @@ func (a *App) proxyView() {
 										s.Justify(s.SpaceBetween),
 										s.Gap(10),
 									).Children(func() {
+										ui.Button(func() string {
+											if a.proxyCheckedIDs.Get()[ent.ID] {
+												return "☑"
+											}
+											return "☐"
+										}).
+											Label("勾选 "+ent.Node.Name).
+											Tooltip("勾选该节点以便批量移除").
+											Style(
+												s.Padding(2, 5),
+												s.Radius(5),
+												s.FontSize(13),
+												s.Background(s.Transparent),
+												s.BorderWidth(0),
+												s.Dynamic(func() s.Attr {
+													if a.proxyCheckedIDs.Get()[ent.ID] {
+														return s.TextColor(s.Palette.Accent)
+													}
+													return s.TextColor(s.Palette.TextMuted)
+												}),
+											).
+											OnClick(func() { a.ToggleProxyChecked(ent.ID) })
+
 										ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
 											ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 												ui.Text(ent.Node.Name).Style(s.FontSize(13), s.FontWeight(s.Medium), s.NoWrap(true))
@@ -1301,6 +1722,15 @@ func (a *App) proxyView() {
 														a.startProxyEntry(ent)
 													}
 												})
+
+											ui.Button("移除").
+												Label("移除 "+ent.Node.Name).
+												Tooltip("移除该代理节点").
+												Style(
+													stGhostBtn,
+													s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Danger)),
+												).
+												OnClick(func() { a.RemoveProxyNodes([]string{ent.ID}) })
 										})
 									})
 								},

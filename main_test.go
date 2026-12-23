@@ -1440,3 +1440,325 @@ func TestProxyCustomRoutingRulesUIAndPersistence(t *testing.T) {
 		t.Errorf("static effects in Proxy Routing Rules: %v", se)
 	}
 }
+
+func TestTerminalOpenCurrentDirButton(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	var opened []string
+	app.SetOpenPathHook(func(p string) error {
+		opened = append(opened, p)
+		return nil
+	})
+
+	tt := ui.NewTester(app.View, 1280, 820)
+	if err := tt.Click("终端"); err != nil {
+		t.Fatalf("click 终端: %v", err)
+	}
+	if !tt.HasText("打开当前目录") {
+		t.Fatalf("expected 打开当前目录 button on terminal view, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("打开当前目录"); err != nil {
+		t.Fatalf("click 打开当前目录: %v", err)
+	}
+	if len(opened) != 1 || filepath.Clean(opened[0]) != filepath.Clean(ws) {
+		t.Fatalf("expected opened dir %q, got %v", ws, opened)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in Terminal Open Current Dir: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in Terminal Open Current Dir: %v", se)
+	}
+}
+
+func TestCleanCLIToolConfigAndTerminalEnvIsolation(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	fakeUserHome := t.TempDir()
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.BaseURL = "https://relay.example.com/v1"
+	cfg.APIKey = "sk-mcore-relay-test"
+	cfg.Model = "gpt-5-codex"
+	cfg.TerminalInjectLLM = true
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate MCore-managed Codex config + native ChatGPT OAuth auth.json.
+	codexDir := filepath.Join(fakeUserHome, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte("# Managed by MCore\nmodel = \"gpt-5-codex\"\nmodel_provider = \"mcore_custom\"\n\n[model_providers.mcore_custom]\nbase_url = \"https://relay.example.com/v1\"\n\n[projects.\"/demo\"]\ntrust_level = \"trusted\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-relay","auth_mode":"chatgpt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+	app.SetCLIUserHome(fakeUserHome)
+
+	// Before clean: TerminalInjectLLM=true injects OPENAI_API_KEY.
+	envBefore, _ := app.BuildTerminalEnv(false)
+	hasOpenAI := false
+	for _, kv := range envBefore {
+		if strings.HasPrefix(kv, "OPENAI_API_KEY=") {
+			hasOpenAI = true
+		}
+	}
+	if !hasOpenAI {
+		t.Fatalf("expected OPENAI_API_KEY injected before CleanCLIToolConfig, env=%v", envBefore)
+	}
+
+	// Clean Codex config -> strips MCore section and isolates built-in terminal env for Codex.
+	app.CleanCLIToolConfig(clitools.ToolCodex)
+
+	envAfter, _ := app.BuildTerminalEnv(false)
+	for _, kv := range envAfter {
+		if strings.HasPrefix(kv, "OPENAI_API_KEY=") || strings.HasPrefix(kv, "OPENAI_BASE_URL=") {
+			t.Fatalf("expected OPENAI_* skipped after CleanCLIToolConfig(codex), got %q", kv)
+		}
+	}
+
+	saved, err := config.Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.TermSkipCLIEnv) != 1 || saved.TermSkipCLIEnv[0] != "codex" {
+		t.Fatalf("expected TermSkipCLIEnv=[codex], got %v", saved.TermSkipCLIEnv)
+	}
+
+	tt := ui.NewTester(app.View, 1280, 820)
+	if err := tt.Click("大模型与主题设置"); err != nil {
+		t.Fatalf("click settings: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("同步最新模型") && tt.HasText("清理配置") && tt.HasText("原生环境") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !tt.HasText("同步最新模型") || !tt.HasText("清理配置") || !tt.HasText("原生环境") {
+		t.Fatalf("expected 同步最新模型 / 清理配置 / 原生环境 in settings CLI card, texts=%q", tt.Texts())
+	}
+
+	// Re-injecting relay clears the skip flag and restores terminal env injection.
+	app.InjectCLIRelayConfig(clitools.ToolCodex)
+	envRestored, _ := app.BuildTerminalEnv(false)
+	hasRestored := false
+	for _, kv := range envRestored {
+		if kv == "OPENAI_API_KEY=sk-mcore-relay-test" {
+			hasRestored = true
+		}
+	}
+	if !hasRestored {
+		t.Fatalf("expected OPENAI_API_KEY restored after InjectCLIRelayConfig, env=%v", envRestored)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in CLI clean settings: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in CLI clean settings: %v", se)
+	}
+}
+
+func TestRememberedTerminalDeletedDirFriendlyGuard(t *testing.T) {
+	home := t.TempDir()
+	validDir := t.TempDir()
+	deletedDir := filepath.Join(t.TempDir(), "removed-project")
+	if err := os.MkdirAll(deletedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Remove the directory to simulate user deleting/moving a previously remembered project folder.
+	if err := os.RemoveAll(deletedDir); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = validDir
+	cfg.SavedTerminals = []config.SavedTerminal{
+		{ID: "mem-deleted", Name: "已删项目", Dir: deletedDir, CLITool: "codex", Resume: true},
+		{ID: "mem-valid", Name: "有效项目", Dir: validDir},
+	}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	// 1. OpenSavedTerminal on deleted directory must NOT create a broken tab.
+	if tab := app.OpenSavedTerminal(cfg.SavedTerminals[0], true); tab != nil {
+		t.Fatalf("expected nil tab when opening saved terminal with deleted dir")
+	}
+	if app.TerminalTabCount() != 0 {
+		t.Fatalf("expected 0 tabs after rejected deleted-dir OpenSavedTerminal, got %d", app.TerminalTabCount())
+	}
+
+	// 2. RestoreAllSavedTerminals restores only the valid entry and skips the deleted one.
+	app.RestoreAllSavedTerminals()
+	if app.TerminalTabCount() != 1 {
+		t.Fatalf("expected 1 restored tab (valid dir only), got %d", app.TerminalTabCount())
+	}
+
+	// 3. Direct CreateTerminalTab on deleted directory renders friendly Chinese error + 3 recovery buttons.
+	errTab := app.CreateTerminalTab(deletedDir)
+	if errTab == nil || !strings.Contains(errTab.Err.Peek(), "工作目录不存在或已被删除") {
+		t.Fatalf("expected friendly Chinese missing-dir error on tab, got %v", errTab)
+	}
+
+	tt := ui.NewTester(app.View, 1280, 820)
+	if !tt.HasText("目录已删除") {
+		t.Fatalf("expected 目录已删除 badge in remembered terminals drawer, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("终端启动失败") || !tt.HasText("选择其他目录启动") || !tt.HasText("重试启动") || !tt.HasText("关闭此标签") {
+		t.Fatalf("expected friendly PTY error panel with 3 action buttons, texts=%q", tt.Texts())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in Deleted Dir Terminal Guard: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in Deleted Dir Terminal Guard: %v", se)
+	}
+}
+
+func TestProxySelectAndRemoveNodesAndSources(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	dropDir := t.TempDir()
+
+	// 1. External workspace proxies/ file (must NEVER be deleted from disk when removed in UI).
+	wsProxyDir := filepath.Join(ws, "proxies")
+	if err := os.MkdirAll(wsProxyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extFile := filepath.Join(wsProxyDir, "外部节点.txt")
+	if err := os.WriteFile(extFile, []byte(sampleStandardProxyList("外部东京01", "127.0.0.1", 19101)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Imported subscription file with 3 nodes (copied into <home>/proxies/ on drop).
+	dropFile := filepath.Join(dropDir, "自建订阅.txt")
+	subContent := sampleStandardProxyList("日本01", "127.0.0.1", 19102) + "\n" +
+		sampleStandardProxyList("日本02", "127.0.0.1", 19103) + "\n" +
+		sampleStandardProxyList("新加坡03", "127.0.0.1", 19104)
+	if err := os.WriteFile(dropFile, []byte(subContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.WorkspaceDir = ws
+	cfg.AutoStartOnDrop = false
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := uiapp.New(home)
+	if err != nil {
+		t.Fatalf("uiapp.New: %v", err)
+	}
+	defer app.Close()
+
+	app.HandleDroppedProxyFiles([]string{dropFile})
+	if len(app.ProxyEntries()) != 4 {
+		t.Fatalf("expected 4 total entries (1 external + 3 imported), got %d", len(app.ProxyEntries()))
+	}
+
+	// Switch back to "全部" so all 4 nodes are visible.
+	tt := ui.NewTester(app.View, 1280, 820)
+	if err := tt.Click("全部 (4)"); err != nil {
+		t.Fatalf("click 全部 (4): %v", err)
+	}
+
+	// Multi-select 2 nodes from 自建订阅 and remove via toolbar "移除所选 (2)".
+	for _, e := range app.ProxyEntries() {
+		if e.Node.Name == "日本01" || e.Node.Name == "日本02" {
+			app.ToggleProxyChecked(e.ID)
+		}
+	}
+	tt.Frame()
+	if !tt.HasText("移除所选 (2)") {
+		t.Fatalf("expected 移除所选 (2) button after checking 2 nodes, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("移除所选 (2)"); err != nil {
+		t.Fatalf("click 移除所选 (2): %v", err)
+	}
+	if len(app.ProxyEntries()) != 2 {
+		t.Fatalf("expected 2 remaining entries after batch removal, got %d", len(app.ProxyEntries()))
+	}
+
+	// Remove the last remaining node from 自建订阅 -> stored copy in <home>/proxies/ should be deleted cleanly.
+	var lastSubID string
+	for _, e := range app.ProxyEntries() {
+		if e.Node.Name == "新加坡03" {
+			lastSubID = e.ID
+		}
+	}
+	if app.RemoveProxyNodes([]string{lastSubID}) != 1 {
+		t.Fatalf("expected 1 node removed")
+	}
+	storedCopy := filepath.Join(proxy.ProxiesStoreDir(home), "自建订阅.txt")
+	if _, err := os.Stat(storedCopy); !os.IsNotExist(err) {
+		t.Fatalf("expected stored proxy copy %s deleted after all its nodes removed, stat err=%v", storedCopy, err)
+	}
+	if len(app.ProxyEntries()) != 1 {
+		t.Fatalf("expected only external node remaining, got %d", len(app.ProxyEntries()))
+	}
+
+	// Remove external source group -> hidden in config, external file preserved on disk!
+	if app.RemoveProxySource(extFile) != 1 {
+		t.Fatalf("expected 1 node removed from external source")
+	}
+	if _, err := os.Stat(extFile); err != nil {
+		t.Fatalf("external workspace file must NOT be deleted from disk: %v", err)
+	}
+	if len(app.ProxyEntries()) != 0 {
+		t.Fatalf("expected 0 entries after removing external source, got %d", len(app.ProxyEntries()))
+	}
+
+	// Clicking "恢复隐藏 (1)" restores the external source immediately.
+	tt.Frame()
+	if !tt.HasText("恢复隐藏 (1)") {
+		t.Fatalf("expected 恢复隐藏 (1) button, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("恢复隐藏 (1)"); err != nil {
+		t.Fatalf("click 恢复隐藏 (1): %v", err)
+	}
+	if len(app.ProxyEntries()) != 1 {
+		t.Fatalf("expected external node restored after clicking 恢复隐藏, got %d", len(app.ProxyEntries()))
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads in Proxy Select & Remove: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects in Proxy Select & Remove: %v", se)
+	}
+}

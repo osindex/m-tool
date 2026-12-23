@@ -142,6 +142,8 @@ type App struct {
 	proxySourceFilter        *ui.Signal[string] // "" means all sources
 	proxySearch              *ui.Signal[string]
 	selectedNodeID           *ui.Signal[string]
+	proxyCheckedIDs          *ui.Signal[map[string]bool]
+	proxyHiddenCount         *ui.Signal[int]
 	proxySnap                *ui.Signal[proxy.Snapshot]
 	proxyMode                *ui.Signal[string]
 	proxyAutoStart           *ui.Signal[bool]
@@ -191,6 +193,9 @@ type App struct {
 	editingTermName  *ui.Signal[string]
 	editingMemID     *ui.Signal[string]
 	editingMemName   *ui.Signal[string]
+	termMemRevision  *ui.Signal[int]
+	termSkipCLIEnv   *ui.Signal[[]string]
+	openPathHook     func(string) error
 
 	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
 	cliStatuses    *ui.Signal[[]clitools.ToolStatus]
@@ -431,6 +436,8 @@ func New(homeDir string) (*App, error) {
 		proxySourceFilter:        ui.NewSignal(""),
 		proxySearch:              ui.NewSignal(""),
 		selectedNodeID:           ui.NewSignal(cfg.LastNodeID),
+		proxyCheckedIDs:          ui.NewSignalFunc(map[string]bool{}, nil),
+		proxyHiddenCount:         ui.NewSignal(len(cfg.HiddenProxyNodeIDs) + len(cfg.HiddenProxySources)),
 		proxySnap:                ui.NewSignalFunc(proxy.Snapshot{State: "未连接", Mode: proxy.Mode(cfg.ProxyMode)}, nil),
 		proxyMode:                ui.NewSignal(cfg.ProxyMode),
 		proxyAutoStart:           ui.NewSignal(cfg.AutoStartOnDrop),
@@ -467,6 +474,8 @@ func New(homeDir string) (*App, error) {
 		editingTermName:   ui.NewSignal(""),
 		editingMemID:      ui.NewSignal(""),
 		editingMemName:    ui.NewSignal(""),
+		termMemRevision:   ui.NewSignal(0),
+		termSkipCLIEnv:    ui.NewSignalFunc(append([]string(nil), cfg.TermSkipCLIEnv...), slices.Equal),
 		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
 		cliInstalling:     ui.NewSignal(""),
 		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
@@ -1203,10 +1212,43 @@ func (a *App) HandleDroppedProxyFiles(paths []string) {
 	}
 
 	a.cfgMu.Lock()
+	importedKeys := make(map[string]bool, len(res.ImportedFiles))
 	for _, f := range res.ImportedFiles {
 		if !slices.Contains(a.cfg.ImportedFiles, f) {
 			a.cfg.ImportedFiles = append(a.cfg.ImportedFiles, f)
 		}
+		if abs, err := filepath.Abs(f); err == nil {
+			importedKeys[strings.ToLower(filepath.Clean(abs))] = true
+		} else {
+			importedKeys[strings.ToLower(filepath.Clean(f))] = true
+		}
+	}
+	importedEntryIDs := make(map[string]bool, len(res.Entries))
+	for _, e := range res.Entries {
+		importedEntryIDs[e.ID] = true
+	}
+	// Re-importing previously removed sources/nodes automatically restores them.
+	if len(a.cfg.HiddenProxySources) > 0 {
+		var keptSrc []string
+		for _, hs := range a.cfg.HiddenProxySources {
+			key := strings.ToLower(filepath.Clean(hs))
+			if abs, err := filepath.Abs(hs); err == nil {
+				key = strings.ToLower(filepath.Clean(abs))
+			}
+			if !importedKeys[key] {
+				keptSrc = append(keptSrc, hs)
+			}
+		}
+		a.cfg.HiddenProxySources = keptSrc
+	}
+	if len(a.cfg.HiddenProxyNodeIDs) > 0 {
+		var keptIDs []string
+		for _, hid := range a.cfg.HiddenProxyNodeIDs {
+			if !importedEntryIDs[hid] {
+				keptIDs = append(keptIDs, hid)
+			}
+		}
+		a.cfg.HiddenProxyNodeIDs = keptIDs
 	}
 	_ = config.Save(a.HomeDir, a.cfg)
 	a.cfgMu.Unlock()

@@ -20,7 +20,7 @@ import (
 
 const (
 	DefaultGitHubRepo  = "osindex/m-tool"
-	FallbackAppVersion = "0.2.3"
+	FallbackAppVersion = "0.2.4"
 )
 
 // ReleaseInfo describes an available remote release from GitHub Releases or a custom JSON manifest.

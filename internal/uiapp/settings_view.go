@@ -301,6 +301,10 @@ func (a *App) settingsView() {
 								a.refreshCLITools()
 								a.toast("正在重新检测本地 CLI 工具…")
 							})
+							ui.Button("同步最新模型").
+								Tooltip("将已配置 MCore 网关的 Claude Code / Codex CLI 一键更新到当前拉取的最新模型").
+								Style(stGhostBtn).
+								OnClick(a.SyncCLIToolsLatestModels)
 							ui.Show(func() bool { return a.missingCLICount() > 0 }, func() {
 								ui.PrimaryButton(func() string {
 									if a.cliInstalling.Get() != "" {
@@ -321,9 +325,19 @@ func (a *App) settingsView() {
 							fmt.Fprintf(&b, "%s:%v:%v:%s:%s:%s|", st.ID, st.Installed, st.Configured, st.AuthMode, st.AuthDetail, st.BinaryPath)
 						}
 						b.WriteString(a.cliInstalling.Get())
+						b.WriteString("|skip:" + strings.Join(a.termSkipCLIEnv.Get(), ","))
 						return b.String()
 					}, func(_ string) {
 						installing := a.cliInstalling.Peek()
+						skipEnv := a.termSkipCLIEnv.Peek()
+						isSkipped := func(id clitools.ToolID) bool {
+							for _, s := range skipEnv {
+								if strings.EqualFold(strings.TrimSpace(s), string(id)) {
+									return true
+								}
+							}
+							return false
+						}
 						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 							for _, item := range a.cliStatuses.Peek() {
 								st := item
@@ -347,6 +361,9 @@ func (a *App) settingsView() {
 												if st.Configured {
 													ui.Badge("已配置").Style(stBadgeAccent)
 												}
+											}
+											if isSkipped(st.ID) {
+												ui.Badge("原生环境").Style(stBadgeSuccess)
 											}
 										})
 										if st.Installed {
@@ -375,6 +392,11 @@ func (a *App) settingsView() {
 												OnClick(func() { _ = mygo.Shell.OpenExternal(clitools.EgoDownloadURL) })
 										}
 										if !st.Installed {
+											ui.Button("清理配置").
+												Label("清理 " + st.Name + " 配置").
+												Tooltip("自动备份并清理 " + st.Name + " 的 MCore 网关配置残留，同时关闭内置终端对该工具环境变量的自动注入").
+												Style(stGhostBtn).
+												OnClick(func() { a.CleanCLIToolConfig(st.ID) })
 											btnText := "一键安装并配置"
 											if installing == string(st.ID) || installing == "all" {
 												btnText = "安装中…"
@@ -386,11 +408,11 @@ func (a *App) settingsView() {
 										} else {
 											if st.ID == clitools.ToolCodex || st.ID == clitools.ToolClaude {
 												ui.Button("注入中转").
-													Tooltip("显式将上方「大模型设置」的 BaseURL 与 API Key 写入 " + st.ConfigPath + "（自动备份原配置，不会把非 Claude 模型写入 Claude）").
+													Tooltip("显式将上方「大模型设置」的 BaseURL 与 API Key 写入 "+st.ConfigPath+"（自动备份原配置，不会把非 Claude 模型写入 Claude）").
 													Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
 													OnClick(func() { a.InjectCLIRelayConfig(st.ID) })
 												ui.Button("还原 OAuth").
-													Tooltip("清除 MCore 注入的中转地址/Key/模型覆盖，恢复 " + st.Name + " 原生 OAuth 订阅登录").
+													Tooltip("清除 MCore 注入的中转地址/Key/模型覆盖，恢复 "+st.Name+" 原生 OAuth 订阅登录").
 													Style(
 														s.Padding(4, 10),
 														s.Radius(6),
@@ -404,10 +426,15 @@ func (a *App) settingsView() {
 													OnClick(func() { a.RestoreCLIOAuthConfig(st.ID) })
 											} else {
 												ui.Button("写入配置").
-													Tooltip("将当前配置同步到 " + st.ConfigPath).
+													Tooltip("将当前配置同步到 "+st.ConfigPath).
 													Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
 													OnClick(func() { a.ConfigureCLITool(st.ID) })
 											}
+											ui.Button("清理配置").
+												Label("清理 " + st.Name + " 配置").
+												Tooltip("自动备份并剥离 " + st.Name + " 的 MCore 网关配置（保留 projects/mcp_servers/hooks/plugins/OAuth），同时关闭内置终端环境变量注入，方便切回官方原生版本").
+												Style(stGhostBtn).
+												OnClick(func() { a.CleanCLIToolConfig(st.ID) })
 											ui.Button("重装/更新").
 												Disabled(func() bool { return a.cliInstalling.Get() != "" }).
 												Style(stGhostBtn).
@@ -883,7 +910,7 @@ func (a *App) themeSettingsCard() {
 					swatch := sw
 					col := s.Hex(swatch.Hex)
 					ui.Button(swatch.Label).
-						Tooltip("应用强调色 " + swatch.Hex).
+						Tooltip("应用强调色 "+swatch.Hex).
 						Style(
 							stPillBtn,
 							s.BorderColor(col),

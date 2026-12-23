@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version override (e.g. 0.2.3)"
+        description: "Version override (e.g. 0.2.4)"
         required: false
         default: ""
 

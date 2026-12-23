@@ -192,9 +192,7 @@ func DetectOne(id ToolID, userHome string, nodeOK bool) ToolStatus {
 		st.BinaryPath = bin
 	}
 	if st.ConfigPath != "" {
-		if info, err := os.Stat(st.ConfigPath); err == nil && !info.IsDir() && info.Size() > 0 {
-			st.Configured = true
-		}
+		st.Configured = isToolConfiguredByMCore(id, st.ConfigPath)
 	}
 	st.AuthMode, st.AuthDetail = detectAuthMode(id, userHome)
 	return st
@@ -1159,7 +1157,15 @@ func restoreClaudeOAuth(userHome string) (string, string, error) {
 		if bakRaw, berr := os.ReadFile(bakPath); berr == nil && len(bakRaw) > 0 {
 			_ = json.Unmarshal(bakRaw, &origEnv)
 		}
-		for _, k := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"} {
+		for _, k := range []string{
+			"ANTHROPIC_BASE_URL",
+			"ANTHROPIC_AUTH_TOKEN",
+			"ANTHROPIC_API_KEY",
+			"ANTHROPIC_MODEL",
+			"ANTHROPIC_DEFAULT_SONNET_MODEL",
+			"ANTHROPIC_DEFAULT_OPUS_MODEL",
+			"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		} {
 			if origEnv != nil {
 				if v, had := origEnv[k]; had {
 					envMap[k] = v

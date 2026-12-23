@@ -420,3 +420,115 @@ func ImportPaths(homeDir string, paths []string) (ImportResult, error) {
 func makeEntryID(absPath, nodeName string) string {
 	return strings.ToLower(filepath.Clean(absPath)) + "::" + nodeName
 }
+
+func normalizeSourceKey(path string) string {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return strings.ToLower(filepath.Clean(p))
+}
+
+// FilterCatalog removes any entries/sources hidden by the user and recomputes source counts.
+func FilterCatalog(cat Catalog, hiddenSources, hiddenNodeIDs []string) Catalog {
+	if len(hiddenSources) == 0 && len(hiddenNodeIDs) == 0 {
+		return cat
+	}
+	hidSrc := make(map[string]bool, len(hiddenSources))
+	for _, s := range hiddenSources {
+		if k := normalizeSourceKey(s); k != "" {
+			hidSrc[k] = true
+		}
+	}
+	hidID := make(map[string]bool, len(hiddenNodeIDs))
+	for _, id := range hiddenNodeIDs {
+		if k := strings.TrimSpace(id); k != "" {
+			hidID[k] = true
+		}
+	}
+
+	out := Catalog{Plugins: cat.Plugins}
+	counts := make(map[string]int, len(cat.Sources))
+	for _, e := range cat.Entries {
+		srcKey := normalizeSourceKey(e.SourcePath)
+		if hidSrc[srcKey] || hidID[e.ID] {
+			continue
+		}
+		out.Entries = append(out.Entries, e)
+		counts[srcKey]++
+	}
+	for _, src := range cat.Sources {
+		srcKey := normalizeSourceKey(src.Path)
+		if hidSrc[srcKey] {
+			continue
+		}
+		if n := counts[srcKey]; n > 0 {
+			cp := src
+			cp.Count = n
+			out.Sources = append(out.Sources, cp)
+		}
+	}
+	return out
+}
+
+// IsStoredProxyFile reports whether path is a file strictly inside <homeDir>/proxies.
+func IsStoredProxyFile(homeDir, path string) bool {
+	if strings.TrimSpace(homeDir) == "" || strings.TrimSpace(path) == "" {
+		return false
+	}
+	storeDir, err := filepath.Abs(ProxiesStoreDir(homeDir))
+	if err != nil {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(storeDir, abs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+// RemoveStoredProxyFile deletes a regular, non-symlink proxy copy strictly inside <homeDir>/proxies.
+// Both the leaf file and its resolved parent directory must reside within the real <homeDir>/proxies tree;
+// files outside <homeDir>/proxies (including symlinked parents) are never deleted from disk.
+func RemoveStoredProxyFile(homeDir, path string) (bool, error) {
+	if !IsStoredProxyFile(homeDir, path) {
+		return false, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+		return false, nil
+	}
+	realStore, err := filepath.EvalSymlinks(ProxiesStoreDir(homeDir))
+	if err != nil {
+		return false, nil
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return false, nil
+	}
+	rel, err := filepath.Rel(realStore, realParent)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false, nil
+	}
+	if err := os.Remove(abs); err != nil {
+		return false, err
+	}
+	return true, nil
+}

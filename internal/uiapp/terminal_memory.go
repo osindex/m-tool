@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -311,6 +312,46 @@ func (a *App) DeleteSavedTerminal(id string) {
 	}
 }
 
+// validateTerminalDir verifies that dir (when non-empty) exists and is a readable directory,
+// returning a clear user-facing Chinese error instead of raw OS/ConPTY errors.
+func validateTerminalDir(dir string) error {
+	clean := strings.TrimSpace(dir)
+	if clean == "" {
+		return nil
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("工作目录不存在或已被删除：%s（可能已被移动或移除，请重新创建文件夹、切换工作区，或删除失效的记忆终端）", clean)
+		}
+		return fmt.Errorf("无法访问工作目录 %s：%v", clean, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("工作路径不是有效文件夹：%s（请重新选择目录或删除该记忆终端）", clean)
+	}
+	return nil
+}
+
+// formatFriendlyPTYError translates opaque OS/ConPTY startup failures (such as Windows
+// "The directory name is invalid.") into actionable Chinese guidance.
+func formatFriendlyPTYError(dir string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "the directory name is invalid") ||
+		strings.Contains(low, "cannot find the path specified") ||
+		strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "not a directory") {
+		if strings.TrimSpace(dir) != "" {
+			return fmt.Sprintf("工作目录不存在或已失效：%s（可能已被删除、移动或所在磁盘未挂载，请重新创建目录、切换其他工作区，或删除该记忆终端）", dir)
+		}
+		return "工作目录不存在或已失效（可能已被删除或移动），请切换其他有效目录后重试。"
+	}
+	return msg
+}
+
 // OpenSavedTerminal reopens a remembered terminal tab (or focuses it if already open)
 // and automatically runs the resume command for agy / claude / codex when resume is true.
 func (a *App) OpenSavedTerminal(rec config.SavedTerminal, resume bool) *TerminalTab {
@@ -328,9 +369,19 @@ func (a *App) OpenSavedTerminal(rec config.SavedTerminal, resume bool) *Terminal
 		}
 	}
 
+	if err := validateTerminalDir(rec.Dir); err != nil {
+		a.termMemRevision.Update(func(v int) int { return v + 1 })
+		a.toast(fmt.Sprintf("记忆终端「%s」无法打开：%v", rec.Name, err))
+		return nil
+	}
+
 	tab := a.createTerminalTabWithOpts(rec.Dir, rec.UseProxy, rec.Name, rec.CLITool, rec.ID)
 	if tab == nil {
 		return nil
+	}
+	if errMsg := tab.Err.Peek(); errMsg != "" {
+		a.toast(fmt.Sprintf("记忆终端「%s」打开失败：%s", rec.Name, errMsg))
+		return tab
 	}
 
 	cliID := clitools.ToolID(strings.TrimSpace(rec.CLITool))
@@ -368,6 +419,7 @@ func (a *App) RestoreAllSavedTerminals() {
 		return
 	}
 	opened := 0
+	var missingNames []string
 	for _, rec := range list {
 		already := false
 		for _, existing := range a.termTabs.Peek() {
@@ -379,12 +431,25 @@ func (a *App) RestoreAllSavedTerminals() {
 		if already {
 			continue
 		}
-		a.OpenSavedTerminal(rec, rec.Resume || rec.CLITool != "")
-		opened++
+		if err := validateTerminalDir(rec.Dir); err != nil {
+			missingNames = append(missingNames, rec.Name)
+			continue
+		}
+		if tab := a.OpenSavedTerminal(rec, rec.Resume || rec.CLITool != ""); tab != nil && tab.Term.Peek() != nil {
+			opened++
+		}
 	}
-	if opened == 0 {
+	if len(missingNames) > 0 {
+		a.termMemRevision.Update(func(v int) int { return v + 1 })
+	}
+	switch {
+	case len(missingNames) > 0 && opened > 0:
+		a.toast(fmt.Sprintf("已恢复 %d 个记忆终端；另有 %d 个因目录已删除跳过：%s（可在记忆列表中点击 × 清理）", opened, len(missingNames), strings.Join(missingNames, "、")))
+	case len(missingNames) > 0 && opened == 0:
+		a.toast(fmt.Sprintf("记忆终端目录已被删除，无法恢复：%s（请重建目录或在记忆列表中点击 × 清理）", strings.Join(missingNames, "、")))
+	case opened == 0:
 		a.toast("所有记忆终端均已处于打开状态")
-	} else {
+	default:
 		a.toast(fmt.Sprintf("已一键恢复 %d 个记忆终端", opened))
 	}
 }
@@ -462,6 +527,7 @@ func (a *App) terminalMemoryDrawer() {
 			// Saved terminals selector list
 			ui.DynamicOn(func() string {
 				var b strings.Builder
+				fmt.Fprintf(&b, "rev:%d|", a.termMemRevision.Get())
 				for _, r := range a.savedTerminals.Get() {
 					fmt.Fprintf(&b, "%s|%s|%s|%v|%s|%v;", r.ID, r.Name, r.Dir, r.UseProxy, r.CLITool, r.Resume)
 				}
@@ -478,11 +544,17 @@ func (a *App) terminalMemoryDrawer() {
 					for i, item := range list {
 						idx := i
 						rec := item
+						dirMissing := validateTerminalDir(rec.Dir) != nil
+						rowBorder := s.Palette.Border
+						if dirMissing {
+							rowBorder = s.Palette.Danger
+						}
 						ui.Row().Style(
 							stToolRow,
 							s.Padding(6, 10),
 							s.Align(s.Center),
 							s.Gap(8),
+							s.BorderColor(rowBorder),
 						).Children(func() {
 							ui.Column().Style(s.Gap(2)).Children(func() {
 								if editingID == rec.ID {
@@ -503,7 +575,7 @@ func (a *App) terminalMemoryDrawer() {
 											})
 									})
 								} else {
-									ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
 										ui.Text("★ "+rec.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
 										ui.Badge(cliToolBadgeLabel(rec.CLITool, rec.Resume || rec.CLITool != "")).Style(stBadgeAccent)
 										if rec.UseProxy {
@@ -511,9 +583,16 @@ func (a *App) terminalMemoryDrawer() {
 										} else {
 											ui.Badge("直连")
 										}
+										if dirMissing {
+											ui.Badge("目录已删除").Style(stBadgeDanger)
+										}
 									})
 								}
-								ui.Text(rec.Dir).Style(stMuted, s.NoWrap(true))
+								if dirMissing {
+									ui.Text(rec.Dir+"（原目录不存在或已被移动，可点击 × 删除此记忆）").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+								} else {
+									ui.Text(rec.Dir).Style(stMuted, s.NoWrap(true))
+								}
 							})
 
 							ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {

@@ -1,8 +1,10 @@
 package uiapp
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -358,23 +360,39 @@ func (a *App) BuildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=1")
 
 	// Only inject MCore's configured LLM API credentials when explicitly enabled by the user.
-	// Even when enabled, skip ANTHROPIC_* if local Claude OAuth credentials (~/.claude/.credentials.json) exist.
+	// Even when enabled, skip tools isolated in TermSkipCLIEnv (e.g. after clicking "清理配置" / "还原 OAuth")
+	// and skip ANTHROPIC_* when local Claude OAuth credentials (~/.claude/.credentials.json) exist.
 	a.cfgMu.Lock()
 	injectLLM := a.cfg.TerminalInjectLLM
 	apiKey := strings.TrimSpace(a.cfg.APIKey)
 	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.BaseURL), "/")
+	skipList := append([]string(nil), a.cfg.TermSkipCLIEnv...)
 	a.cfgMu.Unlock()
 	if injectLLM {
-		skipAnthropic := hasLocalClaudeOAuth(a.cliUserHome)
+		skipCodex := false
+		cliHome, _ := a.getMeshState()
+		skipClaude := hasLocalClaudeOAuth(cliHome)
+		for _, item := range skipList {
+			switch strings.ToLower(strings.TrimSpace(item)) {
+			case string(clitools.ToolCodex):
+				skipCodex = true
+			case string(clitools.ToolClaude):
+				skipClaude = true
+			}
+		}
 		if apiKey != "" {
-			env = append(env, "OPENAI_API_KEY="+apiKey)
-			if !skipAnthropic {
+			if !skipCodex {
+				env = append(env, "OPENAI_API_KEY="+apiKey)
+			}
+			if !skipClaude {
 				env = append(env, "ANTHROPIC_AUTH_TOKEN="+apiKey)
 			}
 		}
 		if baseURL != "" {
-			env = append(env, "OPENAI_BASE_URL="+baseURL)
-			if !skipAnthropic {
+			if !skipCodex {
+				env = append(env, "OPENAI_BASE_URL="+baseURL)
+			}
+			if !skipClaude {
 				env = append(env, "ANTHROPIC_BASE_URL="+strings.TrimSuffix(baseURL, "/v1"))
 			}
 		}
@@ -466,15 +484,30 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 	return a.createTerminalTabWithOpts(dir, a.termUseProxy.Peek(), "", "", "")
 }
 
+func (a *App) spawnTerminalPTY(tab *TerminalTab, dir string, env []string) (*terminal.Terminal, error) {
+	if err := validateTerminalDir(dir); err != nil {
+		return nil, err
+	}
+	t, err := terminal.New(terminal.Options{
+		Dir:           dir,
+		Env:           env,
+		Font:          a.currentTerminalFont(),
+		ClipboardRead: terminal.ClipboardAllow,
+		OnZoom:        a.handleTerminalZoom,
+		OnPaste: func(d transfer.Data) bool {
+			return a.handleTerminalPaste(tab, d)
+		},
+	})
+	if err != nil {
+		return nil, errors.New(formatFriendlyPTYError(dir, err))
+	}
+	return t, nil
+}
+
 func (a *App) createTerminalTabWithOpts(dir string, useProxy bool, customTitle, cliTool, memoryID string) *TerminalTab {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		dir = a.activeWorkspaceDir()
-	}
-	if dir != "" {
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-			dir = a.activeWorkspaceDir()
-		}
 	}
 
 	env, injected := a.BuildTerminalEnv(useProxy)
@@ -508,16 +541,7 @@ func (a *App) createTerminalTabWithOpts(dir string, useProxy bool, customTitle, 
 		Err:       ui.NewSignal(""),
 	}
 
-	t, err := terminal.New(terminal.Options{
-		Dir:           dir,
-		Env:           env,
-		Font:          a.currentTerminalFont(),
-		ClipboardRead: terminal.ClipboardAllow,
-		OnZoom:        a.handleTerminalZoom,
-		OnPaste: func(d transfer.Data) bool {
-			return a.handleTerminalPaste(tab, d)
-		},
-	})
+	t, err := a.spawnTerminalPTY(tab, dir, env)
 	if err != nil {
 		tab.Err.Set(err.Error())
 	} else {
@@ -619,6 +643,104 @@ func (a *App) ensureActiveTerminal() *TerminalTab {
 	return a.CreateTerminalTab(a.activeWorkspaceDir())
 }
 
+func isLocalOSC7Host(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if hn, err := os.Hostname(); err == nil {
+		hnLow := strings.ToLower(strings.TrimSpace(hn))
+		if hnLow != "" && (h == hnLow || strings.TrimSuffix(h, ".local") == strings.TrimSuffix(hnLow, ".local")) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeTerminalReportedDir(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(s), "file://") {
+		u, err := url.Parse(s)
+		if err != nil || !isLocalOSC7Host(u.Host) {
+			return ""
+		}
+		p := u.Path
+		if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
+		s = filepath.FromSlash(p)
+	}
+	return filepath.Clean(s)
+}
+
+func isExistingDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// SetOpenPathHook overrides the OS file-manager opener (used by tests to avoid spawning Finder/Explorer).
+func (a *App) SetOpenPathHook(fn func(string) error) {
+	a.termMu.Lock()
+	a.openPathHook = fn
+	a.termMu.Unlock()
+}
+
+// ActiveTerminalCurrentDir resolves the best-known working directory for the active terminal tab:
+// live shell-reported OSC 7 directory (if local and existing) -> tab directory -> active workspace -> home dir.
+func (a *App) ActiveTerminalCurrentDir() string {
+	if tab := a.peekActiveTerminalTab(); tab != nil {
+		if t := tab.Term.Peek(); t != nil {
+			if live := normalizeTerminalReportedDir(t.Dir()); isExistingDir(live) {
+				return live
+			}
+		}
+		if d := strings.TrimSpace(tab.Dir.Peek()); d != "" {
+			return filepath.Clean(d)
+		}
+	}
+	if ws := strings.TrimSpace(a.activeWorkspaceDir()); ws != "" {
+		return filepath.Clean(ws)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Clean(home)
+	}
+	return "."
+}
+
+// OpenActiveTerminalDir opens the active terminal's current directory in the OS file manager
+// (Windows File Explorer, macOS Finder, or Linux default file manager).
+func (a *App) OpenActiveTerminalDir() {
+	dir := a.ActiveTerminalCurrentDir()
+	if !isExistingDir(dir) {
+		a.toast("当前目录不存在: " + dir)
+		return
+	}
+	a.termMu.Lock()
+	opener := a.openPathHook
+	a.termMu.Unlock()
+	if opener == nil {
+		opener = mygo.Shell.OpenPath
+	}
+	if err := opener(dir); err != nil {
+		a.toast("打开目录失败: " + err.Error())
+		return
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		a.toast("已在 Finder 中打开: " + dir)
+	case "windows":
+		a.toast("已在文件资源管理器中打开: " + dir)
+	default:
+		a.toast("已在文件管理器中打开: " + dir)
+	}
+}
+
 func (a *App) pickDirAndCreateTerminalTab() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -648,7 +770,7 @@ func (a *App) pickDirForActiveTab() {
 		return
 	}
 	startDir := tab.Dir.Peek()
-	if startDir == "" {
+	if !isExistingDir(startDir) {
 		startDir = a.activeWorkspaceDir()
 	}
 	go func() {
@@ -681,15 +803,37 @@ func (a *App) cdTabToDir(tab *TerminalTab, dir string) {
 	if base := filepath.Base(dir); base != "" && base != "." {
 		tab.Title.Set(base)
 	}
-	if t := tab.Term.Peek(); t != nil {
+	if t := tab.Term.Peek(); t != nil && tab.Err.Peek() == "" {
 		if runtime.GOOS == "windows" {
 			t.Send([]byte(fmt.Sprintf("Set-Location -LiteralPath \"%s\"\r", dir)))
 		} else {
 			t.Send([]byte(fmt.Sprintf("cd %q\r", dir)))
 		}
+	} else {
+		// Tab previously failed to spawn (e.g. deleted directory): spawn a fresh PTY in the newly chosen directory.
+		useProxy := tab.UseProxy.Peek()
+		env, injected := a.BuildTerminalEnv(useProxy)
+		tab.Token = newTerminalToken()
+		env = append(env,
+			climesh.EnvTerminalID+"="+tab.ID,
+			climesh.EnvTerminalToken+"="+tab.Token,
+		)
+		nt, err := a.spawnTerminalPTY(tab, dir, env)
+		if err != nil {
+			tab.Err.Set(err.Error())
+		} else {
+			a.syncTerminalTheme(nt)
+			tab.Err.Set("")
+			tab.HasProxy.Set(injected)
+			tab.Term.Set(nt)
+		}
 	}
 	a.syncRememberedTab(tab)
 	a.syncTerminalShadow()
+	if tab.Err.Peek() != "" {
+		a.toast("切换目录启动失败: " + tab.Err.Peek())
+		return
+	}
 	a.toast("当前终端已切换到目录: " + filepath.Base(dir))
 }
 
@@ -768,16 +912,7 @@ func (a *App) restartActiveTerminal() {
 	if dir == "" {
 		dir = a.activeWorkspaceDir()
 	}
-	t, err := terminal.New(terminal.Options{
-		Dir:           dir,
-		Env:           env,
-		Font:          a.currentTerminalFont(),
-		ClipboardRead: terminal.ClipboardAllow,
-		OnZoom:        a.handleTerminalZoom,
-		OnPaste: func(d transfer.Data) bool {
-			return a.handleTerminalPaste(tab, d)
-		},
-	})
+	t, err := a.spawnTerminalPTY(tab, dir, env)
 	if err != nil {
 		tab.Err.Set(err.Error())
 		a.syncTerminalShadow()
@@ -917,6 +1052,29 @@ func (a *App) terminalView() {
 				Tooltip("切换当前终端所在工作区目录（不影响其他终端标签页）").
 				Style(stRowBtn).
 				OnClick(a.pickDirForActiveTab)
+
+			ui.Button("打开当前目录").
+				Tooltip(func() string {
+					dir := strings.TrimSpace(a.setWorkspace.Get())
+					if dir == "" {
+						dir = a.activeWorkspaceDir()
+					}
+					if tab := a.activeTerminalTab(); tab != nil {
+						if d := strings.TrimSpace(tab.Dir.Get()); d != "" {
+							dir = d
+						}
+					}
+					switch runtime.GOOS {
+					case "darwin":
+						return "在 Finder 中打开当前终端目录: " + dir
+					case "windows":
+						return "在文件资源管理器中打开当前终端目录: " + dir
+					default:
+						return "在文件管理器中打开当前终端目录: " + dir
+					}
+				}).
+				Style(stRowBtn).
+				OnClick(a.OpenActiveTerminalDir)
 
 			ui.Button("+ 选目录新开").
 				Tooltip("选择任意项目目录并新建一个独立终端标签页").
@@ -1470,9 +1628,20 @@ func (a *App) terminalView() {
 				}).Children(func() {
 					ui.Dynamic(func() {
 						if errMsg := t.Err.Get(); errMsg != "" {
-							ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-								ui.Text(errMsg).Style(s.TextColor(s.Palette.Danger))
-								ui.Button("重试").Style(stRowBtn).OnClick(a.restartActiveTerminal)
+							ui.Column().Style(stFill, s.Align(s.Center), s.Justify(s.Center), s.Padding(24), s.Gap(10)).Children(func() {
+								ui.Text("终端启动失败").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Danger))
+								ui.Text(errMsg).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxWidth(560))
+								ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+									ui.PrimaryButton("选择其他目录启动").
+										Style(s.Padding(5, 12), s.Radius(7)).
+										OnClick(a.pickDirForActiveTab)
+									ui.Button("重试启动").
+										Style(stRowBtn).
+										OnClick(a.restartActiveTerminal)
+									ui.Button("关闭此标签").
+										Style(stGhostBtn).
+										OnClick(func() { a.closeTerminalTab(t.ID) })
+								})
 							})
 							return
 						}
