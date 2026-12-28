@@ -185,6 +185,8 @@ type App struct {
 
 	// Multi-Terminal signals (multiple tabs with independent workspace dirs, direct/proxy & memory)
 	termMu           sync.Mutex
+	pathSyncMu       sync.Mutex
+	clipFileSeq      atomic.Uint64
 	termCounter      int
 	termTabs         *ui.Signal[[]*TerminalTab]
 	activeTermID     *ui.Signal[string]
@@ -338,8 +340,9 @@ type App struct {
 	setCustomSurf     *ui.Signal[string]
 	setThemeRadius    *ui.Signal[float32]
 	setThemeDensity   *ui.Signal[string]
-	setTermInjectLLM  *ui.Signal[bool]
-	setTermFont       *ui.Signal[string]
+	setTermInjectLLM        *ui.Signal[bool]
+	setTermLargePasteToFile *ui.Signal[bool]
+	setTermFont             *ui.Signal[string]
 	setTermFontSize   *ui.Signal[float32]
 	setMinimizeToTray *ui.Signal[bool]
 	setCloseToTray    *ui.Signal[bool]
@@ -640,8 +643,9 @@ func New(homeDir string) (*App, error) {
 		setCustomSurf:     ui.NewSignal(cfg.CustomSurface),
 		setThemeRadius:    ui.NewSignal(cfg.ThemeRadius),
 		setThemeDensity:   ui.NewSignal(cfg.ThemeDensity),
-		setTermInjectLLM:  ui.NewSignal(cfg.TerminalInjectLLM),
-		setTermFont:       ui.NewSignal(cfg.TerminalFont),
+		setTermInjectLLM:        ui.NewSignal(cfg.TerminalInjectLLM),
+		setTermLargePasteToFile: ui.NewSignal(config.BoolOr(cfg.TerminalLargePasteToFile, true)),
+		setTermFont:             ui.NewSignal(cfg.TerminalFont),
 		setTermFontSize:   ui.NewSignal(cfg.TerminalFontSize),
 		setMinimizeToTray: ui.NewSignal(config.BoolOr(cfg.MinimizeToTray, true)),
 		setCloseToTray:    ui.NewSignal(config.BoolOr(cfg.CloseToTray, true)),
@@ -1101,6 +1105,15 @@ func (a *App) View() {
 		}
 		a.cfgMu.Lock()
 		a.cfg.TerminalInjectLLM = on
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+	ui.Watch(a.setTermLargePasteToFile.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.TerminalLargePasteToFile = config.BoolPtr(on)
 		_ = config.Save(a.HomeDir, a.cfg)
 		a.cfgMu.Unlock()
 	})

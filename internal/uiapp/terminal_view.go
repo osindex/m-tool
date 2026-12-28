@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
@@ -21,6 +23,7 @@ import (
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
+	"mcore/internal/devtools"
 	"mcore/internal/proxy"
 )
 
@@ -98,9 +101,10 @@ type TerminalTab struct {
 	CLITool   *ui.Signal[string]
 	MeshShare *ui.Signal[string] // "" (private/isolated) | "read" | "allow"
 	MemoryID  *ui.Signal[string]
-	Term      *ui.Signal[*terminal.Terminal]
-	Err       *ui.Signal[string]
-	viewEl    ui.Element
+	Term               *ui.Signal[*terminal.Terminal]
+	Err                *ui.Signal[string]
+	viewEl             ui.Element
+	forceRawPasteUntil time.Time
 }
 
 func (a *App) currentTerminalFont() terminal.Font {
@@ -193,96 +197,273 @@ func quotePathForTerminal(p string) string {
 	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
 
+const (
+	largePasteCharThreshold = 1500
+	largePasteLineThreshold = 20
+	psNativePasteMinChars   = 120
+)
+
+func pruneClipboardDir(dir string) {
+	// Prune old clipboard captures beyond 60 files so disk stays tidy.
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) <= 60 {
+		return
+	}
+	type fi struct {
+		name string
+		mod  time.Time
+	}
+	var list []fi
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		if info, ierr := e.Info(); ierr == nil {
+			list = append(list, fi{name: e.Name(), mod: info.ModTime()})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].mod.Before(list[j].mod) })
+	for i := 0; i < len(list)-60; i++ {
+		_ = os.Remove(filepath.Join(dir, list[i].name))
+	}
+}
+
 func (a *App) saveClipboardPNG(pngBytes []byte) (string, error) {
 	dir := filepath.Join(a.HomeDir, "clipboard")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("clip-%s.png", time.Now().Format("20060102-150405.000"))
-	name = strings.ReplaceAll(name, ".", "-")
-	name = strings.TrimSuffix(name, "-png") + ".png"
+	seq := a.clipFileSeq.Add(1)
+	name := fmt.Sprintf("clip-%s-%d.png", strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-"), seq)
 	outPath := filepath.Join(dir, name)
 	if err := os.WriteFile(outPath, pngBytes, 0o600); err != nil {
 		return "", err
 	}
-	// Prune old clipboard captures beyond 60 files so disk stays tidy.
-	if ents, err := os.ReadDir(dir); err == nil && len(ents) > 60 {
-		type fi struct {
-			name string
-			mod  time.Time
-		}
-		var list []fi
-		for _, e := range ents {
-			if e.IsDir() {
-				continue
-			}
-			if info, ierr := e.Info(); ierr == nil {
-				list = append(list, fi{name: e.Name(), mod: info.ModTime()})
-			}
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].mod.Before(list[j].mod) })
-		for i := 0; i < len(list)-60; i++ {
-			_ = os.Remove(filepath.Join(dir, list[i].name))
-		}
-	}
+	pruneClipboardDir(dir)
 	return outPath, nil
 }
 
-// ResolveClipboardPastePayload inspects clipboard transfer.Data (copied files, text, screenshot PNG, or URLs)
-// and returns the pasteable payload:
-//   - kind: "files" | "text" | "image" | "urls" | ""
-//   - payload: formatted text or saved screenshot path ready for terminal input
-func (a *App) ResolveClipboardPastePayload(d transfer.Data) (kind string, payload string, err error) {
-	// 1. Copied files from Explorer / Finder (CF_HDROP / FileList)
-	if files, ferr := d.Files(); ferr == nil && len(files) > 0 {
-		parts := make([]string, 0, len(files))
-		for _, f := range files {
-			if q := quotePathForTerminal(f); q != "" {
-				parts = append(parts, q)
+func (a *App) saveClipboardText(text string) (string, error) {
+	dir := filepath.Join(a.HomeDir, "clipboard")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	seq := a.clipFileSeq.Add(1)
+	name := fmt.Sprintf("paste-%s-%d.txt", strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-"), seq)
+	outPath := filepath.Join(dir, name)
+	if err := os.WriteFile(outPath, []byte(text), 0o600); err != nil {
+		return "", err
+	}
+	pruneClipboardDir(dir)
+	return outPath, nil
+}
+
+func forceRawPasteShortcutLabel() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "Cmd+Shift+V"
+	case "windows":
+		return "Ctrl+Shift+V"
+	default:
+		return "Ctrl+Alt+V"
+	}
+}
+
+// IsLargePasteText reports whether text exceeds the threshold where ConPTY char-by-char replay becomes slow.
+func IsLargePasteText(text string) bool {
+	if text == "" {
+		return false
+	}
+	if strings.Count(text, "\n") >= largePasteLineThreshold {
+		return true
+	}
+	return utf8.RuneCountInString(text) >= largePasteCharThreshold
+}
+
+// isAtPowerShellPrompt heuristically detects whether the terminal is currently sitting at a plain
+// Windows PowerShell prompt (where PSReadLine binds Ctrl+V / 0x16 to instant native Win32 clipboard paste).
+func isAtPowerShellPrompt(screenText, title string) bool {
+	lowTitle := strings.ToLower(strings.TrimSpace(title))
+	for _, tui := range []string{"claude", "codex", "agy", "antigravity", "vim", "nvim", "nano", "less", "ssh", "wsl", "bash", "zsh"} {
+		if strings.Contains(lowTitle, tui) {
+			return false
+		}
+	}
+	// Scan backwards from the end without copying or splitting the entire scrollback buffer.
+	end := len(screenText)
+	for end > 0 {
+		nl := strings.LastIndexByte(screenText[:end], '\n')
+		line := strings.TrimSpace(screenText[nl+1 : end])
+		if line != "" {
+			if !strings.HasPrefix(line, "PS ") {
+				return false
+			}
+			gt := strings.IndexByte(line, '>')
+			if gt < 0 {
+				return false
+			}
+			after := strings.TrimSpace(line[gt+1:])
+			if after != "" {
+				// Avoid firing 0x16 when a foreground interactive command was just typed on the prompt line.
+				firstTok := strings.ToLower(strings.Fields(after)[0])
+				for _, interactive := range []string{"ssh", "wsl", "bash", "zsh", "python", "python3", "node", "claude", "codex", "agy", "vim", "nvim", "nano", "cat", "more", "less"} {
+					if firstTok == interactive || firstTok == interactive+".exe" {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		if nl < 0 {
+			break
+		}
+		end = nl
+	}
+	return false
+}
+
+// PrepareTerminalTextPaste decides the fastest safe strategy for pasting plain text into tab:
+//   - "ps_native": on Windows at a plain PowerShell prompt, send Ctrl+V (0x16) so PSReadLine reads the
+//     OS clipboard directly in 0ms without ConPTY char-by-char translation.
+//   - "file": for large text (>= 1500 runes or >= 20 lines) when enabled and not forceRaw, persist to
+//     <HomeDir>/clipboard/paste-*.txt and paste the quoted file path in < 5ms.
+//   - "raw": let MyGo's native bracketed paste send text directly.
+func (a *App) PrepareTerminalTextPaste(tab *TerminalTab, text string, forceRaw bool) (mode string, payload string, err error) {
+	if text == "" {
+		return "raw", "", nil
+	}
+	if !forceRaw && runtime.GOOS == "windows" && tab != nil && strings.TrimSpace(tab.CLITool.Peek()) == "" {
+		if len(text) >= psNativePasteMinChars || strings.ContainsAny(text, "\r\n") {
+			if t := tab.Term.Peek(); t != nil && isAtPowerShellPrompt(t.Text(), t.Title()) {
+				return "ps_native", "", nil
 			}
 		}
-		if len(parts) > 0 {
-			return "files", strings.Join(parts, " "), nil
+	}
+	if !forceRaw && a.setTermLargePasteToFile.Peek() && IsLargePasteText(text) {
+		savedPath, serr := a.saveClipboardText(text)
+		if serr != nil {
+			return "", "", fmt.Errorf("保存大文本粘贴文件失败: %w", serr)
+		}
+		return "file", quotePathForTerminal(savedPath), nil
+	}
+	return "raw", text, nil
+}
+
+// ResolveClipboardPastePayload inspects clipboard transfer.Data (copied files, text, screenshot PNG, or URLs)
+// using a Formats() fast-path so plain-text pastes never trigger redundant HTML/RTF/image conversions.
+func (a *App) ResolveClipboardPastePayload(d transfer.Data) (kind string, payload string, err error) {
+	formats := d.Formats()
+	hasFormats := len(formats) > 0
+
+	// 1. Copied files from Explorer / Finder (CF_HDROP / FileList, or file:// URIList fallback)
+	if !hasFormats || slices.Contains(formats, transfer.FileList) || slices.Contains(formats, transfer.URIList) {
+		if files, ferr := d.Files(); ferr == nil && len(files) > 0 {
+			parts := make([]string, 0, len(files))
+			for _, f := range files {
+				if q := quotePathForTerminal(f); q != "" {
+					parts = append(parts, q)
+				}
+			}
+			if len(parts) > 0 {
+				return "files", strings.Join(parts, " "), nil
+			}
 		}
 	}
 
-	// 2. Plain text
-	if rawText, terr := d.Read(transfer.Text); terr == nil && len(rawText) > 0 {
-		return "text", string(rawText), nil
+	// 2. Plain text (short-circuit immediately before touching image/HTML/RTF formats)
+	if !hasFormats || slices.Contains(formats, transfer.Text) {
+		if rawText, terr := d.Read(transfer.Text); terr == nil && len(rawText) > 0 {
+			return "text", string(rawText), nil
+		}
 	}
 
 	// 3. Screenshot / copied image (PNG / DIB converted to PNG by MyGo) -> save locally and paste path
-	if pngBytes, perr := d.Read(transfer.PNG); perr == nil && len(pngBytes) > 0 {
-		savedPath, serr := a.saveClipboardPNG(pngBytes)
-		if serr != nil {
-			return "", "", fmt.Errorf("保存剪贴板截图失败: %w", serr)
+	if !hasFormats || slices.Contains(formats, transfer.PNG) {
+		if pngBytes, perr := d.Read(transfer.PNG); perr == nil && len(pngBytes) > 0 {
+			savedPath, serr := a.saveClipboardPNG(pngBytes)
+			if serr != nil {
+				return "", "", fmt.Errorf("保存剪贴板截图失败: %w", serr)
+			}
+			return "image", quotePathForTerminal(savedPath), nil
 		}
-		return "image", quotePathForTerminal(savedPath), nil
 	}
 
 	// 4. URLs fallback
-	if urls, uerr := d.URLs(); uerr == nil && len(urls) > 0 {
-		return "urls", strings.Join(urls, " "), nil
+	if !hasFormats || slices.Contains(formats, transfer.URIList) {
+		if urls, uerr := d.URLs(); uerr == nil && len(urls) > 0 {
+			return "urls", strings.Join(urls, " "), nil
+		}
 	}
 	return "", "", nil
 }
 
-// handleTerminalPaste intercepts Ctrl+V / Ctrl+Shift+V / Right-click Paste so copied files and
-// clipboard screenshots are automatically recognized and pasted as paths into agy/claude/codex/shell,
-// while plain text flows through MyGo's native bracketed paste.
+func (a *App) handleTerminalKey(tab *TerminalTab, mods ui.Modifiers, key ui.Key) bool {
+	if tab == nil || key != ui.KeyV {
+		return false
+	}
+	// Force-raw paste shortcut (distinct from the platform's default paste chord):
+	//   - Windows: Ctrl+Shift+V (default paste is Ctrl+V)
+	//   - macOS:   Cmd+Shift+V  (bound to ActionPaste in spawnTerminalPTY; default paste is Cmd+V)
+	//   - Linux:   Ctrl+Alt+V   (bound to ActionPaste in spawnTerminalPTY; default paste is Ctrl+Shift+V)
+	// OnKey fires immediately before terminal's ActionPaste invokes OnPaste in the same keyDown event;
+	// 400ms window safely bridges the two callbacks on the UI thread.
+	var isForceRaw bool
+	switch runtime.GOOS {
+	case "darwin":
+		isForceRaw = mods == ui.Super|ui.Shift
+	case "windows":
+		isForceRaw = mods == ui.Ctrl|ui.Shift
+	default:
+		isForceRaw = mods == ui.Ctrl|ui.Alt
+	}
+	if isForceRaw {
+		tab.forceRawPasteUntil = time.Now().Add(400 * time.Millisecond)
+	}
+	return false
+}
+
+// handleTerminalPaste intercepts Ctrl+V / Ctrl+Shift+V / Right-click Paste so:
+//   - copied files and screenshots are automatically pasted as paths;
+//   - PowerShell plain-text pastes use native Ctrl+V (0x16) bypassing ConPTY char-by-char lag;
+//   - large text pastes in AI CLI / TUI sessions save to a local file & paste its path in <5ms
+//     (Ctrl+Shift+V forces verbatim raw text paste).
 func (a *App) handleTerminalPaste(tab *TerminalTab, d transfer.Data) bool {
+	forceRaw := false
+	if tab != nil && !tab.forceRawPasteUntil.IsZero() {
+		forceRaw = time.Now().Before(tab.forceRawPasteUntil)
+		tab.forceRawPasteUntil = time.Time{}
+	}
 	kind, payload, err := a.ResolveClipboardPastePayload(d)
 	if err != nil {
 		a.toast(err.Error())
 		return true
 	}
-	if kind == "" || kind == "text" {
-		// Let MyGo's built-in paste handle plain text (with bracketed paste mode 2004).
+	if kind == "" {
 		return false
 	}
 	t := tab.Term.Peek()
 	if t == nil {
 		return false
+	}
+	if kind == "text" {
+		mode, out, perr := a.PrepareTerminalTextPaste(tab, payload, forceRaw)
+		if perr != nil {
+			a.toast(perr.Error())
+			return true
+		}
+		switch mode {
+		case "ps_native":
+			t.Send([]byte{0x16}) // Ctrl+V -> PSReadLine native instant clipboard paste
+			return true
+		case "file":
+			t.Paste(out)
+			lines := strings.Count(payload, "\n") + 1
+			a.toast(fmt.Sprintf("已将大文本 (%.1f KB / %d 行) 存为临时文件并粘贴路径（%s 可强制原文粘贴）", float64(len(payload))/1024.0, lines, forceRawPasteShortcutLabel()))
+			return true
+		default:
+			// Let MyGo's built-in paste handle short or forced-raw plain text (with bracketed paste mode 2004).
+			return false
+		}
 	}
 	t.Paste(payload)
 	switch kind {
@@ -311,7 +492,21 @@ func (a *App) PasteClipboardToActiveTerminal() {
 	if ctx == nil {
 		return
 	}
-	d := ctx.Clipboard().Data()
+	cb := ctx.Clipboard()
+	held := cb.Formats()
+	var d transfer.Data
+	switch {
+	case slices.Contains(held, transfer.FileList):
+		d = cb.Data(transfer.FileList)
+	case slices.Contains(held, transfer.URIList):
+		d = cb.Data(transfer.URIList, transfer.Text)
+	case slices.Contains(held, transfer.Text):
+		d = cb.Data(transfer.Text)
+	case slices.Contains(held, transfer.PNG):
+		d = cb.Data(transfer.PNG)
+	default:
+		d = cb.Data()
+	}
 	kind, payload, err := a.ResolveClipboardPastePayload(d)
 	if err != nil {
 		a.toast(err.Error())
@@ -320,6 +515,26 @@ func (a *App) PasteClipboardToActiveTerminal() {
 	if kind == "" || payload == "" {
 		a.toast("当前剪贴板为空（支持文本、截图图片与文件）")
 		return
+	}
+	if kind == "text" {
+		mode, out, perr := a.PrepareTerminalTextPaste(tab, payload, false)
+		if perr != nil {
+			a.toast(perr.Error())
+			return
+		}
+		switch mode {
+		case "ps_native":
+			t.Send([]byte{0x16})
+			a.focusActiveTerminal()
+			a.toast("已通过 PowerShell 原生剪贴板秒贴文本")
+			return
+		case "file":
+			t.Paste(out)
+			a.focusActiveTerminal()
+			lines := strings.Count(payload, "\n") + 1
+			a.toast(fmt.Sprintf("已将大文本 (%.1f KB / %d 行) 存为临时文件并粘贴路径", float64(len(payload))/1024.0, lines))
+			return
+		}
 	}
 	t.Paste(payload)
 	a.focusActiveTerminal()
@@ -398,19 +613,36 @@ func (a *App) BuildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 		}
 	}
 
-	// Ensure detected CLI tool directories (e.g. ~/.gemini/bin for agy) and manually bound DevTools
-	// directories (e.g. custom Python/Conda) are on PATH inside the terminal.
-	curPath := os.Getenv("PATH")
+	// Ensure live OS Registry PATH additions (installed after MCore started), detected CLI & DevTools
+	// directories (e.g. ~/.gemini/bin for agy, %APPDATA%\npm for claude/codex), and manual bindings
+	// are immediately present on PATH inside every newly spawned terminal without restarting MCore.
+	pathKey, curPath := currentProcessPathKV()
 	var extraDirs []string
-	lowerPath := strings.ToLower(curPath)
-	addExtraDir := func(dir string) {
-		dir = strings.TrimSpace(dir)
-		if dir != "" && !strings.Contains(lowerPath, strings.ToLower(dir)) {
-			extraDirs = append(extraDirs, dir)
-			lowerPath += string(os.PathListSeparator) + strings.ToLower(dir)
+	seenDirs := map[string]bool{}
+	for _, existing := range filepath.SplitList(curPath) {
+		existing = strings.TrimSpace(strings.Trim(existing, `"`))
+		if existing != "" {
+			seenDirs[pathEntryKey(existing)] = true
 		}
 	}
+	addExtraDir := func(dir string) {
+		dir = strings.TrimSpace(strings.Trim(dir, `"`))
+		if dir == "" {
+			return
+		}
+		key := pathEntryKey(dir)
+		if seenDirs[key] {
+			return
+		}
+		seenDirs[key] = true
+		extraDirs = append(extraDirs, dir)
+	}
 	for _, st := range a.cliStatuses.Peek() {
+		if st.Installed && st.BinaryPath != "" && st.ID != clitools.ToolEgo {
+			addExtraDir(filepath.Dir(st.BinaryPath))
+		}
+	}
+	for _, st := range a.devTools.Peek() {
 		if st.Installed && st.BinaryPath != "" {
 			addExtraDir(filepath.Dir(st.BinaryPath))
 		}
@@ -427,10 +659,143 @@ func (a *App) BuildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 			}
 		}
 	}
+	for _, liveDir := range devtools.LivePathDirs() {
+		addExtraDir(liveDir)
+	}
+	userHome, _ := a.getMeshState()
+	if userHome == "" {
+		userHome, _ = os.UserHomeDir()
+	}
+	if userHome != "" {
+		for _, cand := range []string{
+			filepath.Join(userHome, ".gemini", "bin"),
+			filepath.Join(userHome, ".local", "bin"),
+			filepath.Join(userHome, "scoop", "shims"),
+		} {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				addExtraDir(cand)
+			}
+		}
+	}
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		npmDir := filepath.Join(appData, "npm")
+		if info, err := os.Stat(npmDir); err == nil && info.IsDir() {
+			addExtraDir(npmDir)
+		}
+	}
 	if len(extraDirs) > 0 {
-		env = append(env, "PATH="+strings.Join(extraDirs, string(os.PathListSeparator))+string(os.PathListSeparator)+curPath)
+		// Use exact env key casing from os.Environ() (e.g. "Path" on Windows) so MyGo's
+		// case-sensitive terminal.environment() replaces the existing PATH in-place instead of duplicating it.
+		env = append(env, pathKey+"="+strings.Join(extraDirs, string(os.PathListSeparator))+string(os.PathListSeparator)+curPath)
 	}
 	return env, proxyActive
+}
+
+func pathEntryKey(dir string) string {
+	clean := filepath.Clean(strings.TrimSpace(strings.Trim(dir, `"`)))
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+// currentProcessPathKV returns the exact PATH key name (e.g. "Path" on Windows, "PATH" on Unix)
+// and value from os.Environ() so child env merges replace it cleanly without shadowing duplicates.
+func currentProcessPathKV() (key, val string) {
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "PATH") {
+			return k, v
+		}
+	}
+	return "PATH", os.Getenv("PATH")
+}
+
+// isStandardSystemPathDir prevents persisting standard OS directories (/usr/bin, System32, etc.)
+// into user shell profiles where prepending them ahead of $PATH would shadow Homebrew/nvm/pyenv.
+func isStandardSystemPathDir(dir string) bool {
+	clean := filepath.Clean(strings.TrimSpace(strings.Trim(dir, `"`)))
+	if clean == "" || clean == "." {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		low := strings.ToLower(clean)
+		winDir := strings.ToLower(filepath.Clean(os.Getenv("SystemRoot")))
+		if winDir != "" && (low == winDir || strings.HasPrefix(low, winDir+`\`)) {
+			return true
+		}
+		return false
+	}
+	switch clean {
+	case "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/local/sbin":
+		return true
+	}
+	return false
+}
+
+// syncInstalledDirsToPATH refreshes MCore's own process PATH with live OS PATH entries plus dirs
+// (and persists non-system dirs to User PATH when missing) so newly installed CLIs/DevTools work
+// immediately without restarting MCore. Serialized by pathSyncMu against concurrent installs.
+func (a *App) syncInstalledDirsToPATH(dirs []string) {
+	a.pathSyncMu.Lock()
+	defer a.pathSyncMu.Unlock()
+
+	pathKey, curPath := currentProcessPathKV()
+	existingSet := map[string]bool{}
+	for _, existing := range filepath.SplitList(curPath) {
+		if clean := strings.TrimSpace(strings.Trim(existing, `"`)); clean != "" {
+			existingSet[pathEntryKey(clean)] = true
+		}
+	}
+	liveSet := map[string]bool{}
+	for k := range existingSet {
+		liveSet[k] = true
+	}
+	for _, d := range devtools.LivePathDirs() {
+		if clean := strings.TrimSpace(strings.Trim(d, `"`)); clean != "" {
+			liveSet[pathEntryKey(clean)] = true
+		}
+	}
+
+	for _, dir := range dirs {
+		dir = strings.TrimSpace(strings.Trim(dir, `"`))
+		if dir == "" || isStandardSystemPathDir(dir) {
+			continue
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		key := pathEntryKey(dir)
+		if !liveSet[key] {
+			if err := devtools.AddDirToUserPATH(dir); err != nil {
+				a.post(func() { a.appendCLILog("提示：写入用户 PATH 跳过 (" + dir + "): " + err.Error()) })
+			} else {
+				liveSet[key] = true
+			}
+		}
+	}
+
+	var prepend []string
+	add := func(d string) {
+		d = strings.TrimSpace(strings.Trim(d, `"`))
+		if d == "" {
+			return
+		}
+		key := pathEntryKey(d)
+		if existingSet[key] {
+			return
+		}
+		existingSet[key] = true
+		prepend = append(prepend, d)
+	}
+	for _, d := range dirs {
+		add(d)
+	}
+	for _, d := range devtools.LivePathDirs() {
+		add(d)
+	}
+	if len(prepend) > 0 {
+		_ = os.Setenv(pathKey, strings.Join(prepend, string(os.PathListSeparator))+string(os.PathListSeparator)+curPath)
+	}
 }
 
 func (a *App) activeTerminalTab() *TerminalTab {
@@ -484,6 +849,21 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 	return a.createTerminalTabWithOpts(dir, a.termUseProxy.Peek(), "", "", "")
 }
 
+func extraTerminalKeybinds() []terminal.Keybind {
+	switch runtime.GOOS {
+	case "darwin":
+		return []terminal.Keybind{
+			{Mods: ui.Super | ui.Shift, Key: ui.KeyV, Action: terminal.ActionPaste},
+		}
+	case "windows":
+		return nil // Ctrl+V and Ctrl+Shift+V are already bound to ActionPaste in DefaultKeybinds
+	default:
+		return []terminal.Keybind{
+			{Mods: ui.Ctrl | ui.Alt, Key: ui.KeyV, Action: terminal.ActionPaste},
+		}
+	}
+}
+
 func (a *App) spawnTerminalPTY(tab *TerminalTab, dir string, env []string) (*terminal.Terminal, error) {
 	if err := validateTerminalDir(dir); err != nil {
 		return nil, err
@@ -493,7 +873,11 @@ func (a *App) spawnTerminalPTY(tab *TerminalTab, dir string, env []string) (*ter
 		Env:           env,
 		Font:          a.currentTerminalFont(),
 		ClipboardRead: terminal.ClipboardAllow,
+		Keybinds:      extraTerminalKeybinds(),
 		OnZoom:        a.handleTerminalZoom,
+		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
+			return a.handleTerminalKey(tab, mods, key)
+		},
 		OnPaste: func(d transfer.Data) bool {
 			return a.handleTerminalPaste(tab, d)
 		},

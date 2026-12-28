@@ -3,6 +3,7 @@ package uiapp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -294,6 +295,15 @@ func (a *App) InstallAndConfigureCLITool(id clitools.ToolID) {
 			a.setCLIToolEnvSkipped(id, false)
 		}
 		statuses := clitools.DetectAll(userHome)
+		var newDirs []string
+		if id != clitools.ToolEgo {
+			for _, st := range statuses {
+				if st.ID == id && st.Installed && st.BinaryPath != "" {
+					newDirs = append(newDirs, filepath.Dir(st.BinaryPath))
+				}
+			}
+		}
+		a.syncInstalledDirsToPATH(newDirs)
 		a.post(func() {
 			a.cliInstalling.Set("")
 			a.cliStatuses.Set(statuses)
@@ -302,8 +312,8 @@ func (a *App) InstallAndConfigureCLITool(id clitools.ToolID) {
 				a.toast(fmt.Sprintf("%s 已安装（配置写入失败）", id))
 				return
 			}
-			a.appendCLILog(fmt.Sprintf("已完成 %s 配置: %s", id, cfgPath))
-			a.toast(fmt.Sprintf("%s 一键安装并配置完成", id))
+			a.appendCLILog(fmt.Sprintf("已完成 %s 配置并同步终端 PATH: %s", id, cfgPath))
+			a.toast(fmt.Sprintf("%s 一键安装并配置完成（无需重启即可直接启动）", id))
 		})
 	}()
 }
@@ -356,13 +366,26 @@ func (a *App) InstallAllMissingCLITools() {
 		}
 
 		statuses := clitools.DetectAll(userHome)
+		var newDirs []string
+		installedSet := map[clitools.ToolID]bool{}
+		for _, id := range missing {
+			if id != clitools.ToolEgo {
+				installedSet[id] = true
+			}
+		}
+		for _, st := range statuses {
+			if installedSet[st.ID] && st.Installed && st.BinaryPath != "" {
+				newDirs = append(newDirs, filepath.Dir(st.BinaryPath))
+			}
+		}
+		a.syncInstalledDirsToPATH(newDirs)
 		a.post(func() {
 			a.cliInstalling.Set("")
 			a.cliStatuses.Set(statuses)
 			if len(failed) > 0 {
 				a.toast("部分安装失败: " + strings.Join(failed, ", "))
 			} else {
-				a.toast("所有缺失 CLI 工具已安装并配置完成")
+				a.toast("所有缺失 CLI 工具已安装并配置完成（无需重启即可使用）")
 			}
 		})
 	}()
@@ -395,6 +418,10 @@ func (a *App) LaunchEgoLite() {
 func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 	if id == clitools.ToolEgo && clitools.FindEgoBrowserApp(a.cliUserHome) != "" {
 		a.LaunchEgoLite()
+		return
+	}
+	if (id == clitools.ToolAgy || id == clitools.ToolClaude || id == clitools.ToolCodex) && a.resolveCLIBinary(id) == "" {
+		a.toast(fmt.Sprintf("未检测到 %s 可执行文件，请先在设置页安装或点击重新检测", id))
 		return
 	}
 	a.activeNav.Set(NavTerminal)

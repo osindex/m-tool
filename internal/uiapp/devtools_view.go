@@ -148,6 +148,15 @@ func (a *App) installDevTool(id devtools.ToolID) {
 		})
 		tools := devtools.DetectAllWithOverrides(home, a.devToolOverrides())
 		mirrors := devtools.DetectMirrors(home)
+		if err == nil {
+			var newDirs []string
+			for _, st := range tools {
+				if st.ID == id && st.Installed && st.BinaryPath != "" && !st.CustomBound {
+					newDirs = append(newDirs, filepath.Dir(st.BinaryPath))
+				}
+			}
+			a.syncInstalledDirsToPATH(newDirs)
+		}
 		a.post(func() {
 			a.devInstalling.Set("")
 			a.devTools.Set(tools)
@@ -157,7 +166,7 @@ func (a *App) installDevTool(id devtools.ToolID) {
 				a.toast(fmt.Sprintf("安装 %s 失败: %v", id, err))
 				return
 			}
-			a.toast(fmt.Sprintf("%s 安装完成", id))
+			a.toast(fmt.Sprintf("%s 安装完成（已同步环境 PATH，无需重启即可使用）", id))
 		})
 	}()
 }
@@ -167,13 +176,19 @@ func (a *App) fixDevToolPATH(st devtools.ToolStatus) {
 		return
 	}
 	dir := filepath.Dir(st.BinaryPath)
-	if err := devtools.AddDirToUserPATH(dir); err != nil {
-		a.toast("写入 PATH 失败: " + err.Error())
-		return
-	}
-	a.appendDevToolLog("已将目录写入用户 PATH: " + dir)
-	a.toast("已将 " + st.Name + " 写入用户 PATH（重启终端生效）")
-	a.refreshDevTools()
+	name := st.Name
+	go func() {
+		if err := devtools.AddDirToUserPATH(dir); err != nil {
+			a.post(func() { a.toast("写入 PATH 失败: " + err.Error()) })
+			return
+		}
+		a.syncInstalledDirsToPATH([]string{dir})
+		a.post(func() {
+			a.appendDevToolLog("已将目录写入用户 PATH 并刷新当前环境: " + dir)
+			a.toast("已将 " + name + " 写入用户 PATH 并即时生效（无需重启 MCore）")
+			a.refreshDevTools()
+		})
+	}()
 }
 
 func (a *App) activeProxyHTTPURL() string {

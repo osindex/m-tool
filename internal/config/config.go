@@ -62,8 +62,9 @@ type Config struct {
 	ProxyForceDomains      []string        `json:"proxy_force_domains,omitempty"`
 	AutoStartOnDrop        bool            `json:"auto_start_on_drop"`
 	TerminalUseProxy       bool            `json:"terminal_use_proxy"`
-	TerminalInjectLLM      bool            `json:"terminal_inject_llm,omitempty"`
-	TermSkipCLIEnv         []string        `json:"term_skip_cli_env,omitempty"`
+	TerminalInjectLLM        bool            `json:"terminal_inject_llm,omitempty"`
+	TerminalLargePasteToFile *bool           `json:"terminal_large_paste_to_file,omitempty"`
+	TermSkipCLIEnv           []string        `json:"term_skip_cli_env,omitempty"`
 	TerminalFont           string          `json:"terminal_font,omitempty"`
 	TerminalFontSize       float32         `json:"terminal_font_size,omitempty"`
 	SavedTerminals         []SavedTerminal `json:"saved_terminals,omitempty"`
@@ -211,9 +212,10 @@ func DefaultConfig() Config {
 		AutoStartOnDrop:        true,
 		AutoReconnect:          BoolPtr(true),
 		BackupCheckIntervalSec: 30,
-		TerminalUseProxy:       true,
-		TerminalInjectLLM:      false,
-		TerminalFont:           "",
+		TerminalUseProxy:         true,
+		TerminalInjectLLM:        false,
+		TerminalLargePasteToFile: BoolPtr(true),
+		TerminalFont:             "",
 		TerminalFontSize:       13,
 		CLIAutoApprove:         BoolPtr(true),
 		UpdateSource:           "osindex/m-tool",
@@ -315,6 +317,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.CLIAutoApprove == nil {
 		cfg.CLIAutoApprove = BoolPtr(true)
+	}
+	if cfg.TerminalLargePasteToFile == nil {
+		cfg.TerminalLargePasteToFile = BoolPtr(true)
 	}
 	if cfg.OpsUseProxy == nil {
 		cfg.OpsUseProxy = BoolPtr(true)

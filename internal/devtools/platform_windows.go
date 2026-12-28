@@ -22,6 +22,12 @@ func hideWindow(cmd *exec.Cmd) {
 	}
 }
 
+// LivePathDirs reads the current User and System PATH entries directly from Windows Registry
+// so tools installed after MCore started are immediately visible without restarting MCore.
+func LivePathDirs() []string {
+	return livePathDirs()
+}
+
 func livePathDirs() []string {
 	var dirs []string
 	readKey := func(root registry.Key, subkey string) {

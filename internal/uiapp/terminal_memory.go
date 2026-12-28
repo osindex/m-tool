@@ -3,8 +3,8 @@ package uiapp
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -24,16 +24,51 @@ func (a *App) persistSavedTerminals(list []config.SavedTerminal) {
 	a.cfgMu.Unlock()
 }
 
-func (a *App) buildCLICommand(id clitools.ToolID, resume bool) string {
-	cmd := string(id)
+func (a *App) resolveCLIBinary(id clitools.ToolID) string {
 	for _, st := range a.cliStatuses.Peek() {
 		if st.ID == id && st.BinaryPath != "" {
-			if _, err := exec.LookPath(string(id)); err != nil {
-				cmd = fmt.Sprintf("& \"%s\"", st.BinaryPath)
+			if info, err := os.Stat(st.BinaryPath); err == nil && !info.IsDir() {
+				return st.BinaryPath
 			}
-			break
 		}
 	}
+	// Live fallback: re-probe on disk + live Registry PATH in case the tool was just installed.
+	home, _ := a.getMeshState()
+	st := clitools.DetectOne(id, home, true)
+	if st.Installed && st.BinaryPath != "" {
+		detected := st
+		a.post(func() {
+			a.cliStatuses.Update(func(cur []clitools.ToolStatus) []clitools.ToolStatus {
+				out := append([]clitools.ToolStatus(nil), cur...)
+				updated := false
+				for i := range out {
+					if out[i].ID == id {
+						out[i] = detected
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					out = append(out, detected)
+				}
+				return out
+			})
+		})
+		return st.BinaryPath
+	}
+	return ""
+}
+
+func quotePowerShellSingle(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func quotePOSIXSingle(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (a *App) buildCLICommand(id clitools.ToolID, resume bool) string {
+	binPath := a.resolveCLIBinary(id)
 	autoApprove := a.cliAutoApprove.Peek()
 	var args []string
 	if resume {
@@ -41,10 +76,24 @@ func (a *App) buildCLICommand(id clitools.ToolID, resume bool) string {
 	} else {
 		args = clitools.LaunchArgs(id, autoApprove)
 	}
+	argSuffix := ""
 	if len(args) > 0 {
-		cmd = cmd + " " + strings.Join(args, " ")
+		argSuffix = " " + strings.Join(args, " ")
 	}
-	return cmd
+	if binPath == "" {
+		return string(id) + argSuffix
+	}
+	binDir := filepath.Dir(binPath)
+	if runtime.GOOS == "windows" {
+		// Refresh $env:PATH in-place inside even already-open PowerShell tabs and invoke the exact binary,
+		// so newly installed tools (agy/claude/codex) work immediately without restarting MCore or the tab.
+		dirQ := quotePowerShellSingle(binDir)
+		binQ := quotePowerShellSingle(binPath)
+		return fmt.Sprintf("if (($env:PATH -split ';') -notcontains %s) { $env:PATH = %s + ';' + $env:PATH }; & %s%s", dirQ, dirQ, binQ, argSuffix)
+	}
+	dirQ := quotePOSIXSingle(binDir)
+	binQ := quotePOSIXSingle(binPath)
+	return fmt.Sprintf(`case ":$PATH:" in *:%s:*) ;; *) export PATH=%s:"$PATH" ;; esac; %s%s`, dirQ, dirQ, binQ, argSuffix)
 }
 
 func cliToolBadgeLabel(cli string, resume bool) string {

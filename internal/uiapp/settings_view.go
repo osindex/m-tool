@@ -104,6 +104,7 @@ func (a *App) saveSettings() {
 	a.cfg.AutoStartOnDrop = a.proxyAutoStart.Peek()
 	a.cfg.TerminalUseProxy = a.termUseProxy.Peek()
 	a.cfg.TerminalInjectLLM = a.setTermInjectLLM.Peek()
+	a.cfg.TerminalLargePasteToFile = config.BoolPtr(a.setTermLargePasteToFile.Peek())
 	a.cfg.TerminalFont = strings.TrimSpace(a.setTermFont.Peek())
 	a.cfg.TerminalFontSize = clampTermFontSize(a.setTermFontSize.Peek())
 	a.cfg.ProxyDirs = append([]string(nil), a.setProxyDirs.Peek()...)
@@ -270,6 +271,14 @@ func (a *App) settingsView() {
 							ui.Text("关闭时不向终端写入 OPENAI_* / ANTHROPIC_*，避免覆盖 Claude Max OAuth 等原生登录态；开启后如检测到 ~/.claude/.credentials.json 仍自动跳过 ANTHROPIC_*").Style(stMuted)
 						})
 						ui.Switch(a.setTermInjectLLM, "").Label("终端注入 API 变量")
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("内置终端大文本自动存文件粘贴（消除逐字卡顿）").Style(s.FontSize(13))
+							ui.Text(fmt.Sprintf("粘贴超过 1500 字或 20 行的文本时自动瞬时保存为本地文件并粘贴路径（PowerShell 自动走原生剪贴板秒贴；按 %s 可强制原文粘贴）", forceRawPasteShortcutLabel())).Style(stMuted)
+						})
+						ui.Switch(a.setTermLargePasteToFile, "").Label("大文本自动存文件粘贴")
 					})
 				})
 

@@ -349,6 +349,9 @@ func candidatePaths(name, userHome string) []string {
 			dirs = append(dirs,
 				filepath.Join(localAppData, "Programs", "Antigravity"),
 				filepath.Join(localAppData, "Programs", "Antigravity", "bin"),
+				filepath.Join(localAppData, "Programs", "Antigravity IDE", "bin"),
+				filepath.Join(localAppData, "Programs", "antigravity-cli"),
+				filepath.Join(localAppData, "Microsoft", "WinGet", "Links"),
 				filepath.Join(localAppData, "Programs", "ego-lite"),
 				filepath.Join(localAppData, "Programs", "ego-lite", "resources", "bin"),
 				filepath.Join(localAppData, "Programs", "Ego Lite"),
@@ -478,6 +481,13 @@ func Install(ctx context.Context, id ToolID, proxyEnv []string, onLine func(stri
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		return fmt.Errorf("安装 %s 失败: %w", id, waitErr)
+	}
+	if id == ToolAgy || id == ToolClaude || id == ToolCodex {
+		bin := findBinary(string(id), userHome)
+		if bin == "" {
+			return fmt.Errorf("安装命令已结束，但未在本机找到 %s 可执行文件（请检查代理/网络状态或上方安装日志）", id)
+		}
+		emit(fmt.Sprintf("✓ 已定位 %s 可执行文件: %s", id, bin))
 	}
 	emit(fmt.Sprintf("✓ %s 安装完成", id))
 	return nil
