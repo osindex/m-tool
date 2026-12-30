@@ -930,18 +930,26 @@ func (a *App) CreateTerminalTab(dir string) *TerminalTab {
 }
 
 func extraTerminalKeybinds() []terminal.Keybind {
+	// Enable intuitive scrollback navigation across all platforms while keeping Performable=true
+	// so full-screen alternate-screen TUIs (vim, less, htop, etc.) still receive these keys directly.
+	// Bare Home/End are intentionally left to the PTY so PowerShell/bash/CLI line-editing cursor jumps keep working.
+	binds := []terminal.Keybind{
+		{Mods: 0, Key: ui.KeyPageUp, Action: terminal.ActionScrollPageUp, Performable: true},
+		{Mods: 0, Key: ui.KeyPageDown, Action: terminal.ActionScrollPageDown, Performable: true},
+		{Mods: ui.Shift, Key: ui.KeyHome, Action: terminal.ActionScrollToTop, Performable: true},
+		{Mods: ui.Shift, Key: ui.KeyEnd, Action: terminal.ActionScrollToBottom, Performable: true},
+		{Mods: ui.Ctrl, Key: ui.KeyHome, Action: terminal.ActionScrollToTop, Performable: true},
+		{Mods: ui.Ctrl, Key: ui.KeyEnd, Action: terminal.ActionScrollToBottom, Performable: true},
+	}
 	switch runtime.GOOS {
 	case "darwin":
-		return []terminal.Keybind{
-			{Mods: ui.Super | ui.Shift, Key: ui.KeyV, Action: terminal.ActionPaste},
-		}
+		binds = append(binds, terminal.Keybind{Mods: ui.Super | ui.Shift, Key: ui.KeyV, Action: terminal.ActionPaste})
 	case "windows":
-		return nil // Ctrl+V and Ctrl+Shift+V are already bound to ActionPaste in DefaultKeybinds
+		// Ctrl+V and Ctrl+Shift+V are already bound to ActionPaste in DefaultKeybinds.
 	default:
-		return []terminal.Keybind{
-			{Mods: ui.Ctrl | ui.Alt, Key: ui.KeyV, Action: terminal.ActionPaste},
-		}
+		binds = append(binds, terminal.Keybind{Mods: ui.Ctrl | ui.Alt, Key: ui.KeyV, Action: terminal.ActionPaste})
 	}
+	return binds
 }
 
 func (a *App) spawnTerminalPTY(tab *TerminalTab, dir string, env []string) (*terminal.Terminal, error) {

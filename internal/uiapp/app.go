@@ -288,13 +288,20 @@ type App struct {
 	chatDiffNoteInput   *ui.Signal[string]
 
 	// Code Editor & Diff signals
-	codeTab          *ui.Signal[int]
-	fileTreeRoots    *ui.Signal[[]*FileNode]
-	selectedFile     *ui.Signal[string]
-	expandedDirs     *ui.Set[string]
-	editorState      *ui.Signal[*editor.State]
-	editorSaved      string
-	editorSoftWrap   *ui.Signal[bool]
+	codeTab           *ui.Signal[int]
+	fileTreeRoots     *ui.Signal[[]*FileNode]
+	treeSelectedFile  *ui.Signal[string]
+	selectedFile      *ui.Signal[string]
+	expandedDirs      *ui.Set[string]
+	editorState       *ui.Signal[*editor.State]
+	editorSaved       string
+	editorScratchSeq     int
+	editorScratchName    *ui.Signal[string]
+	editorScratchLang    *ui.Signal[string]
+	editorDiscardConfirm time.Time
+	editorDiscardKey     string
+	editorSavingAs       atomic.Bool
+	editorSoftWrap    *ui.Signal[bool]
 	diffState        *ui.Signal[*editor.DiffState]
 	codeDragOver     *ui.Signal[bool]
 	codeShowChat     *ui.Signal[bool]
@@ -623,12 +630,15 @@ func New(homeDir string) (*App, error) {
 		chatDiffSplitPos:    ui.NewSignal[float32](540),
 		chatDiffNoteInput:   ui.NewSignal(""),
 
-		codeTab:          ui.NewSignal(0),
-		fileTreeRoots:    ui.NewSignalFunc([]*FileNode(nil), nil),
-		selectedFile:     ui.NewSignal(""),
+		codeTab:           ui.NewSignal(0),
+		fileTreeRoots:     ui.NewSignalFunc([]*FileNode(nil), nil),
+		treeSelectedFile:  ui.NewSignal(""),
+		selectedFile:      ui.NewSignal(""),
 		expandedDirs:     ui.NewSet[string](),
-		editorState:      ui.NewSignal[*editor.State](nil),
-		editorSoftWrap:   ui.NewSignal(true),
+		editorState:       ui.NewSignal[*editor.State](nil),
+		editorScratchName: ui.NewSignal(""),
+		editorScratchLang: ui.NewSignal(""),
+		editorSoftWrap:    ui.NewSignal(true),
 		diffState:        ui.NewSignal[*editor.DiffState](nil),
 		codeDragOver:     ui.NewSignal(false),
 		codeShowChat:     ui.NewSignal(true),
