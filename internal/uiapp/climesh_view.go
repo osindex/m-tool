@@ -132,9 +132,21 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 			reg = climesh.DetectRegistration(home)
 		}
 		var tasks []climesh.TaskRecord
+		var agyAccounts climesh.AgyAccountsStatus
+		var allToolAccts []climesh.ToolAccountsStatus
 		if mgr != nil {
 			tasks = mgr.ListTasks(20)
+			agyAccounts = mgr.AgyAccounts()
+			allToolAccts = mgr.AllToolAccounts()
 		}
+		extras := clitools.ListAllExtraAccounts(a.HomeDir)
+		var sumParts []string
+		for _, ts := range allToolAccts {
+			if s := ts.Summary(); s != "" {
+				sumParts = append(sumParts, fmt.Sprintf("%s: %s", ts.BaseTool, s))
+			}
+		}
+		combinedSummary := strings.Join(sumParts, "  |  ")
 		running := 0
 		for _, t := range tasks {
 			if t.Status == climesh.StatusRunning || t.Status == climesh.StatusQueued {
@@ -166,6 +178,10 @@ func (a *App) refreshCLIMeshWithReg(includeReg bool) {
 			a.meshHealth.Set(health)
 			a.meshTasks.Set(tasks)
 			a.meshLiveTabs.Set(liveTabs)
+			a.cliExtraAccounts.Set(extras)
+			a.cliAccountSummary.Set(combinedSummary)
+			a.agy2Ready.Set(agyAccounts.Agy2Ready)
+			a.agyAccountSummary.Set(agyAccounts.Summary())
 			if activeSel != selID && activeSel != "" && a.meshSelectedTaskID.Peek() == "" {
 				a.meshSelectedID.Store(activeSel)
 				a.meshSelectedTaskID.Set(activeSel)
@@ -263,16 +279,25 @@ func (a *App) RegisterCLIMesh() {
 	a.toast("已一键开启三端 CLI 互调（重启对应 CLI 即可生效）")
 }
 
-// UnregisterCLIMesh removes mcore-cli-mesh MCP & cli-mesh SKILL.md from agy, claude, and codex.
+// UnregisterCLIMesh removes mcore-cli-mesh MCP & cli-mesh SKILL.md from agy, claude, codex, and all extra account profiles.
 func (a *App) UnregisterCLIMesh() {
 	home, _ := a.getMeshState()
 	st, err := climesh.UnregisterAll(home)
 	a.meshReg.Set(st)
+	extraErr := climesh.UnregisterAllExtraProfiles(a.HomeDir)
+	if err != nil && extraErr != nil {
+		a.toast(fmt.Sprintf("卸载 CLI 互调失败: %v; 隔离账号: %v", err, extraErr))
+		return
+	}
 	if err != nil {
 		a.toast("卸载 CLI 互调失败: " + err.Error())
 		return
 	}
-	a.appendCLILog("已从 agy / claude / codex 移除 mcore-cli-mesh MCP 与 cli-mesh Skill")
+	if extraErr != nil {
+		a.toast("卸载隔离账号 CLI 互调失败: " + extraErr.Error())
+		return
+	}
+	a.appendCLILog("已从 agy / claude / codex 及所有隔离账号移除 mcore-cli-mesh MCP 与 cli-mesh Skill")
 	a.toast("已关闭三端 CLI 互调")
 }
 
@@ -441,7 +466,7 @@ func (a *App) cliMeshDrawer() {
 
 			// Coordinator v2 anti-ban limiter bar & protocol overview
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6)).Children(func() {
-				ui.Text("v2 守护协调器：自动路由三端 MCP、内置单端限流防封号、支持 agy/claude 常驻 stream-json 零冷启动复用与毫秒级事件推送。").Style(stMuted)
+				ui.Text("v2 守护协调器：自动路由三端 MCP、内置单端限流防封号、支持 claude 常驻 stream-json 零冷启动复用（agy/codex 自动续聊）与毫秒级事件推送。").Style(stMuted)
 				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 					ui.Text("限流保护:").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 					for _, preset := range []struct {
@@ -643,8 +668,7 @@ func (a *App) cliMeshDrawer() {
 
 			// Quick manual task dispatch bar
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-				for _, ag := range []string{string(clitools.ToolAgy), string(clitools.ToolClaude), string(clitools.ToolCodex)} {
-					target := ag
+				targetPill := func(target string) {
 					ui.Button(target).
 						Style(
 							stPillBtn,
@@ -657,6 +681,26 @@ func (a *App) cliMeshDrawer() {
 						).
 						OnClick(func() { a.meshTargetAgent.Set(target) })
 				}
+				ui.DynamicOn(func() string {
+					var b strings.Builder
+					for _, id := range a.cliExtraAccounts.Get() {
+						b.WriteString(string(id))
+						b.WriteByte('|')
+					}
+					return b.String()
+				}, func(_ string) {
+					extrasByBase := map[clitools.ToolID][]clitools.ToolID{}
+					for _, id := range a.cliExtraAccounts.Peek() {
+						base := clitools.BaseTool(id)
+						extrasByBase[base] = append(extrasByBase[base], id)
+					}
+					for _, base := range clitools.MultiAccountTools() {
+						targetPill(string(base))
+						for _, ex := range extrasByBase[base] {
+							targetPill(string(ex))
+						}
+					}
+				})
 				ui.TextInput(a.meshPromptDraft).
 					Placeholder("输入任务直接异步派发给目标 CLI（如：审查本次 git diff）").
 					OnSubmit(a.dispatchCLIMeshFromUI).
@@ -668,7 +712,7 @@ func (a *App) cliMeshDrawer() {
 					}
 					return "复用会话: 关"
 				}).
-					Tooltip("开启后 agy/claude 自动复用 30 分钟常驻双向 stream-json 进程池（最多 4 槽，零冷启动），codex 自动续聊；会话 ID 持久化落盘 sessions.json 跨重启保留上下文缓存").
+					Tooltip("开启后 claude 自动复用 30 分钟常驻双向 stream-json 进程池（最多 4 槽，零冷启动），agy/codex 自动续聊；会话 ID 持久化落盘 sessions.json 跨重启保留上下文缓存").
 					Style(
 						stRowBtn,
 						s.When(a.meshReuseSession,
@@ -689,6 +733,17 @@ func (a *App) cliMeshDrawer() {
 				ui.PrimaryButton("▶ 派单").
 					Style(s.Padding(4, 12), s.Radius(6), s.FontSize(11)).
 					OnClick(a.dispatchCLIMeshFromUI)
+			})
+
+			// Multi-account status across agy / claude / codex (active lane & quota cooldowns)
+			ui.Show(func() bool { return a.cliAccountSummary.Get() != "" }, func() {
+				ui.Text(func() string {
+					mode := "额度用尽自动切换"
+					if !a.agyAutoFailover.Get() {
+						mode = "自动切换已关闭"
+					}
+					return "多账号隔离（" + mode + "）：" + a.cliAccountSummary.Get()
+				}).Style(stMuted)
 			})
 
 			// Recent delegated task list (auto-refreshed every 1.5s, including external MCP calls)
@@ -740,6 +795,11 @@ func (a *App) cliMeshDrawer() {
 										ui.Text("⚡ 常驻流式").Style(stSoftSuccess)
 									case "resume":
 										ui.Text("♻ 续聊").Style(stSoftInfo)
+									}
+									if tk.FailoverFrom != "" {
+										ui.Text("⇄ " + tk.FailoverFrom + " 额度用尽 → " + tk.Account).Style(stSoftInfo)
+									} else if tk.Account != "" && tk.Account != tk.Agent {
+										ui.Text("账号 " + tk.Account).Style(stMuted)
 									}
 									if elapsed := formatMeshElapsed(tk); elapsed != "" {
 										ui.Text(elapsed).Style(stMuted)

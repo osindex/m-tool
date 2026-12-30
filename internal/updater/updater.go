@@ -20,7 +20,7 @@ import (
 
 const (
 	DefaultGitHubRepo  = "osindex/m-tool"
-	FallbackAppVersion = "0.2.6"
+	FallbackAppVersion = "0.2.7"
 )
 
 // ReleaseInfo describes an available remote release from GitHub Releases or a custom JSON manifest.
@@ -397,7 +397,7 @@ func DownloadAndApply(
 
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	if info.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
-		return ApplyResult{}, fmt.Errorf("更新包 SHA-256 校验失败（期望 %s，实际 %s）", info.ExpectedSHA256[:12], actualSHA[:12])
+		return ApplyResult{}, fmt.Errorf("更新包 SHA-256 校验失败（期望 %s，实际 %s）", shortPrefix(info.ExpectedSHA256, 12), shortPrefix(actualSHA, 12))
 	}
 
 	// Attempt atomic in-place replacement for portable ZIP builds.
@@ -597,4 +597,11 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	return out.Close()
+}
+
+func shortPrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

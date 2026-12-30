@@ -68,51 +68,107 @@ func quotePOSIXSingle(s string) string {
 }
 
 func (a *App) buildCLICommand(id clitools.ToolID, resume bool) string {
-	binPath := a.resolveCLIBinary(id)
+	base := clitools.BaseTool(id)
 	autoApprove := a.cliAutoApprove.Peek()
-	var args []string
 	if resume {
-		args = clitools.ResumeArgs(id, autoApprove)
-	} else {
-		args = clitools.LaunchArgs(id, autoApprove)
+		return a.buildCLIInvocation(id, clitools.ResumeArgs(base, autoApprove))
 	}
+	return a.buildCLIInvocation(id, clitools.LaunchArgs(base, autoApprove))
+}
+
+// buildCLIInvocation renders the shell line that runs id's binary with args in an embedded terminal.
+// For agy2 the account's environment applies to that one command only, so the tab's shell is unchanged.
+func (a *App) buildCLIInvocation(id clitools.ToolID, args []string) string {
+	base := clitools.BaseTool(id)
+	binPath := a.resolveCLIBinary(base)
 	argSuffix := ""
 	if len(args) > 0 {
 		argSuffix = " " + strings.Join(args, " ")
 	}
+	userHome, _ := a.getMeshState()
+	acctEnv := clitools.AccountEnv(id, a.HomeDir, userHome)
 	if binPath == "" {
-		return string(id) + argSuffix
+		// Even if binary resolution misses (e.g. saved terminal restored before PATH detection),
+		// ALWAYS wrap extra accounts in their isolated AccountEnv so they never fall back to primary credentials.
+		if len(acctEnv) == 0 {
+			return string(base) + argSuffix
+		}
+		if runtime.GOOS == "windows" {
+			return powerShellWithEnv(acctEnv, string(base)+argSuffix)
+		}
+		return formatPOSIXEnvInvocation(acctEnv, string(base), argSuffix)
 	}
 	binDir := filepath.Dir(binPath)
 	if runtime.GOOS == "windows" {
 		// Refresh $env:PATH in-place inside even already-open PowerShell tabs and invoke the exact binary,
 		// so newly installed tools (agy/claude/codex) work immediately without restarting MCore or the tab.
 		dirQ := quotePowerShellSingle(binDir)
-		binQ := quotePowerShellSingle(binPath)
-		return fmt.Sprintf("if (($env:PATH -split ';') -notcontains %s) { $env:PATH = %s + ';' + $env:PATH }; & %s%s", dirQ, dirQ, binQ, argSuffix)
+		invoke := "& " + quotePowerShellSingle(binPath) + argSuffix
+		if len(acctEnv) > 0 {
+			invoke = powerShellWithEnv(acctEnv, invoke)
+		}
+		return fmt.Sprintf("if (($env:PATH -split ';') -notcontains %s) { $env:PATH = %s + ';' + $env:PATH }; %s", dirQ, dirQ, invoke)
 	}
 	dirQ := quotePOSIXSingle(binDir)
-	binQ := quotePOSIXSingle(binPath)
-	return fmt.Sprintf(`case ":$PATH:" in *:%s:*) ;; *) export PATH=%s:"$PATH" ;; esac; %s%s`, dirQ, dirQ, binQ, argSuffix)
+	invoke := formatPOSIXEnvInvocation(acctEnv, binPath, argSuffix)
+	return fmt.Sprintf(`case ":$PATH:" in *:%s:*) ;; *) export PATH=%s:"$PATH" ;; esac; %s`, dirQ, dirQ, invoke)
+}
+
+// formatPOSIXEnvInvocation builds a POSIX/BSD/GNU-compatible `env` command line where every `-u KEY`
+// option strictly precedes all `KEY=VALUE` assignments (BSD/GNU env stops parsing options at the first
+// NAME=VALUE argument).
+func formatPOSIXEnvInvocation(acctEnv []string, binPath, argSuffix string) string {
+	var unsetArgs, setArgs []string
+	for _, kv := range acctEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+			if v == "" {
+				unsetArgs = append(unsetArgs, "-u", quotePOSIXSingle(k))
+			} else {
+				setArgs = append(setArgs, k+"="+quotePOSIXSingle(v))
+			}
+		}
+	}
+	invoke := quotePOSIXSingle(binPath) + argSuffix
+	if len(unsetArgs) == 0 && len(setArgs) == 0 {
+		return invoke
+	}
+	all := make([]string, 0, len(unsetArgs)+len(setArgs))
+	all = append(all, unsetArgs...)
+	all = append(all, setArgs...)
+	return "env " + strings.Join(all, " ") + " " + invoke
+}
+
+// powerShellWithEnv wraps invoke so the KEY=VALUE pairs in env are set (or removed when VALUE is "")
+// only while it runs, and previous values (or absence) are restored afterwards even if interrupted.
+func powerShellWithEnv(env []string, invoke string) string {
+	pairs := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			pairs = append(pairs, quotePowerShellSingle(k)+" = "+quotePowerShellSingle(v))
+		}
+	}
+	return "& { $n = @{ " + strings.Join(pairs, "; ") + " }; $o = @{}; " +
+		"foreach ($k in $n.Keys) { $o[$k] = [Environment]::GetEnvironmentVariable($k); " +
+		"if ($n[$k] -eq '') { Remove-Item \"Env:$k\" -ErrorAction SilentlyContinue } else { Set-Item \"Env:$k\" $n[$k] } }; " +
+		"try { " + invoke + " } finally { foreach ($k in $o.Keys) { " +
+		"if ($null -eq $o[$k]) { Remove-Item \"Env:$k\" -ErrorAction SilentlyContinue } else { Set-Item \"Env:$k\" $o[$k] } } } }"
+}
+
+// isAICLITool reports whether id is one of the AI CLIs (or an isolated account slot) MCore launches inside a terminal tab.
+func isAICLITool(id clitools.ToolID) bool {
+	_, _, ok := clitools.ParseAccountID(id)
+	return ok
 }
 
 func cliToolBadgeLabel(cli string, resume bool) string {
+	if base, slot, ok := clitools.ParseAccountID(clitools.ToolID(cli)); ok {
+		label := string(clitools.FormatAccountID(base, slot))
+		if resume {
+			return label + " 续聊"
+		}
+		return label
+	}
 	switch strings.ToLower(strings.TrimSpace(cli)) {
-	case string(clitools.ToolAgy):
-		if resume {
-			return "agy 续聊"
-		}
-		return "agy"
-	case string(clitools.ToolClaude):
-		if resume {
-			return "claude 续聊"
-		}
-		return "claude"
-	case string(clitools.ToolCodex):
-		if resume {
-			return "codex 续聊"
-		}
-		return "codex"
 	default:
 		return "纯终端"
 	}
@@ -434,7 +490,7 @@ func (a *App) OpenSavedTerminal(rec config.SavedTerminal, resume bool) *Terminal
 	}
 
 	cliID := clitools.ToolID(strings.TrimSpace(rec.CLITool))
-	if cliID == clitools.ToolAgy || cliID == clitools.ToolClaude || cliID == clitools.ToolCodex {
+	if isAICLITool(cliID) {
 		cmd := a.buildCLICommand(cliID, resume)
 		go func(target *TerminalTab, launchCmd string) {
 			// Give the freshly spawned shell a brief moment to initialize before sending the resume command.

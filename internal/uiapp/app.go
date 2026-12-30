@@ -30,23 +30,26 @@ import (
 	"mcore/internal/memory"
 	"mcore/internal/notes"
 	"mcore/internal/opsagent"
+	"mcore/internal/plugin"
 	"mcore/internal/proxy"
 	"mcore/internal/studio"
 	"mcore/internal/updater"
 )
 
-// Nav section IDs (10 focused modules, no login gate).
+// Nav section IDs (11 focused modules + dynamic plugin workspaces, no login gate).
 const (
-	NavProxy    = "proxy"
-	NavChat     = "chat"
-	NavOpsDebug = "ops-debug"
-	NavMemory   = "memory"
-	NavTerminal = "terminal"
-	NavLanShare = "lanshare"
-	NavDevTools = "devtools"
-	NavStudio   = "studio"
-	NavCode     = "code"
-	NavSettings = "settings"
+	NavProxy        = "proxy"
+	NavChat         = "chat"
+	NavOpsDebug     = "ops-debug"
+	NavMemory       = "memory"
+	NavTerminal     = "terminal"
+	NavLanShare     = "lanshare"
+	NavDevTools     = "devtools"
+	NavStudio       = "studio"
+	NavCode         = "code"
+	NavMarket       = "market"
+	NavSettings     = "settings"
+	NavPluginPrefix = "plugin:"
 )
 
 // StudioChatTurn represents one turn in the Image Studio prompt assistant.
@@ -100,6 +103,7 @@ type App struct {
 	notesEditingID *ui.Signal[string]
 	notesEditDraft *ui.Signal[string]
 	notesDragOver  *ui.Signal[bool]
+	termDragOver   *ui.Signal[bool]
 
 	// Multi-CLI Mesh v2 (Coordinator Daemon + Warm Stream-JSON Worker Pool + Anti-Abuse Limiter)
 	meshStateMu             sync.Mutex
@@ -126,6 +130,15 @@ type App struct {
 	meshLiveTabs            *ui.Signal[[]climesh.LiveTerminalInfo]
 	meshLiveTargetID        *ui.Signal[string]
 	meshLivePromptDraft     *ui.Signal[string]
+
+	// Multi-account isolation & quota failover state across agy / claude / codex
+	cliExtraAccounts   *ui.Signal[[]clitools.ToolID]
+	cliAccountSummary  *ui.Signal[string]
+	cliAccountChecking *ui.Signal[string]
+	agy2Ready          *ui.Signal[bool]
+	agyAccountSummary  *ui.Signal[string]
+	agyAutoFailover    *ui.Signal[bool]
+	agyChecking        *ui.Signal[bool]
 
 	// Thread-safe shadow registry of live PTY terminals (read by CoordinatorDaemon HTTP handlers off-UI)
 	termBridgeMu       sync.Mutex
@@ -205,11 +218,13 @@ type App struct {
 	openPathHook     func(string) error
 
 	// AI CLI Tools (codex / agy / claude / ego-lite) detection & one-click install/config signals
-	cliStatuses    *ui.Signal[[]clitools.ToolStatus]
-	cliInstalling  *ui.Signal[string]
-	cliLogs        *ui.Signal[[]string]
-	cliAutoApprove *ui.Signal[bool]
-	cliUserHome    string
+	cliStatuses         *ui.Signal[[]clitools.ToolStatus]
+	cliInstalling       *ui.Signal[string]
+	cliLogs             *ui.Signal[[]string]
+	cliAutoApprove      *ui.Signal[bool]
+	cliDisableTelemetry *ui.Signal[bool]
+	cliTelemetryApplied *ui.Signal[bool]
+	cliUserHome         string
 
 	// Developer Toolchain & Mirror Acceleration signals
 	devTab        *ui.Signal[int]
@@ -387,9 +402,11 @@ type App struct {
 	memPollCancel     context.CancelFunc
 	memSyncingFlag    atomic.Bool
 	memExtractingFlag atomic.Bool
-	memSearch         *ui.Signal[string]
-	memSourceFilter   *ui.Signal[string]
-	memScopeFilter    *ui.Signal[string]
+	memSearch          *ui.Signal[string]
+	memSourceFilter    *ui.Signal[string]
+	memScopeFilter     *ui.Signal[string]
+	memIncludeInactive *ui.Signal[bool]
+	memHooksStatus     *ui.Signal[memory.MemoryHooksStatus]
 	memHits           *ui.Signal[[]memory.SearchHit]
 	memStats          *ui.Signal[memory.SyncStats]
 	memSelectedKind   *ui.Signal[string]
@@ -445,6 +462,28 @@ type App struct {
 	opsSnippetClient  *ui.Signal[string]
 	opsSnippetReveal  *ui.Signal[bool]
 	opsSyncStatus     *ui.Signal[string]
+
+	// Open-Source Public-Repo Plugin Marketplace & Dynamic Bundle Runtime
+	plugins          *plugin.Manager
+	pluginCatalog    *ui.Signal[plugin.Catalog]
+	pluginInstalled  *ui.Signal[[]plugin.InstalledPlugin]
+	pluginPanels     *ui.Signal[[]plugin.PanelSpec]
+	pluginCatalogURL *ui.Signal[string]
+	pluginTab        *ui.Signal[int] // 0=发现插件 | 1=已安装 | 2=原生面板
+	pluginSearch     *ui.Signal[string]
+	pluginCatFilter  *ui.Signal[string]
+	pluginStatus     *ui.Signal[string]
+	pluginRefreshing  *ui.Signal[bool]
+	pluginRevision    *ui.Signal[int]
+	pluginPanelsBusy  atomic.Bool
+	bundleOpMu        sync.Mutex
+	bundleMu          sync.Mutex
+	bundleEpochs      map[string]uint64
+	bundleLastExtOpen time.Time
+	bundleInstances   map[string]*plugin.BundleInstance
+	bundleStarting   map[string]bool
+	bundleErrors     map[string]string
+	bundleRevision   *ui.Signal[int]
 }
 
 // New initializes config, proxy manager, catalog, and reactive UI signals.
@@ -530,10 +569,12 @@ func New(homeDir string) (*App, error) {
 		editingMemName:    ui.NewSignal(""),
 		termMemRevision:   ui.NewSignal(0),
 		termSkipCLIEnv:    ui.NewSignalFunc(append([]string(nil), cfg.TermSkipCLIEnv...), slices.Equal),
-		cliStatuses:       ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
-		cliInstalling:     ui.NewSignal(""),
-		cliLogs:           ui.NewSignalFunc([]string(nil), slices.Equal),
-		cliAutoApprove:    ui.NewSignal(config.BoolOr(cfg.CLIAutoApprove, true)),
+		cliStatuses:         ui.NewSignalFunc([]clitools.ToolStatus(nil), nil),
+		cliInstalling:       ui.NewSignal(""),
+		cliLogs:             ui.NewSignalFunc([]string(nil), slices.Equal),
+		cliAutoApprove:      ui.NewSignal(config.BoolOr(cfg.CLIAutoApprove, true)),
+		cliDisableTelemetry: ui.NewSignal(config.BoolOr(cfg.CLIDisableTelemetry, true)),
+		cliTelemetryApplied: ui.NewSignal(false),
 		devTab:            ui.NewSignal(0),
 		devTools:          ui.NewSignalFunc([]devtools.ToolStatus(nil), nil),
 		devMirrors:        ui.NewSignalFunc([]devtools.MirrorStatus(nil), nil),
@@ -669,6 +710,7 @@ func New(homeDir string) (*App, error) {
 		notesEditingID: ui.NewSignal(""),
 		notesEditDraft: ui.NewSignal(""),
 		notesDragOver:  ui.NewSignal(false),
+		termDragOver:   ui.NewSignal(false),
 
 		meshMgr:             climesh.NewManager(homeDir, ""),
 		meshReg:             ui.NewSignalFunc(climesh.RegistrationStatus{}, nil),
@@ -685,6 +727,13 @@ func New(homeDir string) (*App, error) {
 		meshLiveTabs:        ui.NewSignalFunc([]climesh.LiveTerminalInfo(nil), nil),
 		meshLiveTargetID:    ui.NewSignal(""),
 		meshLivePromptDraft: ui.NewSignal(""),
+		cliExtraAccounts:    ui.NewSignalFunc(clitools.ListAllExtraAccounts(homeDir), nil),
+		cliAccountSummary:   ui.NewSignal(""),
+		cliAccountChecking:  ui.NewSignal(""),
+		agy2Ready:           ui.NewSignal(clitools.Agy2Initialized(homeDir) || len(clitools.ListAccounts(homeDir, clitools.ToolAgy)) > 1),
+		agyAccountSummary:   ui.NewSignal(""),
+		agyAutoFailover:     ui.NewSignal(config.BoolOr(cfg.AgyAutoFailover, true)),
+		agyChecking:         ui.NewSignal(false),
 		termShadows:         make(map[string]*termShadowEntry),
 		activeTermSends:     make(map[string]string),
 		recentTermSends:     make(map[string]time.Time),
@@ -696,9 +745,11 @@ func New(homeDir string) (*App, error) {
 		updateDismissedVer:  ui.NewSignal(""),
 		updateLastChecked:   ui.NewSignal(""),
 
-		memSearch:       ui.NewSignal(""),
-		memSourceFilter: ui.NewSignal("all"),
-		memScopeFilter:  ui.NewSignal("all"),
+		memSearch:          ui.NewSignal(""),
+		memSourceFilter:    ui.NewSignal("all"),
+		memScopeFilter:     ui.NewSignal("all"),
+		memIncludeInactive: ui.NewSignal(false),
+		memHooksStatus:     ui.NewSignalFunc(memory.MemoryHooksStatus{}, nil),
 		memHits:         ui.NewSignalFunc([]memory.SearchHit(nil), nil),
 		memStats:        ui.NewSignalFunc(memory.SyncStats{}, nil),
 		memSelectedKind: ui.NewSignal(""),
@@ -749,6 +800,22 @@ func New(homeDir string) (*App, error) {
 		opsSnippetClient:  ui.NewSignal("antigravity"),
 		opsSnippetReveal:  ui.NewSignal(false),
 		opsSyncStatus:     ui.NewSignal(""),
+
+		pluginCatalog:    ui.NewSignalFunc(plugin.BuiltinCatalog(), nil),
+		pluginInstalled:  ui.NewSignalFunc([]plugin.InstalledPlugin(nil), nil),
+		pluginPanels:     ui.NewSignalFunc([]plugin.PanelSpec(nil), nil),
+		pluginCatalogURL: ui.NewSignal(cfg.PluginCatalogURL),
+		pluginTab:        ui.NewSignal(0),
+		pluginSearch:     ui.NewSignal(""),
+		pluginCatFilter:  ui.NewSignal("全部"),
+		pluginStatus:     ui.NewSignal(""),
+		pluginRefreshing: ui.NewSignal(false),
+		pluginRevision:   ui.NewSignal(0),
+		bundleEpochs:     make(map[string]uint64),
+		bundleInstances:  make(map[string]*plugin.BundleInstance),
+		bundleStarting:   make(map[string]bool),
+		bundleErrors:     make(map[string]string),
+		bundleRevision:   ui.NewSignal(0),
 	}
 
 	a.proxyMgr = proxy.NewManager(homeDir, func(snap proxy.Snapshot) {
@@ -771,6 +838,13 @@ func New(homeDir string) (*App, error) {
 		ProxyDomains:  cfg.ProxyForceDomains,
 	})
 
+	if pm, perr := plugin.NewManager(homeDir); perr == nil {
+		a.plugins = pm
+		a.plugins.SetProxyFunc(a.pluginProxyFunc())
+		a.initPluginBundleBridge()
+		a.RefreshPluginsUI()
+	}
+
 	a.memAppCtx, a.memAppCancel = context.WithCancel(context.Background())
 	a.memEngine = memory.NewEngine(homeDir, a.cliUserHome)
 	a.memWebSync = memory.NewWebSyncServer(a.memEngine)
@@ -784,6 +858,7 @@ func New(homeDir string) (*App, error) {
 		})
 	})
 	a.memWebSyncToken.Set(a.memWebSync.Token())
+	a.memHooksStatus.Set(memory.DetectMemoryHooks(a.cliUserHome))
 	a.refreshMemoryView()
 
 	a.termUseProxyFlag.Store(cfg.TerminalUseProxy)
@@ -840,6 +915,9 @@ func (a *App) InitialTheme() string {
 // ProxyManager exposes the proxy manager for tests and integrations.
 func (a *App) ProxyManager() *proxy.Manager { return a.proxyMgr }
 
+// Plugins exposes the app plugin manager for tests and integrations.
+func (a *App) Plugins() *plugin.Manager { return a.plugins }
+
 // Close cleanly stops any running proxy (restoring system proxy), LAN engine, terminal, tray icon, and studio tasks.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
@@ -866,6 +944,9 @@ func (a *App) Close() {
 		}
 		a.closeGitProxy()
 		a.closeOpsClient()
+		if a.plugins != nil {
+			a.plugins.Close()
+		}
 		a.closeAllTerminals()
 		a.UnregisterToggleHotkey()
 		a.UnregisterNotesHotkey()
@@ -1129,6 +1210,17 @@ func (a *App) View() {
 		a.cfgMu.Unlock()
 	})
 
+	// Persist the agy / agy2 quota failover toggle (read from config by the CLI Mesh on each dispatch).
+	ui.Watch(a.agyAutoFailover.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.AgyAutoFailover = config.BoolPtr(on)
+		_ = config.Save(a.HomeDir, a.cfg)
+		a.cfgMu.Unlock()
+	})
+
 	// Persist selected node ID and sync tray menu.
 	ui.Watch(a.selectedNodeID.Get, func(id, prev string) {
 		if id == "" || id == prev {
@@ -1237,8 +1329,14 @@ func (a *App) mainAreaView() {
 						a.studioView()
 					case NavCode:
 						a.codeAndDiffView()
+					case NavMarket:
+						a.marketView()
 					case NavSettings:
 						a.settingsView()
+					default:
+						if strings.HasPrefix(nav, NavPluginPrefix) {
+							a.pluginWorkspaceView(strings.TrimPrefix(nav, NavPluginPrefix))
+						}
 					}
 				})
 			})
@@ -1287,6 +1385,7 @@ func (a *App) SetWorkspaceDir(chosen string) {
 	a.reloadWorkspaceTree()
 	a.reloadProxyCatalog()
 	a.refreshMemoryView()
+	a.refreshPluginPanels()
 }
 
 func (a *App) pickWorkspaceDir() {

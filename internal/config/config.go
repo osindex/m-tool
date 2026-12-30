@@ -69,6 +69,8 @@ type Config struct {
 	TerminalFontSize       float32         `json:"terminal_font_size,omitempty"`
 	SavedTerminals         []SavedTerminal `json:"saved_terminals,omitempty"`
 	CLIAutoApprove         *bool           `json:"cli_auto_approve,omitempty"`
+	CLIDisableTelemetry    *bool           `json:"cli_disable_telemetry,omitempty"`
+	AgyAutoFailover        *bool           `json:"agy_auto_failover,omitempty"` // switch between agy and agy2 when one runs out of quota (default on)
 	ProxyDirs              []string        `json:"proxy_dirs,omitempty"`
 	ImportedFiles          []string        `json:"imported_files,omitempty"`
 	HiddenProxyNodeIDs     []string        `json:"hidden_proxy_node_ids,omitempty"`
@@ -88,6 +90,9 @@ type Config struct {
 
 	// Update source (GitHub "owner/repo" or custom manifest URL).
 	UpdateSource string `json:"update_source,omitempty"`
+
+	// Open-source Public Repository Plugin Catalog source(s) (comma/newline-separated: "owner/repo", "owner/repo@branch", or https://.../market-catalog.json).
+	PluginCatalogURL string `json:"plugin_catalog_url,omitempty"`
 
 	// Unified Local Memory Library & isolated Chrome/Edge extension Web Sync bridge.
 	MemoryWebSyncEnabled bool `json:"memory_web_sync_enabled,omitempty"`
@@ -218,7 +223,9 @@ func DefaultConfig() Config {
 		TerminalFont:             "",
 		TerminalFontSize:       13,
 		CLIAutoApprove:         BoolPtr(true),
+		CLIDisableTelemetry:    BoolPtr(true),
 		UpdateSource:           "osindex/m-tool",
+		PluginCatalogURL:       "https://raw.githubusercontent.com/osindex/m-tool/main/market-catalog.json",
 		MemoryWebSyncPort:      19477,
 		WorkspaceDir:           cwd,
 		Theme:                  "system",
@@ -285,6 +292,9 @@ func Load(homeDir string) (Config, error) {
 	if cfg.UpdateSource == "" {
 		cfg.UpdateSource = def.UpdateSource
 	}
+	if cfg.PluginCatalogURL == "" {
+		cfg.PluginCatalogURL = def.PluginCatalogURL
+	}
 	if cfg.MemoryWebSyncPort < 1024 || cfg.MemoryWebSyncPort > 65535 {
 		cfg.MemoryWebSyncPort = def.MemoryWebSyncPort
 	}
@@ -317,6 +327,9 @@ func Load(homeDir string) (Config, error) {
 	}
 	if cfg.CLIAutoApprove == nil {
 		cfg.CLIAutoApprove = BoolPtr(true)
+	}
+	if cfg.CLIDisableTelemetry == nil {
+		cfg.CLIDisableTelemetry = BoolPtr(true)
 	}
 	if cfg.TerminalLargePasteToFile == nil {
 		cfg.TerminalLargePasteToFile = BoolPtr(true)

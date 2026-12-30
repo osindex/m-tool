@@ -24,6 +24,7 @@ var DefaultNavOrder = []string{
 	NavDevTools,
 	NavStudio,
 	NavCode,
+	NavMarket,
 }
 
 func navDisplayLabel(id string) string {
@@ -46,6 +47,8 @@ func navDisplayLabel(id string) string {
 		return "图片编辑"
 	case NavCode:
 		return "代码编辑"
+	case NavMarket:
+		return "插件市场"
 	default:
 		return id
 	}
@@ -268,10 +271,71 @@ func (a *App) sidebarView() {
 										ui.Show(func() bool { return a.missingDevToolCount() > 0 }, func() {
 											ui.Text(func() string { return fmt.Sprintf("缺%d", a.missingDevToolCount()) }).Style(stSoftWarning)
 										})
+									case NavMarket:
+										ui.Show(func() bool { return a.enabledPluginCount() > 0 }, func() {
+											ui.Text(func() string { return fmt.Sprintf("%d", a.enabledPluginCount()) }).Style(stSoftInfo)
+										})
 									}
 								})
 							})
 					}
+				})
+			})
+
+			// Dynamically mounted sidebar entries for enabled installed plugins (bundle / native workspace).
+			ui.Show(func() bool {
+				for _, it := range a.pluginInstalled.Get() {
+					if it.Enabled && it.Manifest.HasSidebarWorkspace() {
+						return true
+					}
+				}
+				return false
+			}, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10, 4, 10)).Children(func() {
+						ui.Text("已装插件").Style(stSectionCaps)
+					})
+					ui.DynamicOn(func() string {
+						var b strings.Builder
+						for _, it := range a.pluginInstalled.Get() {
+							if it.Enabled && it.Manifest.HasSidebarWorkspace() {
+								b.WriteString(it.Manifest.ID)
+								b.WriteByte(':')
+								b.WriteString(it.Manifest.Name)
+								b.WriteByte('|')
+							}
+						}
+						return b.String()
+					}, func(_ string) {
+						for _, item := range a.pluginInstalled.Peek() {
+							if !item.Enabled || !item.Manifest.HasSidebarWorkspace() {
+								continue
+							}
+							it := item
+							navID := NavPluginPrefix + it.Manifest.ID
+							ui.Button("").
+								Label("◆ "+it.Manifest.Name).
+								Style(
+									stSessionRow,
+									s.When(func() bool { return a.activeNav.Get() == navID }, stNavActiveInk),
+								).
+								OnClick(func() {
+									a.refreshPluginPanels()
+									a.activeNav.Set(navID)
+								}).
+								Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+											ui.Icon(icNavPlugin).Style(s.Width(14), s.Height(14))
+											ui.Text(it.Manifest.Name).Style(s.FontSize(12))
+										})
+										if it.Manifest.Runtime == "bundle" {
+											ui.Text("包").Style(stSoftMuted)
+										}
+									})
+								})
+						}
+					})
 				})
 			})
 

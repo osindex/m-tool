@@ -183,18 +183,94 @@ func (a *App) focusActiveTerminal() {
 	}
 }
 
+func isSafeUnquotedTerminalPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		switch {
+		case isAlpha, isDigit, c == '/', c == ':', c == '.', c == '_', c == '-', c == '+':
+		case c == '\\' && runtime.GOOS == "windows":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func quotePathForTerminal(p string) string {
+	// Always strip ALL C0 (< 0x20), DEL (0x7f), and C1 (0x80..0x9f) control characters unconditionally
+	// so dropped or pasted filenames can never inject newlines, ^U/^O, or terminal escape sequences.
+	p = strings.Map(func(c rune) rune {
+		if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+			return -1
+		}
+		return c
+	}, p)
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
-	if !strings.ContainsAny(p, " \t'\"&|<>()^;$`") {
+	if isSafeUnquotedTerminalPath(p) {
 		return p
 	}
 	if runtime.GOOS == "windows" {
-		return "'" + strings.ReplaceAll(p, "'", "''") + "'"
+		// PowerShell treats ASCII ' and Unicode smart single quotes (‘ ’ ‚ ‛) as string delimiters;
+		// double every variant inside a single-quoted literal so no crafted filename can escape.
+		repl := strings.NewReplacer(
+			"'", "''",
+			"\u2018", "\u2018\u2018",
+			"\u2019", "\u2019\u2019",
+			"\u201a", "\u201a\u201a",
+			"\u201b", "\u201b\u201b",
+		)
+		return "'" + repl.Replace(p) + "'"
 	}
 	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
+
+// FormatDroppedPathsForTerminal formats one or more OS file/folder paths into a safe, space-separated
+// shell-quoted string suitable for pasting into the embedded terminal without executing a newline.
+func FormatDroppedPathsForTerminal(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if q := quotePathForTerminal(p); q != "" {
+			parts = append(parts, q)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// HandleDroppedTerminalFiles pastes dragged file or folder paths directly into the active terminal tab
+// (creating a terminal tab first if none is open yet). Uses bracketed paste without pressing Enter.
+func (a *App) HandleDroppedTerminalFiles(paths []string) {
+	a.termDragOver.Set(false)
+	payload := FormatDroppedPathsForTerminal(paths)
+	if payload == "" {
+		return
+	}
+	tab := a.ensureActiveTerminal()
+	if tab == nil {
+		return
+	}
+	t := tab.Term.Peek()
+	if t == nil {
+		a.toast("当前终端尚未就绪，请先启动终端后再拖入文件")
+		return
+	}
+	t.Paste(payload)
+	a.focusActiveTerminal()
+	if len(paths) == 1 {
+		a.toast("已拖入路径到终端: " + filepath.Base(strings.TrimSpace(paths[0])))
+		return
+	}
+	a.toast(fmt.Sprintf("已拖入 %d 个文件/目录路径到终端", len(paths)))
 }
 
 const (
@@ -579,10 +655,14 @@ func (a *App) BuildTerminalEnv(useProxy bool) (env []string, proxyActive bool) {
 	// and skip ANTHROPIC_* when local Claude OAuth credentials (~/.claude/.credentials.json) exist.
 	a.cfgMu.Lock()
 	injectLLM := a.cfg.TerminalInjectLLM
+	disableTelemetry := config.BoolOr(a.cfg.CLIDisableTelemetry, true)
 	apiKey := strings.TrimSpace(a.cfg.APIKey)
 	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.BaseURL), "/")
 	skipList := append([]string(nil), a.cfg.TermSkipCLIEnv...)
 	a.cfgMu.Unlock()
+	if disableTelemetry {
+		env = append(env, clitools.TerminalTelemetryOptOutEnv()...)
+	}
 	if injectLLM {
 		skipCodex := false
 		cliHome, _ := a.getMeshState()
@@ -1389,8 +1469,26 @@ func (a *App) activeTermUsesProxy() bool {
 }
 
 func (a *App) terminalView() {
-	ui.Column().Style(stPane).Children(func() {
-		a.topBar("终端", func() {
+	ui.Column().
+		Style(stPane).
+		OnFileDragOver(func(over bool) { a.termDragOver.Set(over) }).
+		OnFileDrop(a.HandleDroppedTerminalFiles).
+		Children(func() {
+			ui.Show(a.termDragOver, func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(6, 16),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(s.Palette.Selection),
+					s.BorderWidth(0, 0, 2, 0),
+					s.BorderColor(s.Palette.Accent),
+				).Children(func() {
+					ui.Text("📂 松开鼠标即可将文件或文件夹路径直接粘贴到当前终端").
+						Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+				})
+			})
+			a.topBar("终端", func() {
 			// Per-Tab Direct vs Proxy Terminal Mode Switcher (never restarts active session).
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 				ui.Button("○ 直连环境").
@@ -1835,9 +1933,19 @@ func (a *App) terminalView() {
 						fmt.Fprintf(&b, "%s:%v:%v|", st.ID, st.Installed, st.Configured)
 					}
 					b.WriteString(a.cliInstalling.Get())
+					b.WriteString("|extra:")
+					for _, ex := range a.cliExtraAccounts.Get() {
+						b.WriteString(string(ex))
+						b.WriteByte(',')
+					}
 					return b.String()
 				}, func(_ string) {
 					installing := a.cliInstalling.Peek()
+					extrasByBase := map[clitools.ToolID][]clitools.ToolID{}
+					for _, ex := range a.cliExtraAccounts.Peek() {
+						base := clitools.BaseTool(ex)
+						extrasByBase[base] = append(extrasByBase[base], ex)
+					}
 					for _, item := range a.cliStatuses.Peek() {
 						st := item
 						if st.Installed {
@@ -1845,6 +1953,13 @@ func (a *App) terminalView() {
 								Tooltip("在当前激活的终端标签页中启动 "+st.Name+" ("+st.BinaryPath+")").
 								Style(stPillBtn, s.BorderColor(s.Palette.Success)).
 								OnClick(func() { a.LaunchCLIToolInTerminal(st.ID) })
+							for _, exID := range extrasByBase[st.ID] {
+								acct := exID
+								ui.Button("▶ "+string(acct)).
+									Tooltip("以隔离账号 "+string(acct)+" 在当前终端标签页中启动 "+st.Name+"（独立登录与额度）").
+									Style(stPillBtn, s.BorderColor(s.Palette.Success)).
+									OnClick(func() { a.LaunchCLIToolInTerminal(acct) })
+							}
 						} else {
 							label := "+ 一键安装 " + string(st.ID)
 							if installing == string(st.ID) || installing == "all" {

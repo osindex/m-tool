@@ -33,6 +33,12 @@ var (
 	// Code Editor
 	icNavCode = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 4.75-3 3.25 3 3.25M10.5 4.75l3 3.25-3 3.25M9 3.25l-2 9.5"/></svg>`))
 
+	// Plugin Market (4-module geometric grid with active corner block)
+	icNavMarket = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.1"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1.1"/><rect x="9" y="9" width="4.75" height="4.75" rx="1.1"/><path d="M11.375 2.5v4.25M9.25 4.625h4.25"/></svg>`))
+
+	// Dynamic Plugin Workspace entry (geometric diamond module)
+	icNavPlugin = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.25 13.5 8 8 13.75 2.5 8 8 2.25Z"/><circle cx="8" cy="8" r="1.5"/></svg>`))
+
 	// Settings
 	icNavSettings = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.25"/><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.75 3.75l1.05 1.05M11.2 11.2l1.05 1.05M12.25 3.75 11.2 4.8M4.8 11.2l-1.05 1.05"/></svg>`))
 
@@ -60,6 +66,8 @@ func navIconFor(id string) *ui.SVG {
 		return icNavStudio
 	case NavCode:
 		return icNavCode
+	case NavMarket:
+		return icNavMarket
 	case NavSettings:
 		return icNavSettings
 	default:

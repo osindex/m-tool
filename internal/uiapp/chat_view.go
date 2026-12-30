@@ -394,6 +394,11 @@ func (a *App) SendChatPrompt(prompt string, attachedPaths []string) {
 		sysPrompt = "你是 MCore 的专业 AI 编程与对话助手。你可以直接读取、搜索和编辑当前工作区的文件并运行命令验证。回答简洁清晰，修改代码前先确认上下文。"
 	}
 	fullSys := fmt.Sprintf("%s\n\n当前工作区目录: %s", sysPrompt, wsDir)
+	if a.plugins != nil {
+		if skills := strings.TrimSpace(a.plugins.SkillPrompts()); skills != "" {
+			fullSys += "\n\n" + skills
+		}
+	}
 	if editorCtx := a.buildActiveEditorContext(); editorCtx != "" {
 		fullSys += "\n\n" + editorCtx
 	}

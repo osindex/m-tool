@@ -47,8 +47,9 @@ type Engine struct {
 	homeDir  string
 	userHome string
 
-	saveMu sync.Mutex
-	mu     sync.RWMutex
+	saveMu     sync.Mutex
+	vaultGitMu sync.Mutex
+	mu         sync.RWMutex
 
 	cards            map[string]MemoryCard
 	convs            map[string]ConversationRecord
@@ -271,20 +272,27 @@ func computeConvHash(title string, turns []Turn) string {
 }
 
 func cardToIndexDoc(c MemoryCard) indexDoc {
+	c.Status = NormalizeCardStatus(c.Status)
+	if c.ContentSHA256 == "" {
+		c.ContentSHA256 = ComputeCardSHA256(c)
+	}
 	return buildIndexDoc(indexDoc{
-		key:        "card:" + c.ID,
-		kind:       "card",
-		id:         c.ID,
-		source:     "card",
-		category:   c.Category,
-		scope:      c.Scope,
-		title:      c.Title,
-		body:       c.Content,
-		workspace:  c.Workspace,
-		tags:       c.Tags,
-		pinned:     c.Pinned,
-		mcpVisible: c.MCPVisible,
-		updatedAt:  c.UpdatedAt,
+		key:           "card:" + c.ID,
+		kind:          "card",
+		id:            c.ID,
+		source:        "card",
+		category:      c.Category,
+		status:        c.Status,
+		scope:         c.Scope,
+		title:         c.Title,
+		body:          c.Content,
+		workspace:     c.Workspace,
+		vaultPath:     c.VaultPath,
+		contentSHA256: c.ContentSHA256,
+		tags:          c.Tags,
+		pinned:        c.Pinned,
+		mcpVisible:    c.MCPVisible,
+		updatedAt:     c.UpdatedAt,
 	})
 }
 
@@ -417,6 +425,16 @@ func (e *Engine) loadCardsFromDiskLocked() {
 			continue
 		}
 		c.Workspace = CanonicalWorkspace(c.Workspace)
+		c.Status = NormalizeCardStatus(c.Status)
+		if c.Revision <= 0 {
+			c.Revision = 1
+		}
+		if c.ContentSHA256 == "" {
+			c.ContentSHA256 = ComputeCardSHA256(c)
+		}
+		if c.VaultPath == "" {
+			c.VaultPath = cardVaultRelPath(c)
+		}
 		e.cards[c.ID] = c
 		e.docs["card:"+c.ID] = cardToIndexDoc(c)
 	}
@@ -700,22 +718,116 @@ func (e *Engine) removeConvFileLocked(memDir, id string) error {
 	return nil
 }
 
-// UpsertCard creates or updates a structured MemoryCard, updates BM25 index, and persists atomically.
+// UpsertCard creates or updates a structured MemoryCard, updates BM25 index, syncs Markdown vault, and persists atomically.
 func (e *Engine) UpsertCard(in MemoryCard) (MemoryCard, error) {
-	return e.upsertCardInternal(in, false)
+	out, err := e.SaveCardChecked(in, SaveCardOptions{})
+	return out.Card, err
 }
 
 // UpsertCardCrossProcess reloads cards.json under an interprocess file lock before mutating,
 // preventing concurrent standalone MCP processes from clobbering each other's writes.
 func (e *Engine) UpsertCardCrossProcess(in MemoryCard) (MemoryCard, error) {
-	return e.upsertCardInternal(in, true)
+	out, err := e.SaveCardChecked(in, SaveCardOptions{CrossProcess: true})
+	return out.Card, err
 }
 
-func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (MemoryCard, error) {
+// FindSimilarCards detects existing active cards in the same scope/workspace that closely resemble
+// a pending write (prewrite reconciliation, inspired by Mote).
+func (e *Engine) FindSimilarCards(title, content, scope, workspace, excludeID string, limit int) []SimilarCardMatch {
+	if limit <= 0 {
+		limit = 3
+	}
+	e.mu.RLock()
+	out := e.findSimilarCardsLocked(title, content, scope, workspace, excludeID, limit, false)
+	e.mu.RUnlock()
+	return out
+}
+
+func (e *Engine) findSimilarCardsLocked(title, content, scope, workspace, excludeID string, limit int, forMCP bool) []SimilarCardMatch {
+	queryToks := uniqueTokens(Tokenize(title + " " + truncateRunes(content, 240)))
+	if len(queryToks) == 0 {
+		return nil
+	}
+	qSet := make(map[string]bool, len(queryToks))
+	for _, tk := range queryToks {
+		qSet[tk] = true
+	}
+	ws := CanonicalWorkspace(workspace)
+	lowTitle := strings.ToLower(strings.TrimSpace(title))
+
+	var matches []SimilarCardMatch
+	for _, c := range e.cards {
+		if c.ID == excludeID || IsInactiveStatus(c.Status) {
+			continue
+		}
+		if forMCP && !c.MCPVisible {
+			continue
+		}
+		if scope == ScopeGlobal {
+			if c.Scope != ScopeGlobal {
+				continue
+			}
+		} else if forMCP {
+			if c.Scope != ScopeGlobal && (ws == "" || !isCanonicalWithin(c.Workspace, ws)) {
+				continue
+			}
+		} else if ws != "" && c.Scope != ScopeGlobal && !isCanonicalWithin(c.Workspace, ws) && !isCanonicalWithin(ws, c.Workspace) {
+			continue
+		}
+		candToks := uniqueTokens(Tokenize(c.Title + " " + truncateRunes(c.Content, 240)))
+		if len(candToks) == 0 {
+			continue
+		}
+		inter := 0
+		for _, tk := range candToks {
+			if qSet[tk] {
+				inter++
+			}
+		}
+		union := len(qSet) + len(candToks) - inter
+		sim := 0.0
+		if union > 0 {
+			sim = float64(inter) / float64(union)
+		}
+		if lowTitle != "" && strings.EqualFold(strings.TrimSpace(c.Title), lowTitle) {
+			sim = 1.0
+		}
+		if sim >= 0.35 {
+			sha := c.ContentSHA256
+			if sha == "" {
+				sha = ComputeCardSHA256(c)
+			}
+			matches = append(matches, SimilarCardMatch{
+				ID:            c.ID,
+				Title:         c.Title,
+				Category:      c.Category,
+				Status:        NormalizeCardStatus(c.Status),
+				Scope:         c.Scope,
+				ContentSHA256: sha,
+				Similarity:    float64(int(sim*100)) / 100.0,
+				Snippet:       makeSnippet(c.Content, title, 120),
+			})
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Similarity != matches[j].Similarity {
+			return matches[i].Similarity > matches[j].Similarity
+		}
+		return matches[i].ID < matches[j].ID
+	})
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches
+}
+
+// SaveCardChecked creates or updates a MemoryCard with optional CAS optimistic locking (ExpectedSHA256),
+// prewrite deduplication hints (CheckDuplicates), lifecycle Status, monotonic Revision, and Markdown Vault sync.
+func (e *Engine) SaveCardChecked(in MemoryCard, opts SaveCardOptions) (SaveCardOutcome, error) {
 	in.Title = truncateRunes(in.Title, maxCardTitleRunes)
 	in.Content = truncateRunes(in.Content, maxCardContentRunes)
 	if in.Title == "" && in.Content == "" {
-		return MemoryCard{}, fmt.Errorf("记忆标题和内容不能同时为空")
+		return SaveCardOutcome{}, fmt.Errorf("记忆标题和内容不能同时为空")
 	}
 	if in.Title == "" {
 		in.Title = truncateRunes(strings.Split(in.Content, "\n")[0], 64)
@@ -723,12 +835,16 @@ func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (Memory
 	if in.Content == "" {
 		in.Content = in.Title
 	}
-	switch strings.ToLower(strings.TrimSpace(in.Category)) {
+	rawCategory := strings.ToLower(strings.TrimSpace(in.Category))
+	switch rawCategory {
 	case CategoryRule, CategoryDecision, CategoryPreference, CategoryBugfix, CategoryCheckpoint:
-		in.Category = strings.ToLower(strings.TrimSpace(in.Category))
+		in.Category = rawCategory
 	default:
 		in.Category = CategoryDecision
 	}
+	rawStatus := strings.ToLower(strings.TrimSpace(in.Status))
+	rawTagsNil := in.Tags == nil
+	in.Status = NormalizeCardStatus(rawStatus)
 	switch strings.ToLower(strings.TrimSpace(in.Scope)) {
 	case ScopeGlobal:
 		in.Scope = ScopeGlobal
@@ -748,10 +864,11 @@ func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (Memory
 		}
 	}
 	in.Tags = cleanTags
-	if strings.TrimSpace(in.ID) == "" {
+	isNewID := strings.TrimSpace(in.ID) == ""
+	if isNewID {
 		in.ID = fmt.Sprintf("mem-%d-%s", time.Now().UnixMilli(), randomHex(3))
 	} else if err := ValidateRecordID(in.ID); err != nil {
-		return MemoryCard{}, err
+		return SaveCardOutcome{}, err
 	}
 	if in.UpdatedAt <= 0 {
 		in.UpdatedAt = time.Now().Unix()
@@ -764,35 +881,115 @@ func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (Memory
 	defer e.saveMu.Unlock()
 	memDir, err := e.ensureSafeMemoryDirLocked()
 	if err != nil {
-		return MemoryCard{}, err
+		return SaveCardOutcome{}, err
 	}
 	unlock, err := e.acquireInterprocessLockLocked(memDir)
 	if err != nil {
-		return MemoryCard{}, err
+		return SaveCardOutcome{}, err
 	}
 	defer unlock()
-	e.reloadCardsIfChangedLocked()
-	if e.cardsLoadErr != nil {
-		return MemoryCard{}, e.cardsLoadErr
-	}
-
-	if reloadUnderLock {
+	if opts.CrossProcess {
+		// Only reload cards.json under lock (never clobber manifest/fileCursor owned by SyncAllLocal).
 		e.mu.Lock()
-		e.loadFromDiskLocked()
+		e.loadCardsFromDiskLocked()
 		e.mu.Unlock()
 	} else {
-		// Always merge external cross-process card updates (e.g. standalone MCP during daemon hiccup) before writing!
 		e.reloadCardsIfChangedLocked()
 	}
 	if e.cardsLoadErr != nil {
-		return MemoryCard{}, e.cardsLoadErr
+		return SaveCardOutcome{}, e.cardsLoadErr
 	}
 
 	e.mu.Lock()
-	// Snapshot previous state for rollback if disk write fails.
 	prevCard, hadPrev := e.cards[in.ID]
-	var evictedCards []MemoryCard
 
+	// Revalidate live Markdown vault file before CAS & authorization checks so external Obsidian/editor
+	// edits are respected and memory_get -> memory_save always compare against the same live hash.
+	if hadPrev && prevCard.VaultPath != "" {
+		if diskCard, ok := e.readLiveVaultCard(prevCard.ID, prevCard.VaultPath); ok {
+			prevCard.Title = diskCard.Title
+			prevCard.Content = diskCard.Content
+			prevCard.Status = diskCard.Status
+			prevCard.Category = diskCard.Category
+			prevCard.Scope = diskCard.Scope
+			prevCard.Workspace = diskCard.Workspace
+			prevCard.Tags = diskCard.Tags
+			prevCard.MCPVisible = diskCard.MCPVisible
+			prevCard.ContentSHA256 = diskCard.ContentSHA256
+		}
+	}
+
+	// Enforce strict MCP ownership, visibility, scope immutability, and mandatory CAS on updates.
+	if opts.ForMCP && hadPrev {
+		if !prevCard.MCPVisible {
+			e.mu.Unlock()
+			return SaveCardOutcome{}, fmt.Errorf("记忆卡片 %s 未对 MCP 开放，禁止修改", in.ID)
+		}
+		if prevCard.Scope == ScopeGlobal {
+			if !opts.AllowGlobalWrite {
+				e.mu.Unlock()
+				return SaveCardOutcome{}, fmt.Errorf("后台子任务（HOP>=1）禁止修改 global 全局记忆卡片 %s", in.ID)
+			}
+			if in.Scope != ScopeGlobal {
+				e.mu.Unlock()
+				return SaveCardOutcome{}, fmt.Errorf("禁止将全局记忆卡片 %s 降级修改为 workspace 作用域（请显式传 scope=\"global\"）", in.ID)
+			}
+		} else {
+			callerWS := CanonicalWorkspace(opts.CallerWorkspace)
+			if callerWS == "" || !isCanonicalWithin(prevCard.Workspace, callerWS) {
+				e.mu.Unlock()
+				return SaveCardOutcome{}, fmt.Errorf("记忆卡片 %s 不属于当前工作区，禁止跨项目覆盖", in.ID)
+			}
+			if in.Scope != ScopeWorkspace {
+				e.mu.Unlock()
+				return SaveCardOutcome{}, fmt.Errorf("禁止通过 MCP 将项目记忆卡片 %s 跨作用域迁移至 global", in.ID)
+			}
+		}
+		if strings.TrimSpace(opts.ExpectedSHA256) == "" {
+			e.mu.Unlock()
+			return SaveCardOutcome{}, fmt.Errorf("通过 MCP 更新既有记忆卡片 %s 必须提供 expected_sha256（请先调用 memory_get 获取最新哈希）", in.ID)
+		}
+		if opts.PreserveStatus && rawStatus == "" {
+			in.Status = NormalizeCardStatus(prevCard.Status)
+		}
+		if opts.PreserveTags && rawTagsNil {
+			in.Tags = append([]string(nil), prevCard.Tags...)
+		}
+		if opts.PreserveCategory && rawCategory == "" {
+			in.Category = prevCard.Category
+		}
+		if opts.PreservePinned {
+			in.Pinned = prevCard.Pinned
+		}
+	}
+
+	// Enforce CAS optimistic lock if caller supplied expected_sha256.
+	if exp := strings.TrimSpace(opts.ExpectedSHA256); exp != "" {
+		if !hadPrev {
+			e.mu.Unlock()
+			return SaveCardOutcome{}, fmt.Errorf("CAS 写入失败：未找到待更新的记忆卡片 %s", in.ID)
+		}
+		curSHA := prevCard.ContentSHA256
+		if curSHA == "" {
+			curSHA = ComputeCardSHA256(prevCard)
+		}
+		if !strings.EqualFold(exp, curSHA) {
+			e.mu.Unlock()
+			return SaveCardOutcome{}, CardConflictError{
+				ID:              in.ID,
+				ExpectedSHA256:  exp,
+				CurrentSHA256:   curSHA,
+				CurrentRevision: prevCard.Revision,
+			}
+		}
+	}
+
+	var similar []SimilarCardMatch
+	if opts.CheckDuplicates && !hadPrev {
+		similar = e.findSimilarCardsLocked(in.Title, in.Content, in.Scope, in.Workspace, in.ID, 3, opts.ForMCP)
+	}
+
+	var evictedCards []MemoryCard
 	if in.Pinned {
 		pinnedCount := 0
 		for id, c := range e.cards {
@@ -802,8 +999,20 @@ func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (Memory
 		}
 		if pinnedCount >= maxPinnedCards {
 			e.mu.Unlock()
-			return MemoryCard{}, fmt.Errorf("置顶记忆卡片已达上限 (%d)，请先取消部分置顶", maxPinnedCards)
+			return SaveCardOutcome{}, fmt.Errorf("置顶记忆卡片已达上限 (%d)，请先取消部分置顶", maxPinnedCards)
 		}
+	}
+
+	if hadPrev {
+		in.Revision = max(prevCard.Revision, 1) + 1
+	} else {
+		in.Revision = 1
+	}
+	in.ContentSHA256 = ComputeCardSHA256(in)
+	in.VaultPath = cardVaultRelPath(in)
+	oldVaultPath := ""
+	if hadPrev {
+		oldVaultPath = prevCard.VaultPath
 	}
 
 	e.cards[in.ID] = in
@@ -830,7 +1039,6 @@ func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (Memory
 	e.mu.Unlock()
 
 	if err := e.persistCardsLocked(memDir); err != nil {
-		// Roll back in-memory mutation so disk & memory stay consistent.
 		e.mu.Lock()
 		if hadPrev {
 			e.cards[in.ID] = prevCard
@@ -844,9 +1052,33 @@ func (e *Engine) upsertCardInternal(in MemoryCard, reloadUnderLock bool) (Memory
 			e.docs["card:"+ec.ID] = cardToIndexDoc(ec)
 		}
 		e.mu.Unlock()
-		return MemoryCard{}, err
+		return SaveCardOutcome{}, err
 	}
-	return in, nil
+	if verr := e.syncCardToVaultLocked(in, oldVaultPath); verr != nil {
+		e.mu.Lock()
+		if hadPrev {
+			e.cards[in.ID] = prevCard
+			e.docs["card:"+in.ID] = cardToIndexDoc(prevCard)
+		} else {
+			delete(e.cards, in.ID)
+			delete(e.docs, "card:"+in.ID)
+		}
+		for _, ec := range evictedCards {
+			e.cards[ec.ID] = ec
+			e.docs["card:"+ec.ID] = cardToIndexDoc(ec)
+		}
+		e.mu.Unlock()
+		_ = e.persistCardsLocked(memDir)
+		return SaveCardOutcome{}, verr
+	}
+	for _, ec := range evictedCards {
+		e.removeCardFromVaultLocked(ec)
+	}
+	return SaveCardOutcome{
+		Card:         in,
+		Created:      !hadPrev,
+		SimilarCards: similar,
+	}, nil
 }
 
 // DeleteCard removes a memory card by ID atomically.
@@ -888,6 +1120,9 @@ func (e *Engine) DeleteCard(id string) error {
 		}
 		return err
 	}
+	if had {
+		e.removeCardFromVaultLocked(prev)
+	}
 	return nil
 }
 
@@ -919,6 +1154,16 @@ func (e *Engine) ToggleCardPin(id string) (MemoryCard, error) {
 		return MemoryCard{}, fmt.Errorf("未找到记忆卡片 %s", id)
 	}
 	c := prev
+	if c.VaultPath != "" {
+		if diskCard, dok := e.readLiveVaultCard(c.ID, c.VaultPath); dok {
+			c.Title = diskCard.Title
+			c.Content = diskCard.Content
+			c.Status = diskCard.Status
+			c.Category = diskCard.Category
+			c.Tags = diskCard.Tags
+			c.MCPVisible = diskCard.MCPVisible
+		}
+	}
 	c.Pinned = !c.Pinned
 	if c.Pinned {
 		pinnedCount := 0
@@ -933,6 +1178,8 @@ func (e *Engine) ToggleCardPin(id string) (MemoryCard, error) {
 		}
 	}
 	c.UpdatedAt = time.Now().Unix()
+	c.Revision = max(c.Revision, 1) + 1
+	c.ContentSHA256 = ComputeCardSHA256(c)
 	e.cards[id] = c
 	e.docs["card:"+id] = cardToIndexDoc(c)
 	e.mu.Unlock()
@@ -942,6 +1189,81 @@ func (e *Engine) ToggleCardPin(id string) (MemoryCard, error) {
 		e.cards[id] = prev
 		e.docs["card:"+id] = cardToIndexDoc(prev)
 		e.mu.Unlock()
+		return MemoryCard{}, err
+	}
+	if err := e.syncCardToVaultLocked(c, ""); err != nil {
+		e.mu.Lock()
+		e.cards[id] = prev
+		e.docs["card:"+id] = cardToIndexDoc(prev)
+		e.mu.Unlock()
+		_ = e.persistCardsLocked(memDir)
+		return MemoryCard{}, err
+	}
+	return c, nil
+}
+
+// SetCardStatus transitions a memory card's lifecycle status (active | pending_verification | outdated | archived).
+func (e *Engine) SetCardStatus(id, status string) (MemoryCard, error) {
+	normStatus := NormalizeCardStatus(strings.ToLower(strings.TrimSpace(status)))
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
+	if e.cardsLoadErr != nil {
+		return MemoryCard{}, e.cardsLoadErr
+	}
+	memDir, err := e.ensureSafeMemoryDirLocked()
+	if err != nil {
+		return MemoryCard{}, err
+	}
+	unlock, err := e.acquireInterprocessLockLocked(memDir)
+	if err != nil {
+		return MemoryCard{}, err
+	}
+	defer unlock()
+	e.reloadCardsIfChangedLocked()
+	if e.cardsLoadErr != nil {
+		return MemoryCard{}, e.cardsLoadErr
+	}
+
+	e.mu.Lock()
+	prev, ok := e.cards[id]
+	if !ok {
+		e.mu.Unlock()
+		return MemoryCard{}, fmt.Errorf("未找到记忆卡片 %s", id)
+	}
+	c := prev
+	if c.VaultPath != "" {
+		if diskCard, dok := e.readLiveVaultCard(c.ID, c.VaultPath); dok {
+			c.Title = diskCard.Title
+			c.Content = diskCard.Content
+			c.Category = diskCard.Category
+			c.Tags = diskCard.Tags
+			c.MCPVisible = diskCard.MCPVisible
+		}
+	}
+	c.Status = normStatus
+	if IsInactiveStatus(normStatus) {
+		c.Pinned = false
+	}
+	c.UpdatedAt = time.Now().Unix()
+	c.Revision = max(c.Revision, 1) + 1
+	c.ContentSHA256 = ComputeCardSHA256(c)
+	e.cards[id] = c
+	e.docs["card:"+id] = cardToIndexDoc(c)
+	e.mu.Unlock()
+
+	if err := e.persistCardsLocked(memDir); err != nil {
+		e.mu.Lock()
+		e.cards[id] = prev
+		e.docs["card:"+id] = cardToIndexDoc(prev)
+		e.mu.Unlock()
+		return MemoryCard{}, err
+	}
+	if err := e.syncCardToVaultLocked(c, ""); err != nil {
+		e.mu.Lock()
+		e.cards[id] = prev
+		e.docs["card:"+id] = cardToIndexDoc(prev)
+		e.mu.Unlock()
+		_ = e.persistCardsLocked(memDir)
 		return MemoryCard{}, err
 	}
 	return c, nil
@@ -975,7 +1297,19 @@ func (e *Engine) SetCardMCPVisible(id string, vis bool) (MemoryCard, error) {
 		return MemoryCard{}, fmt.Errorf("未找到记忆卡片 %s", id)
 	}
 	c := prev
+	if c.VaultPath != "" {
+		if diskCard, dok := e.readLiveVaultCard(c.ID, c.VaultPath); dok {
+			c.Title = diskCard.Title
+			c.Content = diskCard.Content
+			c.Status = diskCard.Status
+			c.Category = diskCard.Category
+			c.Tags = diskCard.Tags
+		}
+	}
 	c.MCPVisible = vis
+	c.UpdatedAt = time.Now().Unix()
+	c.Revision = max(c.Revision, 1) + 1
+	c.ContentSHA256 = ComputeCardSHA256(c)
 	e.cards[id] = c
 	e.docs["card:"+id] = cardToIndexDoc(c)
 	e.mu.Unlock()
@@ -985,6 +1319,14 @@ func (e *Engine) SetCardMCPVisible(id string, vis bool) (MemoryCard, error) {
 		e.cards[id] = prev
 		e.docs["card:"+id] = cardToIndexDoc(prev)
 		e.mu.Unlock()
+		return MemoryCard{}, err
+	}
+	if err := e.syncCardToVaultLocked(c, ""); err != nil {
+		e.mu.Lock()
+		e.cards[id] = prev
+		e.docs["card:"+id] = cardToIndexDoc(prev)
+		e.mu.Unlock()
+		_ = e.persistCardsLocked(memDir)
 		return MemoryCard{}, err
 	}
 	return c, nil
@@ -1348,21 +1690,31 @@ func (e *Engine) Search(opts SearchOptions) []SearchHit {
 		if d.kind == "conversation" && !includeRaw {
 			continue
 		}
+		if d.kind == "card" {
+			if !opts.IncludeInactive && IsInactiveStatus(d.status) {
+				continue
+			}
+			if opts.ExcludePreferences && d.category == CategoryPreference && opts.Scope != ScopeGlobal {
+				continue
+			}
+		}
 		if opts.ForMCP {
 			if !d.mcpVisible {
 				continue
 			}
-			// Enforce requested scope filter on MCP calls too.
 			if opts.Scope == ScopeGlobal && d.scope != ScopeGlobal {
 				continue
 			}
 			if opts.Scope == ScopeWorkspace && d.scope != ScopeWorkspace {
 				continue
 			}
-			// Strict workspace isolation for MCP callers: global cards are visible, all non-global items MUST live within SessionRoot!
 			if d.kind == "card" {
 				if d.scope != ScopeGlobal && (ws == "" || !isCanonicalWithin(d.workspace, ws)) {
-					continue
+					if !opts.CrossProject || ws == "" {
+						continue
+					}
+					d.analogyOnly = true
+					d.contentSHA256 = ""
 				}
 			} else {
 				if d.workspace == "" || ws == "" || !isCanonicalWithin(d.workspace, ws) {
@@ -1378,7 +1730,10 @@ func (e *Engine) Search(opts SearchOptions) []SearchHit {
 					continue
 				}
 			} else if ws != "" && d.workspace != "" && !isCanonicalWithin(d.workspace, ws) && !isCanonicalWithin(ws, d.workspace) {
-				continue
+				if !opts.CrossProject {
+					continue
+				}
+				d.analogyOnly = true
 			}
 		}
 		if len(srcFilter) > 0 {
@@ -1391,7 +1746,7 @@ func (e *Engine) Search(opts SearchOptions) []SearchHit {
 	}
 	e.mu.RUnlock()
 
-	return searchDocs(cands, opts.Query, opts.Limit)
+	return searchDocs(cands, opts.Query, opts.Limit, opts.RelevanceFloorRatio)
 }
 
 // Timeline returns pinned cards, recent cards, and recent cross-tool conversations for workspace handoff.
@@ -1413,6 +1768,9 @@ func (e *Engine) Timeline(workspace string, forMCP bool, limit int, sources []st
 	e.mu.RLock()
 	var pinned, recent []MemoryCard
 	for _, c := range e.cards {
+		if IsInactiveStatus(c.Status) {
+			continue
+		}
 		if forMCP {
 			if !c.MCPVisible {
 				continue

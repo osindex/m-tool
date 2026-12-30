@@ -29,11 +29,13 @@ func RunMCPStdioFromArgs(args []string) int {
 	fs.SetOutput(io.Discard)
 	var mcpFlag bool
 	var homeDir string
+	var userHome string
 	fs.BoolVar(&mcpFlag, "mcp-cli-mesh", false, "run MCP CLI mesh server over stdio")
 	fs.StringVar(&homeDir, "home", "", "MCore home data directory")
+	fs.StringVar(&userHome, "user-home", "", "Real primary user home directory (for isolated account MCP hosts)")
 	_ = fs.Parse(args)
 
-	mgr := NewManager(homeDir, "")
+	mgr := NewManager(homeDir, userHome)
 	if err := ServeMCPStdio(context.Background(), mgr, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "mcore-cli-mesh error: %v\n", err)
 		return 1
@@ -207,12 +209,12 @@ func mcpToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"agent", "prompt"},
 				"properties": map[string]any{
-					"agent":           map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Target local CLI agent"},
+					"agent":           map[string]any{"type": "string", "description": "Target local CLI agent (agy, claude, codex, or an explicit isolated account slot such as agy2, agy3, claude2, codex2). Passing a base name (agy/claude/codex) automatically picks an account with quota and fails over to other configured slots when quota runs out (see account / failover_from in result)."},
 					"prompt":          map[string]any{"type": "string", "description": "Clear task specification and acceptance criteria"},
 					"cwd":             map[string]any{"type": "string", "description": "Workspace directory (must remain inside current session root)"},
 					"caller":          map[string]any{"type": "string", "description": "Optional calling CLI name (e.g. codex, claude, agy)"},
 					"conversation_id": map[string]any{"type": "string", "description": "Optional conversation/session ID to continue"},
-					"reuse_session":   map[string]any{"type": "boolean", "description": "Default true (unless worktree=true): reuse a warm 30m persistent stream-json worker (agy/claude) or disk-persisted session cache (codex) to preserve conversation context & prompt cache; pass false to force a fresh session"},
+					"reuse_session":   map[string]any{"type": "boolean", "description": "Default true (unless worktree=true): reuse a warm 30m persistent stream-json worker (claude) or disk-persisted session cache (agy/codex) to preserve conversation context & prompt cache; pass false to force a fresh session"},
 					"session_key":     map[string]any{"type": "string", "description": "Optional logical session bucket (e.g. 'review', 'frontend') when reuse_session=true"},
 					"model":           map[string]any{"type": "string", "description": "Optional model override"},
 					"worktree":        map[string]any{"type": "boolean", "description": "Run in an isolated git worktree branch to avoid file conflicts"},
@@ -227,7 +229,7 @@ func mcpToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"agent", "prompt"},
 				"properties": map[string]any{
-					"agent":           map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+					"agent":           map[string]any{"type": "string", "description": "Target local CLI agent (agy, claude, codex, or an isolated account slot such as agy2, claude2, codex2)"},
 					"prompt":          map[string]any{"type": "string"},
 					"cwd":             map[string]any{"type": "string"},
 					"caller":          map[string]any{"type": "string"},
@@ -312,32 +314,56 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "memory_search",
-			"description": "Search MCore's local unified memory hub (structured memory cards + cross-CLI history from Claude/Codex/AGY/MCore Chat/Quick Notes, plus opted-in web AI chats). Enforces workspace isolation automatically.",
+			"description": "Search MCore's local unified memory hub (Markdown-backed memory cards + cross-CLI history from Claude/Codex/AGY/MCore Chat/Quick Notes, plus opted-in web AI chats). Applies relevance floor & active-status filtering and enforces workspace isolation automatically.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"query"},
 				"properties": map[string]any{
-					"query":       map[string]any{"type": "string", "description": "Keywords, Chinese terms, symbols, or error messages to search"},
-					"scope":       map[string]any{"type": "string", "enum": []string{"all", "workspace", "global"}, "description": "Optional scope filter (default all within authorized workspace + global cards)"},
-					"sources":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional source filters (e.g. card, claude, codex, agy, mcore-chat, mcore-note, web)"},
-					"include_raw": map[string]any{"type": "boolean", "description": "Default true: include indexed raw conversations alongside distilled memory cards"},
-					"limit":       map[string]any{"type": "integer", "description": "Max hits to return (default 10, max 30)"},
+					"query":               map[string]any{"type": "string", "description": "Keywords, Chinese terms, symbols, or error messages to search"},
+					"scope":               map[string]any{"type": "string", "enum": []string{"all", "workspace", "global"}, "description": "Optional scope filter (default all within authorized workspace + global cards)"},
+					"sources":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional source filters (e.g. card, claude, codex, agy, mcore-chat, mcore-note, web)"},
+					"include_raw":         map[string]any{"type": "boolean", "description": "Default true: include indexed raw conversations alongside distilled memory cards"},
+					"include_inactive":    map[string]any{"type": "boolean", "description": "Default false: include outdated/archived cards"},
+					"include_preferences": map[string]any{"type": "boolean", "description": "Set false to filter out category=preference cards on pure technical queries"},
+					"cross_project":       map[string]any{"type": "boolean", "description": "Default false: expose other-project cards as analogy_only=true (can_authorize_action=false)"},
+					"limit":               map[string]any{"type": "integer", "description": "Max hits to return (default 10, max 30)"},
+				},
+			},
+		},
+		{
+			"name":        "memory_get",
+			"description": "Progressively read a memory card from its live Markdown source (view='outline' returns H1-H6 heading tree + content_sha256; view='section' reads one bounded section with expected_sha256 verification; view='full' reads bounded full text).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"id"},
+				"properties": map[string]any{
+					"id":              map[string]any{"type": "string", "description": "Memory card ID from memory_search or memory_timeline"},
+					"view":            map[string]any{"type": "string", "enum": []string{"outline", "section", "full"}, "description": "Default 'outline'"},
+					"section_id":      map[string]any{"type": "string", "description": "Section ID (e.g. s0001) when view='section'"},
+					"expected_sha256": map[string]any{"type": "string", "description": "Optional content_sha256 from outline to verify freshness"},
+					"offset":          map[string]any{"type": "integer", "description": "Optional rune offset for pagination"},
+					"limit":           map[string]any{"type": "integer", "description": "Optional max runes per read (default 2400, max 8000)"},
+					"cross_project":   map[string]any{"type": "boolean", "description": "Allow reading another project's card as analogy_only=true"},
 				},
 			},
 		},
 		{
 			"name":        "memory_save",
-			"description": "Save a distilled, high-signal long-term memory card (project rule, architectural decision, bugfix, preference, or checkpoint) into MCore's local memory hub so Claude, Codex, AGY, and MCore Chat can recall it in future sessions.",
+			"description": "Save or CAS-update a distilled long-term memory card (mirrored to local Markdown vault) with prewrite duplicate detection (similar_cards) and optional expected_sha256 optimistic lock.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"title", "content"},
 				"properties": map[string]any{
-					"title":    map[string]any{"type": "string", "description": "Concise title (<= 160 chars)"},
-					"content":  map[string]any{"type": "string", "description": "Clear reusable conclusion, constraint, root cause, or handoff notes"},
-					"category": map[string]any{"type": "string", "enum": []string{"rule", "decision", "preference", "bugfix", "checkpoint"}, "description": "Memory card category (default decision)"},
-					"scope":    map[string]any{"type": "string", "enum": []string{"workspace", "global"}, "description": "workspace (default, bound to current session root) or global (cross-project preferences)"},
-					"tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional short tags"},
-					"pinned":   map[string]any{"type": "boolean", "description": "Pin high-priority rules/decisions to the top of memory_timeline"},
+					"id":               map[string]any{"type": "string", "description": "Optional existing card ID to update in-place"},
+					"title":            map[string]any{"type": "string", "description": "Concise title (<= 160 chars)"},
+					"content":          map[string]any{"type": "string", "description": "Clear reusable conclusion, constraint, root cause, or handoff notes (Markdown supported)"},
+					"category":         map[string]any{"type": "string", "enum": []string{"rule", "decision", "preference", "bugfix", "checkpoint"}, "description": "Memory card category (default decision)"},
+					"status":           map[string]any{"type": "string", "enum": []string{"active", "pending_verification", "outdated", "archived"}, "description": "Lifecycle status (default active)"},
+					"scope":            map[string]any{"type": "string", "enum": []string{"workspace", "global"}, "description": "workspace (default, bound to current session root) or global (cross-project preferences)"},
+					"tags":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional short tags"},
+					"pinned":           map[string]any{"type": "boolean", "description": "Pin high-priority rules/decisions to the top of memory_timeline"},
+					"expected_sha256":  map[string]any{"type": "string", "description": "Optional CAS optimistic lock hash when updating an existing card"},
+					"check_duplicates": map[string]any{"type": "boolean", "description": "Default true: return similar_cards hints when creating a new card"},
 				},
 			},
 		},
@@ -707,6 +733,25 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, getSt
 		}
 		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "hits": hits}, false)
 
+	case "memory_get":
+		var in MemoryGetRequest
+		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
+			return toolErrorResp(req.ID, "invalid memory_get arguments: "+err.Error())
+		}
+		hp := localHop("")
+		if daemon != nil {
+			res, derr := daemon.GetMemory(ctx, hp, in)
+			if derr != nil {
+				return toolErrorResp(req.ID, derr.Error())
+			}
+			return toolJSONResp(req.ID, map[string]any{"via": "daemon-v2", "memory": res}, false)
+		}
+		res, merr := getStandaloneMem().GetMemory(MemoryCallerContext{SessionRoot: sessionRoot, Caller: hp.Caller, Hop: hp.Hop}, in)
+		if merr != nil {
+			return toolErrorResp(req.ID, merr.Error())
+		}
+		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "memory": res}, false)
+
 	case "memory_save":
 		var in MemorySaveRequest
 		if err := decodeStrictJSON(params.Arguments, &in); err != nil {
@@ -714,17 +759,17 @@ func handleToolCall(ctx context.Context, mgr *Manager, sessionRoot string, getSt
 		}
 		hp := localHop("")
 		if daemon != nil {
-			card, derr := daemon.SaveMemory(ctx, hp, in)
+			out, derr := daemon.SaveMemory(ctx, hp, in)
 			if derr != nil {
 				return toolErrorResp(req.ID, derr.Error())
 			}
-			return toolJSONResp(req.ID, map[string]any{"via": "daemon-v2", "card": card}, false)
+			return toolJSONResp(req.ID, map[string]any{"via": "daemon-v2", "card": out.Card, "created": out.Created, "similar_cards": out.SimilarCards}, false)
 		}
-		card, merr := getStandaloneMem().SaveMemory(MemoryCallerContext{SessionRoot: sessionRoot, Caller: hp.Caller, Hop: hp.Hop}, in)
+		out, merr := getStandaloneMem().SaveMemory(MemoryCallerContext{SessionRoot: sessionRoot, Caller: hp.Caller, Hop: hp.Hop}, in)
 		if merr != nil {
 			return toolErrorResp(req.ID, merr.Error())
 		}
-		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "card": card}, false)
+		return toolJSONResp(req.ID, map[string]any{"via": "standalone", "card": out.Card, "created": out.Created, "similar_cards": out.SimilarCards}, false)
 
 	case "memory_timeline":
 		var in MemoryTimelineRequest

@@ -43,6 +43,7 @@ type Manager struct {
 	logMu             sync.Mutex
 	saveMu            sync.Mutex
 	sessionSaveMu     sync.Mutex // fixed lock order: sessionSaveMu -> mu (never reversed)
+	agyMu             sync.Mutex // guards the shared Antigravity account state file; never held with mu
 	active            map[string]*runningTask
 	extraEnvFn        func() []string
 	onChangeFn        func()
@@ -56,6 +57,7 @@ type Manager struct {
 	warmEnabled       bool
 	warmWorkers       map[sessionBucketKey]*warmWorker
 	sessionCache      map[sessionBucketKey]cachedSessionEntry
+	accountGen        map[string]uint64
 }
 
 type runningTask struct {
@@ -320,6 +322,15 @@ func (m *Manager) returnWarmWorker(w *warmWorker) {
 		return
 	default:
 	}
+	// Reject workers whose account slot was evicted/recreated while the turn was in flight.
+	if w.gen != m.accountGen[w.key.agent] {
+		if cur, ok := m.warmWorkers[w.key]; ok && cur == w {
+			delete(m.warmWorkers, w.key)
+		}
+		m.mu.Unlock()
+		w.close()
+		return
+	}
 	// Prevent silently overwriting and orphaning another live worker in the same bucket (e.g. MaxPerAgent >= 2).
 	if prev, ok := m.warmWorkers[w.key]; ok && prev != nil && prev != w {
 		if prev.busy {
@@ -543,12 +554,23 @@ func (m *Manager) lookupSessionCache(key sessionBucketKey) string {
 }
 
 func (m *Manager) storeSessionCache(key sessionBucketKey, convID string) {
+	m.mu.Lock()
+	gen := m.accountGen[key.agent]
+	m.mu.Unlock()
+	m.storeSessionCacheIfGen(key, convID, gen)
+}
+
+func (m *Manager) storeSessionCacheIfGen(key sessionBucketKey, convID string, expectedGen uint64) {
 	convID = strings.TrimSpace(convID)
 	if convID == "" || validateSafeFlagValue("conversation_id", convID) != nil {
 		return
 	}
 	now := time.Now()
 	m.mu.Lock()
+	if m.accountGen[key.agent] != expectedGen {
+		m.mu.Unlock()
+		return
+	}
 	m.sessionCache[key] = cachedSessionEntry{
 		ConversationID: convID,
 		LastUsed:       now,
@@ -616,6 +638,7 @@ func NewManager(homeDir, userHome string) *Manager {
 		warmEnabled:       true,
 		warmWorkers:       map[sessionBucketKey]*warmWorker{},
 		sessionCache:      map[sessionBucketKey]cachedSessionEntry{},
+		accountGen:        map[string]uint64{},
 	}
 	mgr.loadSessionCache()
 	return mgr
@@ -748,18 +771,20 @@ func scanLogEvents(r io.Reader, limit int) []LogEvent {
 	return all
 }
 
-// NormalizeAgent canonicalizes an agent identifier ("agy" | "claude" | "codex").
+// NormalizeAgent canonicalizes an agent or isolated account identifier
+// (e.g. "agy", "agy2", "agy3", "claude", "claude2", "codex", "codex2", ...).
 func NormalizeAgent(agent string) (clitools.ToolID, error) {
-	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "agy", "antigravity":
-		return clitools.ToolAgy, nil
-	case "claude", "claude-code":
-		return clitools.ToolClaude, nil
-	case "codex":
-		return clitools.ToolCodex, nil
-	default:
-		return "", fmt.Errorf("不支持的目标 CLI %q（仅支持 agy / claude / codex）", agent)
+	raw := strings.ToLower(strings.TrimSpace(agent))
+	switch {
+	case strings.HasPrefix(raw, "antigravity"):
+		raw = "agy" + strings.TrimPrefix(raw, "antigravity")
+	case strings.HasPrefix(raw, "claude-code"):
+		raw = "claude" + strings.TrimPrefix(raw, "claude-code")
 	}
+	if base, slot, ok := clitools.ParseAccountID(clitools.ToolID(raw)); ok {
+		return clitools.FormatAccountID(base, slot), nil
+	}
+	return "", fmt.Errorf("不支持的目标 CLI %q（支持 agy / claude / codex 及其多账号槽位如 agy2 / claude2 / codex2）", agent)
 }
 
 // ValidateHopAndChain enforces recursion depth & cycle prevention using MCORE_AGENT_HOP / MCORE_AGENT_CHAIN.
@@ -778,8 +803,10 @@ func ValidateHopAndChain(target string, allowRepeat bool, curHop, maxHop int, cu
 	}
 	parts := splitChain(curChain)
 	if !allowRepeat {
+		normTarget := string(clitools.BaseTool(clitools.ToolID(strings.ToLower(strings.TrimSpace(target)))))
 		for _, p := range parts {
-			if strings.EqualFold(p, target) {
+			normPart := string(clitools.BaseTool(clitools.ToolID(strings.ToLower(strings.TrimSpace(p)))))
+			if strings.EqualFold(normPart, normTarget) {
 				return 0, "", fmt.Errorf("检测到循环委派（链 %s 已包含 %s），已拦截防止死循环", curChain, target)
 			}
 		}
@@ -1086,9 +1113,11 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 
 	// Fail closed on config read errors so corrupted config never escalates to highest-permission flags.
 	autoApprove := false
+	failoverOn := true
 	cwd := strings.TrimSpace(req.Cwd)
 	if cfg, cerr := config.Load(m.homeDir); cerr == nil {
 		autoApprove = config.BoolOr(cfg.CLIAutoApprove, true)
+		failoverOn = config.BoolOr(cfg.AgyAutoFailover, true)
 		if cwd == "" && strings.TrimSpace(cfg.WorkspaceDir) != "" {
 			cwd = cfg.WorkspaceDir
 		}
@@ -1112,9 +1141,24 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		}
 	}
 
-	st := clitools.DetectOne(toolID, m.userHome, true)
+	baseTool := clitools.BaseTool(toolID)
+	st := clitools.DetectOne(baseTool, m.userHome, true)
 	if !st.Installed || st.BinaryPath == "" {
-		return TaskRecord{}, nil, fmt.Errorf("本机未检测到 %s，请先在 MCore 安装", toolID)
+		return TaskRecord{}, nil, fmt.Errorf("本机未检测到 %s，请先在 MCore 安装", baseTool)
+	}
+
+	// account is the isolated account lane this task runs on (primary or any initialized extra slot
+	// across agy / claude / codex, with quota failover when enabled).
+	account := toolID
+	recordAccount := ""
+	if clitools.IsMultiAccountBase(baseTool) {
+		account, err = m.resolveAccount(toolID, failoverOn)
+		if err != nil {
+			return TaskRecord{}, nil, err
+		}
+		if len(clitools.ListAccounts(m.homeDir, baseTool)) > 1 || clitools.IsExtraAccount(account) {
+			recordAccount = string(account)
+		}
 	}
 
 	taskID, tDir, err := m.createUniqueTaskDir(string(toolID))
@@ -1147,16 +1191,28 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		sessionKey = "default"
 	}
 	explicitConvID := strings.TrimSpace(req.ConversationID)
-	bucketKey := makeSessionBucketKey(string(toolID), cwd, sessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
+	// If automatic quota failover routed the request to the OTHER Antigravity account,
+	// do not pass an explicit conversation_id that belonged to the original account.
+	if account != toolID && explicitConvID != "" {
+		explicitConvID = ""
+		req.ConversationID = ""
+	}
+	bucketKey := makeSessionBucketKey(string(account), cwd, sessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
+	runCtx, cancel := context.WithTimeout(parentCtx, time.Duration(timeoutSec)*time.Second)
+
+	// Atomically read account generation, look up any cached session, and register the active task
+	// under one lock so EvictAccountRuntime can never slip between cache lookup and task registration.
+	m.mu.Lock()
+	initialGen := m.accountGen[bucketKey.agent]
 	if req.ReuseSession && explicitConvID == "" && !req.Worktree {
-		if cached := m.lookupSessionCache(bucketKey); cached != "" {
-			req.ConversationID = cached
+		if ent, ok := m.sessionCache[bucketKey]; ok && time.Since(ent.LastUsed) <= sessionCacheTTL {
+			req.ConversationID = ent.ConversationID
 		}
 	}
-
 	rec := TaskRecord{
 		ID:             taskID,
 		Agent:          string(toolID),
+		Account:        recordAccount,
 		Caller:         caller,
 		Chain:          nextChain,
 		Hop:            nextHop,
@@ -1168,25 +1224,22 @@ func (m *Manager) startTask(parentCtx context.Context, req RunRequest) (TaskReco
 		ConversationID: strings.TrimSpace(req.ConversationID),
 		StartedAt:      time.Now().Format("2006-01-02 15:04:05"),
 	}
+	rt := &runningTask{
+		cancel: cancel,
+		done:   make(chan struct{}),
+		rec:    rec,
+	}
+	m.active[taskID] = rt
+	m.mu.Unlock()
 
 	// Write durable spec.md + initial result.json
 	spec := fmt.Sprintf("# MCore CLI Mesh Task %s\n\n- Agent: %s\n- Caller: %s\n- Chain: %s (hop %d/%d)\n- Cwd: %s\n- Worktree: %v\n- ReuseSession: %v (%s)\n- StartedAt: %s\n\n## Prompt\n\n%s\n",
 		rec.ID, rec.Agent, rec.Caller, rec.Chain, rec.Hop, maxHop, rec.Cwd, req.Worktree, req.ReuseSession, sessionKey, rec.StartedAt, rec.Prompt)
 	_ = os.WriteFile(filepath.Join(tDir, "spec.md"), []byte(spec), 0o600)
 	m.saveTaskRecord(rec)
-
-	runCtx, cancel := context.WithTimeout(parentCtx, time.Duration(timeoutSec)*time.Second)
-	rt := &runningTask{
-		cancel: cancel,
-		done:   make(chan struct{}),
-		rec:    rec,
-	}
-	m.mu.Lock()
-	m.active[taskID] = rt
-	m.mu.Unlock()
 	m.notifyChange(true)
 
-	go m.executeTask(runCtx, rt, toolID, st.BinaryPath, cwd, explicitConvID, bucketKey, req, autoApprove, nextHop, maxHop, nextChain)
+	go m.executeTask(runCtx, rt, baseTool, account, initialGen, failoverOn, st.BinaryPath, cwd, explicitConvID, bucketKey, req, autoApprove, nextHop, maxHop, nextChain)
 	return rec, rt, nil
 }
 
@@ -1206,6 +1259,9 @@ func (m *Manager) executeTask(
 	ctx context.Context,
 	rt *runningTask,
 	toolID clitools.ToolID,
+	account clitools.ToolID,
+	initialGen uint64,
+	failoverOn bool,
 	binPath string,
 	cwd string,
 	explicitConvID string,
@@ -1229,8 +1285,8 @@ func (m *Manager) executeTask(
 	logPath := filepath.Join(tDir, "events.jsonl")
 
 	// Acquire anti-abuse concurrency & pacing slot (respects ctx cancellation while queued).
-	slotErr := m.acquireExecutionSlot(ctx, string(toolID), nextHop, func() {
-		m.appendEvent(logPath, "queued", fmt.Sprintf("等待并发限流槽位 (agent=%s)", toolID))
+	slotErr := m.acquireExecutionSlot(ctx, string(account), nextHop, func() {
+		m.appendEvent(logPath, "queued", fmt.Sprintf("等待并发限流槽位 (agent=%s)", account))
 		rt.recMu.Lock()
 		rt.rec.Status = StatusQueued
 		rt.rec.LastEvent = "排队中（并发限流保护）…"
@@ -1260,7 +1316,13 @@ func (m *Manager) executeTask(
 		m.appendEvent(logPath, "done", string(rec.Status))
 		return
 	}
-	defer m.releaseExecutionSlot(string(toolID))
+	// The slot follows the account, so it is swapped when the task fails over to the other account.
+	slotAccount := string(account)
+	defer func() {
+		if slotAccount != "" {
+			m.releaseExecutionSlot(slotAccount)
+		}
+	}()
 
 	// Re-verify workDir containment after queueing (prevents symlink swap while waiting in queue).
 	workDir := cwd
@@ -1284,7 +1346,7 @@ func (m *Manager) executeTask(
 		}
 		workDir = safeCwd
 		// Recompute bucketKey against final validated workDir so warm workers never cross workspaces.
-		bucketKey = makeSessionBucketKey(string(toolID), workDir, req.SessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
+		bucketKey = makeSessionBucketKey(string(account), workDir, req.SessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
 	}
 
 	// Create git worktree AFTER acquiring execution slot so queued/canceled batches never leak disk checkouts.
@@ -1331,8 +1393,7 @@ func (m *Manager) executeTask(
 	if extraFn != nil {
 		extraEnv = extraFn()
 	}
-	subEnv := buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(toolID), extraEnv)
-
+	var subEnv []string
 	var stdoutLines, stderrLines []string
 	var capturedBytes int
 	var lastFlush time.Time
@@ -1368,162 +1429,246 @@ func (m *Manager) executeTask(
 		}
 	}
 
-	// Fast path: Persistent bidirectional stream-json warm worker pool (claude & agy) when reuse_session=true.
-	// Never automatically retries after writing a prompt to a warm worker (prevents duplicate side effects).
-	usedWarm := false
+	var usedWarm, warmIsErr, streamIsErr, quotaFailed bool
 	var warmRawOut, warmRawErr, warmConvID string
-	var warmIsErr bool
+	var rawOut, rawErr string
 	var waitErr error
-	if warmOn && req.ReuseSession && !req.Worktree && supportsWarmStreamJSON(toolID) {
-		w := m.acquireWarmWorker(bucketKey, explicitConvID)
-		reusedExisting := w != nil
-		if w == nil && explicitConvID == "" {
-			spawned, serr := spawnWarmWorker(bucketKey, toolID, binPath, workDir, req, autoApprove, subEnv)
-			if serr == nil {
-				w = spawned
-			} else {
-				m.appendEvent(logPath, "stderr", "常驻流式进程启动回退至标准模式: "+serr.Error())
-			}
+	runGen := initialGen
+	originalPrompt := req.Prompt
+	triedAccounts := map[clitools.ToolID]bool{account: true}
+	// Automatic quota failover across all initialized isolated accounts of the same CLI
+	// (e.g. agy -> agy2 -> agy3, claude -> claude2, codex -> codex2), capped at maxFailoverAttemptsHard.
+	for attempt := 0; attempt < maxFailoverAttemptsHard; attempt++ {
+		acctEnv := clitools.AccountEnv(account, m.homeDir, m.userHome)
+		if len(acctEnv) == 0 {
+			acctEnv = clitools.PrimaryAccountEnv(account, m.homeDir, m.userHome)
 		}
-		if w != nil {
-			usedWarm = true
-			modeDesc := "常驻流式池(新建)"
-			if reusedExisting {
-				modeDesc = "常驻流式池(零冷启动复用)"
-			}
-			m.appendEvent(logPath, "start", fmt.Sprintf("%s [%s] (agent=%s, cwd=%s, pid=%d)", filepath.Base(binPath), modeDesc, toolID, workDir, w.pid))
-			rt.recMu.Lock()
-			rt.rec.PID = w.pid
-			rt.rec.ProcessName = w.procName
-			rt.rec.ProcessStartTime = w.procStart
-			rt.rec.ExecutionPath = "warm-stream"
-			rt.rec.LastEvent = fmt.Sprintf("⚡ %s (PID %d)，处理指令中…", modeDesc, w.pid)
-			snapWarm := rt.rec
-			rt.recMu.Unlock()
-			m.saveTaskRecordIfActive(rt, snapWarm)
-			m.notifyChange(true)
-
-			warmRawOut, warmRawErr, warmConvID, warmIsErr, waitErr = w.runWarmTurn(ctx, req.Prompt, func(kind, line string) {
-				updateLive(kind, line, false)
-			})
-			if waitErr != nil || warmIsErr || w.isDead() {
-				m.retireWarmWorker(w)
-			} else {
-				m.returnWarmWorker(w)
-			}
-		}
-	}
-
-	if !usedWarm {
-		execPath := "cold"
-		if strings.TrimSpace(req.ConversationID) != "" {
-			execPath = "resume"
-		}
+		subEnv = applyEnvOverrides(
+			buildMeshSubprocessEnv(m.homeDir, nextHop, maxHop, nextChain, string(account), extraEnv),
+			acctEnv)
 		rt.recMu.Lock()
-		rt.rec.ExecutionPath = execPath
+		stdoutLines, stderrLines, capturedBytes = nil, nil, 0
+		rt.recMu.Unlock()
+		usedWarm, warmIsErr = false, false
+		warmRawOut, warmRawErr, warmConvID = "", "", ""
+		waitErr = nil
+
+		// Fast path: Persistent bidirectional stream-json warm worker pool (claude) when reuse_session=true.
+		// Never automatically retries after writing a prompt to a warm worker (prevents duplicate side effects).
+		if warmOn && req.ReuseSession && !req.Worktree && supportsWarmStreamJSON(toolID) {
+			w := m.acquireWarmWorker(bucketKey, explicitConvID)
+			reusedExisting := w != nil
+			if w == nil && explicitConvID == "" {
+				spawned, serr := spawnWarmWorker(bucketKey, toolID, binPath, workDir, req, autoApprove, subEnv)
+				if serr == nil {
+					spawned.gen = runGen
+					w = spawned
+				} else {
+					m.appendEvent(logPath, "stderr", "常驻流式进程启动回退至标准模式: "+serr.Error())
+				}
+			}
+			if w != nil {
+				usedWarm = true
+				modeDesc := "常驻流式池(新建)"
+				if reusedExisting {
+					modeDesc = "常驻流式池(零冷启动复用)"
+				}
+				m.appendEvent(logPath, "start", fmt.Sprintf("%s [%s] (agent=%s, cwd=%s, pid=%d)", filepath.Base(binPath), modeDesc, toolID, workDir, w.pid))
+				rt.recMu.Lock()
+				rt.rec.PID = w.pid
+				rt.rec.ProcessName = w.procName
+				rt.rec.ProcessStartTime = w.procStart
+				rt.rec.ExecutionPath = "warm-stream"
+				rt.rec.LastEvent = fmt.Sprintf("⚡ %s (PID %d)，处理指令中…", modeDesc, w.pid)
+				snapWarm := rt.rec
+				rt.recMu.Unlock()
+				m.saveTaskRecordIfActive(rt, snapWarm)
+				m.notifyChange(true)
+
+				warmRawOut, warmRawErr, warmConvID, warmIsErr, waitErr = w.runWarmTurn(ctx, req.Prompt, func(kind, line string) {
+					updateLive(kind, line, false)
+				})
+				if waitErr != nil || warmIsErr || w.isDead() {
+					m.retireWarmWorker(w)
+				} else {
+					m.returnWarmWorker(w)
+				}
+			}
+		}
+
+		if !usedWarm {
+			execPath := "cold"
+			if strings.TrimSpace(req.ConversationID) != "" {
+				execPath = "resume"
+			}
+			rt.recMu.Lock()
+			rt.rec.ExecutionPath = execPath
+			rt.recMu.Unlock()
+
+			args := buildHeadlessArgs(toolID, req, autoApprove)
+			cmd := exec.Command(binPath, args...)
+			cmd.Dir = workDir
+			cmd.Env = subEnv
+			hideSubprocess(cmd)
+
+			m.appendEvent(logPath, "start", fmt.Sprintf("%s [%s] (agent=%s, cwd=%s, auto_approve=%v)", filepath.Base(binPath), execPath, toolID, workDir, autoApprove))
+
+			stdoutPipe, outPipeErr := cmd.StdoutPipe()
+			stderrPipe, errPipeErr := cmd.StderrPipe()
+			if outPipeErr == nil && errPipeErr != nil && stdoutPipe != nil {
+				_ = stdoutPipe.Close()
+			}
+
+			var startErr error
+			if outPipeErr != nil {
+				startErr = outPipeErr
+			} else if errPipeErr != nil {
+				startErr = errPipeErr
+			} else {
+				startErr = cmd.Start()
+				if startErr != nil {
+					if stdoutPipe != nil {
+						_ = stdoutPipe.Close()
+					}
+					if stderrPipe != nil {
+						_ = stderrPipe.Close()
+					}
+				}
+			}
+
+			if startErr == nil {
+				rt.recMu.Lock()
+				if cmd.Process != nil {
+					rt.rec.PID = cmd.Process.Pid
+					rt.rec.ProcessName = filepath.Base(binPath)
+					rt.rec.ProcessStartTime = captureProcessStartTime(cmd.Process.Pid)
+				}
+				rt.rec.LastEvent = fmt.Sprintf("已启动 %s (PID %d)，等待输出…", filepath.Base(binPath), rt.rec.PID)
+				snapStart := rt.rec
+				rt.recMu.Unlock()
+				m.saveTaskRecordIfActive(rt, snapStart)
+				m.notifyChange(true)
+
+				var pipeWG sync.WaitGroup
+				readStream := func(r io.Reader, kind string, dst *[]string) {
+					defer pipeWG.Done()
+					br := bufio.NewReaderSize(r, 32*1024)
+					for {
+						line, rerr := readBoundedLine(br, maxStreamLineBytes)
+						line = strings.TrimSpace(line)
+						if line != "" {
+							rt.recMu.Lock()
+							if !rt.finalized && capturedBytes+len(line) <= maxCapturedStreamBytes {
+								*dst = append(*dst, line)
+								capturedBytes += len(line)
+							}
+							rt.recMu.Unlock()
+							updateLive(kind, line, false)
+						}
+						if rerr != nil {
+							break
+						}
+					}
+				}
+				pipeWG.Add(2)
+				go readStream(stdoutPipe, "stdout", &stdoutLines)
+				go readStream(stderrPipe, "stderr", &stderrLines)
+
+				waitDone := make(chan error, 1)
+				go func() {
+					pipeWG.Wait()
+					waitDone <- cmd.Wait()
+				}()
+				select {
+				case waitErr = <-waitDone:
+				case <-ctx.Done():
+					killProcessTree(cmd)
+					_ = stdoutPipe.Close()
+					_ = stderrPipe.Close()
+					select {
+					case <-waitDone:
+					case <-time.After(3 * time.Second):
+					}
+					waitErr = ctx.Err()
+				}
+			} else {
+				waitErr = startErr
+				updateLive("stderr", "启动失败: "+startErr.Error(), true)
+			}
+		}
+
+		rt.recMu.Lock()
+		if usedWarm {
+			rawOut = warmRawOut
+			rawErr = warmRawErr
+		} else {
+			rawOut = strings.Join(stdoutLines, "\n")
+			rawErr = strings.Join(stderrLines, "\n")
+		}
+		prevConvID := rt.rec.ConversationID
 		rt.recMu.Unlock()
 
-		args := buildHeadlessArgs(toolID, req, autoApprove)
-		cmd := exec.Command(binPath, args...)
-		cmd.Dir = workDir
-		cmd.Env = subEnv
-		hideSubprocess(cmd)
-
-		m.appendEvent(logPath, "start", fmt.Sprintf("%s [%s] (agent=%s, cwd=%s, auto_approve=%v)", filepath.Base(binPath), execPath, toolID, workDir, autoApprove))
-
-		stdoutPipe, outPipeErr := cmd.StdoutPipe()
-		stderrPipe, errPipeErr := cmd.StderrPipe()
-		if outPipeErr == nil && errPipeErr != nil && stdoutPipe != nil {
-			_ = stdoutPipe.Close()
+		isMulti := clitools.IsMultiAccountBase(toolID)
+		streamIsErr = (toolID == clitools.ToolAgy || toolID == clitools.ToolClaude) && !usedWarm && waitErr == nil && streamReportsError(rawOut)
+		if !isMulti || ctx.Err() != nil || (waitErr == nil && !warmIsErr && !streamIsErr) {
+			break
 		}
+		diag := rawErr + "\n" + tailString(rawOut, 16*1024)
+		exhausted, resetIn := detectQuotaExhausted(diag)
+		if !exhausted {
+			if detectSignedOut(diag) {
+				m.markAccountCooldown(account, signedOutCooldown, cooldownSignedOut)
+			}
+			break
+		}
+		quotaFailed = true
+		m.markAccountCooldown(account, resetIn, cooldownQuota)
+		if !failoverOn || attempt+1 >= maxFailoverAttemptsHard {
+			updateLive("stderr", fmt.Sprintf("⚠ %s 额度已用尽（约 %s 后恢复），暂无可接手的 %s 账号", account, formatCooldown(resetIn), toolDisplayName(toolID)), true)
+			break
+		}
+		other, ok := m.nextFailoverAccount(account, triedAccounts)
+		if !ok {
+			updateLive("stderr", fmt.Sprintf("⚠ %s 额度已用尽（约 %s 后恢复），暂无可接手的 %s 账号", account, formatCooldown(resetIn), toolDisplayName(toolID)), true)
+			break
+		}
+		triedAccounts[other] = true
+		updateLive("stderr", fmt.Sprintf("⚠ %s 额度已用尽（约 %s 后恢复），自动切换到 %s 重新执行", account, formatCooldown(resetIn), other), true)
 
-		var startErr error
-		if outPipeErr != nil {
-			startErr = outPipeErr
-		} else if errPipeErr != nil {
-			startErr = errPipeErr
-		} else {
-			startErr = cmd.Start()
-			if startErr != nil {
-				if stdoutPipe != nil {
-					_ = stdoutPipe.Close()
-				}
-				if stderrPipe != nil {
-					_ = stderrPipe.Close()
-				}
+		m.releaseExecutionSlot(slotAccount)
+		slotAccount = ""
+		if err := m.acquireExecutionSlot(ctx, string(other), nextHop, nil); err != nil {
+			waitErr = err
+			break
+		}
+		slotAccount = string(other)
+
+		// The other account cannot resume this conversation (it lives in the first account's home),
+		// so it starts fresh with a handoff note, or continues its own cached session for this bucket.
+		req.Prompt = m.buildFailoverPrompt(originalPrompt, account, other, prevConvID)
+		bucketKey = makeSessionBucketKey(string(other), workDir, req.SessionKey, req.Model, autoApprove, nextHop, maxHop, nextChain)
+		explicitConvID = ""
+		req.ConversationID = ""
+		m.mu.Lock()
+		runGen = m.accountGen[bucketKey.agent]
+		if req.ReuseSession && !req.Worktree {
+			if ent, ok := m.sessionCache[bucketKey]; ok && time.Since(ent.LastUsed) <= sessionCacheTTL {
+				req.ConversationID = ent.ConversationID
 			}
 		}
-
-		if startErr == nil {
-			rt.recMu.Lock()
-			if cmd.Process != nil {
-				rt.rec.PID = cmd.Process.Pid
-				rt.rec.ProcessName = filepath.Base(binPath)
-				rt.rec.ProcessStartTime = captureProcessStartTime(cmd.Process.Pid)
-			}
-			rt.rec.LastEvent = fmt.Sprintf("已启动 %s (PID %d)，等待输出…", filepath.Base(binPath), rt.rec.PID)
-			snapStart := rt.rec
-			rt.recMu.Unlock()
-			m.saveTaskRecordIfActive(rt, snapStart)
-			m.notifyChange(true)
-
-			var pipeWG sync.WaitGroup
-			readStream := func(r io.Reader, kind string, dst *[]string) {
-				defer pipeWG.Done()
-				br := bufio.NewReaderSize(r, 32*1024)
-				for {
-					line, rerr := readBoundedLine(br, maxStreamLineBytes)
-					line = strings.TrimSpace(line)
-					if line != "" {
-						rt.recMu.Lock()
-						if !rt.finalized && capturedBytes+len(line) <= maxCapturedStreamBytes {
-							*dst = append(*dst, line)
-							capturedBytes += len(line)
-						}
-						rt.recMu.Unlock()
-						updateLive(kind, line, false)
-					}
-					if rerr != nil {
-						break
-					}
-				}
-			}
-			pipeWG.Add(2)
-			go readStream(stdoutPipe, "stdout", &stdoutLines)
-			go readStream(stderrPipe, "stderr", &stderrLines)
-
-			waitDone := make(chan error, 1)
-			go func() {
-				pipeWG.Wait()
-				waitDone <- cmd.Wait()
-			}()
-			select {
-			case waitErr = <-waitDone:
-			case <-ctx.Done():
-				killProcessTree(cmd)
-				_ = stdoutPipe.Close()
-				_ = stderrPipe.Close()
-				select {
-				case <-waitDone:
-				case <-time.After(3 * time.Second):
-				}
-				waitErr = ctx.Err()
-			}
-		} else {
-			waitErr = startErr
-			updateLive("stderr", "启动失败: "+startErr.Error(), true)
-		}
+		// Update rt.rec.Account under the same m.mu -> rt.recMu lock order as EvictAccountRuntime
+		// so a concurrent eviction for the failover account can never miss this task.
+		rt.recMu.Lock()
+		rt.rec.Account = string(other)
+		rt.rec.FailoverFrom = string(account)
+		rt.rec.ConversationID = req.ConversationID
+		rt.recMu.Unlock()
+		m.mu.Unlock()
+		quotaFailed = false
+		account = other
 	}
 
 	rt.recMu.Lock()
-	var rawOut, rawErr string
-	if usedWarm {
-		rawOut = warmRawOut
-		rawErr = warmRawErr
-	} else {
-		rawOut = strings.Join(stdoutLines, "\n")
-		rawErr = strings.Join(stderrLines, "\n")
-	}
 	finalLogCount := logCount + 1
 	rec := rt.rec
 	rt.recMu.Unlock()
@@ -1568,16 +1713,25 @@ func (m *Manager) executeTask(
 			rec.Error = "常驻工作进程返回错误"
 		}
 		rec.ExitCode = 1
+	case streamIsErr:
+		rec.Status = StatusFailed
+		if summary != "" {
+			rec.Error = truncateString(summary, 300)
+		} else {
+			rec.Error = "CLI 返回错误状态"
+		}
+		rec.ExitCode = 1
 	default:
 		rec.Status = StatusCompleted
 		rec.ExitCode = 0
 		if !req.Worktree && rec.ConversationID != "" {
-			m.storeSessionCache(bucketKey, rec.ConversationID)
+			m.storeSessionCacheIfGen(bucketKey, rec.ConversationID, runGen)
 		}
 	}
 	// Self-heal stale persisted sessions (compare-and-delete, never on timeout/cancel so a transient
-	// timeout or concurrent newer session ID is never wrongly evicted).
-	if rec.Status == StatusFailed && ctx.Err() == nil && explicitConvID == "" && strings.TrimSpace(req.ConversationID) != "" && !req.Worktree {
+	// timeout or concurrent newer session ID is never wrongly evicted). A quota failure says nothing
+	// about the session, so it is kept for when the account recovers.
+	if rec.Status == StatusFailed && !quotaFailed && ctx.Err() == nil && explicitConvID == "" && strings.TrimSpace(req.ConversationID) != "" && !req.Worktree {
 		m.evictSessionCache(bucketKey, req.ConversationID)
 	}
 	if rec.Summary != "" {
@@ -1769,7 +1923,29 @@ func extractConvIDFromLine(line string) string {
 	if err := json.Unmarshal([]byte(line), &obj); err != nil {
 		return ""
 	}
+	flattenStreamEvent(obj)
 	return firstString(obj, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id")
+}
+
+// flattenStreamEvent lifts the payload of Antigravity's {"event":"result","result":{...}} envelope to
+// the top level and exposes the event name as "type", so one set of key lookups covers every CLI.
+func flattenStreamEvent(obj map[string]any) {
+	ev, ok := obj["event"].(string)
+	if !ok || ev == "" {
+		return
+	}
+	if _, has := obj["type"]; !has {
+		obj["type"] = ev
+	}
+	inner, ok := obj[ev].(map[string]any)
+	if !ok {
+		return
+	}
+	for k, v := range inner {
+		if _, exists := obj[k]; !exists {
+			obj[k] = v
+		}
+	}
 }
 
 // FormatStreamLine turns raw stdout/stderr/NDJSON event lines from agy, claude, or codex
@@ -1786,9 +1962,16 @@ func FormatStreamLine(kind, msg string) string {
 	if err := json.Unmarshal([]byte(msg), &obj); err != nil {
 		return msg
 	}
+	flattenStreamEvent(obj)
 	evType, _ := obj["type"].(string)
 	if errTxt := firstString(obj, "error", "short_error"); errTxt != "" {
 		return "错误: " + errTxt
+	}
+	if txt := firstString(obj, "text_delta"); txt != "" {
+		return txt
+	}
+	if stepType := firstString(obj, "step_type"); stepType != "" {
+		return strings.TrimSpace("[" + stepType + "] " + firstString(obj, "state"))
 	}
 	if txt := firstString(obj, "result", "response", "text", "output"); txt != "" {
 		if evType != "" {
@@ -1864,6 +2047,7 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 	if strings.HasPrefix(out, "{") && !strings.Contains(out, "\n") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(out), &obj); err == nil {
+			flattenStreamEvent(obj)
 			convID = firstString(obj, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id")
 			summary = firstString(obj, "result", "response", "text", "output", "message", "content")
 			if summary == "" {
@@ -1880,6 +2064,7 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 	// 2. Scan NDJSON lines (agy/claude stream-json & codex exec --json)
 	var lastText string
 	var lastErr string
+	var resultErr string
 	var deltaBuf strings.Builder
 	sc := bufio.NewScanner(strings.NewReader(out))
 	sc.Buffer(make([]byte, 0, 16*1024), 2*1024*1024)
@@ -1892,14 +2077,21 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			continue
 		}
+		flattenStreamEvent(obj)
 		if id := firstString(obj, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id"); id != "" {
 			convID = id
 		}
 		if errMsg := firstString(obj, "error", "short_error"); errMsg != "" {
 			lastErr = errMsg
+			if obj["event"] == "result" {
+				resultErr = errMsg
+			}
 		}
 		if txt := firstString(obj, "result", "response", "text", "output"); txt != "" {
 			lastText = txt
+		}
+		if txt, ok := obj["text_delta"].(string); ok {
+			deltaBuf.WriteString(txt)
 		}
 		if delta, ok := obj["delta"].(map[string]any); ok {
 			if txt := firstString(delta, "text"); txt != "" {
@@ -1920,6 +2112,10 @@ func ExtractStructuredOutput(tool clitools.ToolID, stdout, stderr string) (summa
 	}
 	if lastText != "" {
 		return lastText, convID
+	}
+	// An end-of-turn error outranks whatever partial text was streamed before it.
+	if resultErr != "" {
+		return "错误: " + resultErr, convID
 	}
 	if deltaBuf.Len() > 0 {
 		return strings.TrimSpace(deltaBuf.String()), convID

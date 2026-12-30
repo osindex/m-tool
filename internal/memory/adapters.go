@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mcore/internal/agent"
+	"mcore/internal/clitools"
 	"mcore/internal/notes"
 )
 
@@ -70,9 +71,12 @@ func (e *Engine) SyncAllLocal(ctx context.Context) SyncStats {
 		}
 	}
 
-	// 1. Claude Code: ~/.claude/projects/*/*.jsonl
-	if e.userHome != "" && ctx.Err() == nil {
-		claudeFiles := collectRecentFiles(filepath.Join(e.userHome, ".claude", "projects"), ".jsonl", 2, maxAdapterFilesPerSource)
+	// 1. Claude Code: ~/.claude/projects/*/*.jsonl + all isolated claude2..N profile homes
+	for _, projRoot := range e.claudeProjectsRoots() {
+		if ctx.Err() != nil {
+			break
+		}
+		claudeFiles := collectRecentFiles(projRoot, ".jsonl", 2, maxAdapterFilesPerSource)
 		for _, fi := range claudeFiles {
 			if ctx.Err() != nil {
 				break
@@ -88,9 +92,12 @@ func (e *Engine) SyncAllLocal(ctx context.Context) SyncStats {
 		}
 	}
 
-	// 2. Codex CLI: ~/.codex/sessions/**/*.jsonl
-	if e.userHome != "" && ctx.Err() == nil {
-		codexFiles := collectRecentFiles(filepath.Join(e.userHome, ".codex", "sessions"), ".jsonl", 4, maxAdapterFilesPerSource)
+	// 2. Codex CLI: ~/.codex/sessions/**/*.jsonl + all isolated codex2..N profile homes
+	for _, sessRoot := range e.codexSessionsRoots() {
+		if ctx.Err() != nil {
+			break
+		}
+		codexFiles := collectRecentFiles(sessRoot, ".jsonl", 4, maxAdapterFilesPerSource)
 		for _, fi := range codexFiles {
 			if ctx.Err() != nil {
 				break
@@ -106,9 +113,13 @@ func (e *Engine) SyncAllLocal(ctx context.Context) SyncStats {
 		}
 	}
 
-	// 3. Antigravity (agy): ~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl
-	if e.userHome != "" && ctx.Err() == nil {
-		agyFiles := collectAgyTranscripts(filepath.Join(e.userHome, ".gemini", "antigravity-cli", "brain"), maxAdapterFilesPerSource)
+	// 3. Antigravity (agy): ~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl,
+	// plus all isolated agy2..N profile homes so every account shares one searchable history.
+	for _, brainRoot := range e.agyBrainRoots() {
+		if ctx.Err() != nil {
+			break
+		}
+		agyFiles := collectAgyTranscripts(brainRoot, maxAdapterFilesPerSource)
 		for _, fi := range agyFiles {
 			if ctx.Err() != nil {
 				break
@@ -352,6 +363,98 @@ func collectRecentFiles(rootDir, ext string, maxDepth, limit int) []scannedFile 
 		out = out[:limit]
 	}
 	return out
+}
+
+func (e *Engine) claudeProjectsRoots() []string {
+	var roots []string
+	if e.userHome != "" {
+		roots = append(roots, filepath.Join(e.userHome, ".claude", "projects"))
+	}
+	if e.homeDir != "" {
+		for _, id := range clitools.ListAccounts(e.homeDir, clitools.ToolClaude) {
+			if clitools.IsExtraAccount(id) {
+				roots = append(roots, filepath.Join(clitools.AccountHome(e.homeDir, id), ".claude", "projects"))
+			}
+		}
+	}
+	return roots
+}
+
+func (e *Engine) codexSessionsRoots() []string {
+	var roots []string
+	if e.userHome != "" {
+		roots = append(roots, filepath.Join(e.userHome, ".codex", "sessions"))
+	}
+	if e.homeDir != "" {
+		for _, id := range clitools.ListAccounts(e.homeDir, clitools.ToolCodex) {
+			if clitools.IsExtraAccount(id) {
+				roots = append(roots, filepath.Join(clitools.AccountHome(e.homeDir, id), ".codex", "sessions"))
+			}
+		}
+	}
+	return roots
+}
+
+func (e *Engine) agyBrainRoots() []string {
+	var roots []string
+	if e.userHome != "" {
+		roots = append(roots, AgyBrainRoot(e.userHome))
+	}
+	if e.homeDir != "" {
+		for _, id := range clitools.ListAccounts(e.homeDir, clitools.ToolAgy) {
+			if clitools.IsExtraAccount(id) {
+				roots = append(roots, AgyBrainRoot(clitools.AccountHome(e.homeDir, id)))
+			}
+		}
+	}
+	return roots
+}
+
+// AgyBrainRoot returns the directory holding Antigravity conversation transcripts under an account home.
+func AgyBrainRoot(accountHome string) string {
+	return filepath.Join(accountHome, ".gemini", "antigravity-cli", "brain")
+}
+
+// AgyTranscriptExcerpt returns the most recent turns of one Antigravity conversation as plain text
+// ("[用户] …" / "[助手] …" lines), bounded by maxTurns and maxChars. It returns "" when the
+// conversation has no readable transcript.
+func AgyTranscriptExcerpt(brainRoot, convID string, maxTurns, maxChars int) string {
+	convID = strings.TrimSpace(convID)
+	if convID == "" || len(convID) > 128 {
+		return ""
+	}
+	for _, c := range convID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return ""
+		}
+	}
+	path := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+	rec, ok, err := parseAgyTranscript(path, time.Now().UnixNano())
+	if err != nil || !ok {
+		return ""
+	}
+	turns := rec.Turns
+	if maxTurns > 0 && len(turns) > maxTurns {
+		turns = turns[len(turns)-maxTurns:]
+	}
+	lines := make([]string, 0, len(turns))
+	total := 0
+	for i := len(turns) - 1; i >= 0; i-- {
+		label := "[助手] "
+		if turns[i].Role == "user" {
+			label = "[用户] "
+		}
+		line := label + truncateRunes(turns[i].Text, 1200)
+		if maxChars > 0 && total+len([]rune(line)) > maxChars && len(lines) > 0 {
+			break
+		}
+		total += len([]rune(line))
+		lines = append(lines, line)
+	}
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func collectAgyTranscripts(brainRoot string, limit int) []scannedFile {

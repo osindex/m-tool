@@ -331,6 +331,42 @@ func (a *App) settingsView() {
 						})
 					})
 
+					// One-click CLI telemetry & privacy opt-out strip (atomic rollback + terminal env injection)
+					ui.Row().Style(stToolRow, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10), s.Wrap(true)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+								ui.Text("CLI 遥测与隐私保护（屏蔽非必要遥测与错误上报）").Style(s.FontSize(12), s.FontWeight(s.Semibold))
+								ui.Show(a.cliTelemetryApplied, func() {
+									ui.Badge("配置已生效").Style(stBadgeSuccess)
+								})
+								ui.Show(func() bool { return !a.cliTelemetryApplied.Get() }, func() {
+									ui.Badge("仅内置终端生效").Style(stSoftMuted)
+								})
+							})
+							ui.Text("写入官方遥测关闭变量到 ~/.claude/settings.json（自动记录归属并保留用户原有隐私项，失败按快照无损回滚），同时向内置终端注入 DO_NOT_TRACK / OTEL_SDK_DISABLED。").Style(stMuted)
+						})
+						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+							ui.Button(func() string {
+								if a.cliDisableTelemetry.Get() {
+									return "屏蔽遥测: 开（点击撤销）"
+								}
+								return "一键开启遥测屏蔽"
+							}).
+								Style(
+									stPillBtn,
+									s.When(a.cliDisableTelemetry,
+										s.Background(s.Palette.Accent),
+										s.BorderColor(s.Palette.Accent),
+										s.TextColor(s.Palette.AccentText),
+										s.FontWeight(s.Semibold),
+									),
+								).
+								OnClick(func() {
+									a.ApplyCLITelemetryOptOut(!a.cliDisableTelemetry.Peek())
+								})
+						})
+					})
+
 					ui.DynamicOn(func() string {
 						var b strings.Builder
 						for _, st := range a.cliStatuses.Get() {
@@ -462,6 +498,151 @@ func (a *App) settingsView() {
 									})
 								})
 							}
+						})
+					})
+
+					// Unified Multi-Account Isolation (agy / claude / codex × N isolated profiles)
+					ui.Column().Style(stToolRow, s.Width(s.Fill), s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.Gap(3)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+									ui.Text("多账号隔离与额度自动切换（agy / claude / codex）").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									ui.Badge(func() string {
+										n := len(a.cliExtraAccounts.Get())
+										if n > 0 {
+											return fmt.Sprintf("已配置 %d 个隔离账号", n)
+										}
+										return "仅主账号"
+									}).Style(s.Dynamic(func() s.Attr {
+										if len(a.cliExtraAccounts.Get()) > 0 {
+											return stBadgeSuccess
+										}
+										return stSoftMuted
+									}))
+								})
+								ui.Text("同一 CLI 程序 + 独立目录隔离（USERPROFILE/HOME + CLAUDE_CONFIG_DIR / CODEX_HOME）：可同时登录多个账号互不串号，CLI 互调在当前账号额度用尽时自动切换到同 CLI 的下一个可用账号；所有账号的聊天记录均自动汇总进 MCore 共享记忆库。").Style(stMuted)
+								ui.Show(func() bool { return a.cliAccountSummary.Get() != "" }, func() {
+									ui.Text(a.cliAccountSummary.Get).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								})
+							})
+							ui.Button(func() string {
+								if a.agyAutoFailover.Get() {
+									return "额度满自动切换: 开"
+								}
+								return "额度满自动切换: 关"
+							}).
+								Tooltip("开启后，CLI 互调派给 agy / claude / codex 的任务在当前账号额度用尽时自动改由同 CLI 的下一个隔离账号接手执行").
+								Style(
+									stPillBtn,
+									s.When(a.agyAutoFailover,
+										s.Background(s.Palette.Selection),
+										s.BorderColor(s.Palette.Accent),
+									),
+								).
+								OnClick(func() { a.agyAutoFailover.Set(!a.agyAutoFailover.Peek()) })
+						})
+
+						ui.DynamicOn(func() string {
+							var b strings.Builder
+							for _, st := range a.cliStatuses.Get() {
+								fmt.Fprintf(&b, "%s:%v|", st.ID, st.Installed)
+							}
+							for _, ex := range a.cliExtraAccounts.Get() {
+								b.WriteString(string(ex))
+								b.WriteByte(',')
+							}
+							b.WriteString("|chk:")
+							b.WriteString(a.cliAccountChecking.Get())
+							return b.String()
+						}, func(_ string) {
+							installedMap := map[clitools.ToolID]bool{}
+							for _, st := range a.cliStatuses.Peek() {
+								installedMap[st.ID] = st.Installed
+							}
+							extrasByBase := map[clitools.ToolID][]clitools.ToolID{}
+							for _, ex := range a.cliExtraAccounts.Peek() {
+								base := clitools.BaseTool(ex)
+								extrasByBase[base] = append(extrasByBase[base], ex)
+							}
+							checking := a.cliAccountChecking.Peek()
+
+							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+								for _, baseTool := range clitools.MultiAccountTools() {
+									base := baseTool
+									installed := installedMap[base]
+									extras := extrasByBase[base]
+									ui.Row().Style(
+										s.Width(s.Fill),
+										s.Align(s.Center),
+										s.Justify(s.SpaceBetween),
+										s.Wrap(true),
+										s.Gap(8),
+										s.Padding(6, 10),
+										s.Radius(8),
+										s.Background(s.Palette.Background),
+										s.BorderWidth(1),
+										s.BorderColor(s.Palette.Border),
+									).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true), s.Grow(1)).Children(func() {
+											ui.Text(string(base)).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.MinWidth(52))
+											ui.Badge("主账号 " + string(base)).Style(stSoftMuted)
+											if len(extras) == 0 {
+												ui.Text("暂无隔离账号").Style(stMuted)
+											}
+											for _, exID := range extras {
+												acct := exID
+												ui.Row().Style(
+													s.Align(s.Center),
+													s.Gap(3),
+													s.Padding(2, 6),
+													s.Radius(6),
+													s.Background(s.Palette.Surface),
+													s.BorderWidth(1),
+													s.BorderColor(s.Palette.Border),
+												).Children(func() {
+													ui.Text(string(acct)).Style(s.FontSize(11), s.FontWeight(s.Semibold))
+													ui.Button("▶").
+														Tooltip("在终端中以隔离账号 " + string(acct) + " 启动 " + string(base)).
+														Style(stRowBtn, s.Padding(1, 5)).
+														Disabled(!installed).
+														OnClick(func() { a.LaunchCLIToolInTerminal(acct) })
+													ui.Button("登录").
+														Tooltip("重新在终端执行 " + string(acct) + " 登录流程（可换绑其他账号）").
+														Style(stRowBtn, s.Padding(1, 5)).
+														Disabled(!installed).
+														OnClick(func() { a.LoginExtraAccount(acct) })
+													ui.Button("✕").
+														Tooltip("移除隔离账号 " + string(acct) + "（仅删除该隔离目录，不影响主账号）").
+														Style(stRowBtn, s.Padding(1, 5), s.TextColor(s.Palette.Danger)).
+														OnClick(func() { a.RemoveExtraAccount(acct) })
+												})
+											}
+										})
+										ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+											if len(extras) > 0 {
+												chkLabel := "检测账号"
+												if checking == string(base) {
+													chkLabel = "检测中…"
+												}
+												ui.Button(chkLabel).
+													Tooltip("检测主账号 " + string(base) + " 与所有隔离账号的登录状态，确认互不串号").
+													Disabled(!installed || checking != "").
+													Style(stGhostBtn).
+													OnClick(func() { a.CheckToolAccounts(base) })
+												ui.Button("清除冷却").
+													Tooltip("立即清除 " + string(base) + " 各账号的额度冷却状态并切回主账号").
+													Style(stGhostBtn).
+													OnClick(func() { a.ClearToolAccountCooldowns(base) })
+											}
+											ui.Button("+ 新增 " + string(base) + " 账号").
+												Tooltip("为 " + string(base) + " 创建新的隔离目录并在终端中打开登录流程").
+												Disabled(!installed).
+												Style(s.Padding(4, 10), s.Radius(6), s.FontSize(11)).
+												OnClick(func() { a.AddExtraAccount(base) })
+										})
+									})
+								}
+							})
 						})
 					})
 

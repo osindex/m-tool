@@ -173,12 +173,13 @@ func (a *App) refreshMemoryView() {
 		sources = []string{src}
 	}
 	hits := a.memEngine.Search(memory.SearchOptions{
-		Query:     q,
-		Scope:     scope,
-		Workspace: ws,
-		Sources:   sources,
-		Limit:     50,
-		ForMCP:    false,
+		Query:           q,
+		Scope:           scope,
+		Workspace:       ws,
+		Sources:         sources,
+		IncludeInactive: a.memIncludeInactive.Peek(),
+		Limit:           50,
+		ForMCP:          false,
 	})
 	a.memHits.Set(hits)
 	a.memStats.Set(a.memEngine.Stats())
@@ -260,20 +261,22 @@ func (a *App) saveNewMemoryCard() {
 			tags = append(tags, t)
 		}
 	}
-	card, err := a.memEngine.UpsertCard(memory.MemoryCard{
+	out, err := a.memEngine.SaveCardChecked(memory.MemoryCard{
 		Scope:      scope,
 		Workspace:  ws,
 		Category:   a.memCardCategory.Peek(),
+		Status:     memory.StatusActive,
 		Title:      title,
 		Content:    content,
 		Tags:       tags,
 		CreatedBy:  "user",
 		MCPVisible: true,
-	})
+	}, memory.SaveCardOptions{CheckDuplicates: true})
 	if err != nil {
 		a.toast("保存记忆失败: " + err.Error())
 		return
 	}
+	card := out.Card
 	a.memCardTitle.Set("")
 	a.memCardContent.Set("")
 	a.memCardTags.Set("")
@@ -284,7 +287,115 @@ func (a *App) saveNewMemoryCard() {
 	a.memSelectedCard.Set(&cp)
 	a.memSelectedConv.Set(nil)
 	a.refreshMemoryView()
-	a.toast("已保存记忆卡片: " + card.Title)
+	if len(out.SimilarCards) > 0 {
+		a.toast(fmt.Sprintf("已保存（检测到相似卡片「%s」，可按需合并或标为已过时）", out.SimilarCards[0].Title))
+	} else {
+		a.toast("已保存记忆卡片并同步至 Markdown 记忆库: " + card.Title)
+	}
+}
+
+func (a *App) openMemoryVaultDir() {
+	if a.memEngine == nil || a.memAppCtx.Err() != nil {
+		return
+	}
+	a.memWG.Add(1)
+	go func() {
+		defer a.memWG.Done()
+		_, _ = a.memEngine.ExportAllCardsToVault()
+		dir := a.memEngine.VaultDir()
+		_ = os.MkdirAll(dir, 0o700)
+		a.termMu.Lock()
+		opener := a.openPathHook
+		a.termMu.Unlock()
+		if opener == nil {
+			opener = mygo.Shell.OpenPath
+		}
+		err := opener(dir)
+		if a.memAppCtx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if err != nil {
+				a.toast("打开 Markdown 记忆库失败: " + err.Error())
+				return
+			}
+			a.refreshMemoryView()
+			a.toast("已打开 Markdown 记忆库（可直接用 Obsidian / 编辑器编辑）")
+		})
+	}()
+}
+
+func (a *App) reloadMemoryVaultFromDisk() {
+	if a.memEngine == nil || a.memAppCtx.Err() != nil {
+		return
+	}
+	a.memWG.Add(1)
+	go func() {
+		defer a.memWG.Done()
+		st, err := a.memEngine.SyncVaultFromDisk()
+		if a.memAppCtx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if err != nil {
+				a.toast("重载 Markdown 记忆库失败: " + err.Error())
+				return
+			}
+			a.refreshMemoryView()
+			a.toast(fmt.Sprintf("Markdown 同步完成：扫描 %d 篇，新增 %d，更新 %d", st.TotalFiles, st.Imported, st.Updated))
+		})
+	}()
+}
+
+func (a *App) commitMemoryVaultSnapshot() {
+	if a.memEngine == nil || a.memAppCtx.Err() != nil {
+		return
+	}
+	a.memWG.Add(1)
+	go func() {
+		defer a.memWG.Done()
+		hash, err := a.memEngine.CommitVaultSnapshot("")
+		if a.memAppCtx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if err != nil {
+				a.toast("Git 快照失败: " + err.Error())
+				return
+			}
+			a.refreshMemoryView()
+			if hash == "clean" {
+				a.toast("Markdown 记忆库无新改动，Git 历史已是最新")
+				return
+			}
+			a.toast("已创建记忆库 Git 快照: " + hash)
+		})
+	}()
+}
+
+func (a *App) toggleMemoryHooks() {
+	home, _ := a.getMeshState()
+	cur := memory.DetectMemoryHooks(home)
+	allOn := cur.Claude && cur.Codex && cur.Agy
+	var (
+		next memory.MemoryHooksStatus
+		err  error
+	)
+	if allOn {
+		next, err = memory.RemoveMemoryHooksWithProfiles(home, a.HomeDir)
+	} else {
+		next, err = memory.SyncMemoryHooksWithProfiles(home, a.HomeDir)
+	}
+	a.memHooksStatus.Set(next)
+	if err != nil {
+		a.toast("更新三端记忆规则失败: " + err.Error())
+		return
+	}
+	if allOn {
+		a.toast("已从 Claude / Codex / AGY 及所有隔离账号移除 MCore 记忆规则段（保留原有配置）")
+	} else {
+		a.toast("已将共享记忆规则写入 Claude / Codex / AGY 及所有隔离账号（开会话对齐 + 收尾沉淀）")
+	}
 }
 
 func readBoundedImportFile(p string) ([]byte, error) {
@@ -566,7 +677,11 @@ func formatUnixShort(ts int64) string {
 func (a *App) memoryView() {
 	// Live refresh whenever search query or filter changes.
 	ui.Watch(func() string {
-		return a.memSearch.Get() + "\x00" + a.memSourceFilter.Get() + "\x00" + a.memScopeFilter.Get()
+		inc := "0"
+		if a.memIncludeInactive.Get() {
+			inc = "1"
+		}
+		return a.memSearch.Get() + "\x00" + a.memSourceFilter.Get() + "\x00" + a.memScopeFilter.Get() + "\x00" + inc
 	}, func(_, _ string) {
 		a.refreshMemoryView()
 	})
@@ -583,6 +698,38 @@ func (a *App) memoryView() {
 					Tooltip("增量扫描本机 Claude Code / Codex / AGY / MCore 对话与速记").
 					Style(stPillBtn).
 					OnClick(func() { a.syncLocalMemoriesAsync(true) })
+
+				ui.Button("📂 MD 库").
+					Tooltip("导出并打开本地 Markdown 记忆库（memory-vault），可直接用 Obsidian/VS Code 编辑").
+					Style(stPillBtn).
+					OnClick(a.openMemoryVaultDir)
+
+				ui.Button("重载 MD").
+					Tooltip("从本地 memory-vault/*.md 重新载入外部编辑的 Markdown 记忆并重建索引").
+					Style(stPillBtn).
+					OnClick(a.reloadMemoryVaultFromDisk)
+
+				ui.Button("Git 快照").
+					Tooltip("为本地 Markdown 记忆库提交一次 Git 快照，支持 diff 与版本回滚").
+					Style(stPillBtn).
+					OnClick(a.commitMemoryVaultSnapshot)
+
+				ui.Button(func() string {
+					st := a.memHooksStatus.Get()
+					if st.Claude && st.Codex && st.Agy {
+						return "三端规则: 已接入"
+					}
+					return "接入三端规则"
+				}).
+					Tooltip("一键将 MCore 共享记忆协议写入 Claude (~/.claude/CLAUDE.md)、Codex (~/.codex/AGENTS.md) 与 AGY (~/.gemini/GEMINI.md)").
+					Style(
+						stPillBtn,
+						s.When(func() bool {
+							st := a.memHooksStatus.Get()
+							return st.Claude && st.Codex && st.Agy
+						}, s.BorderColor(s.Palette.Success), s.TextColor(s.Palette.Success)),
+					).
+					OnClick(a.toggleMemoryHooks)
 
 				ui.Button("导入").
 					Tooltip("导入 ChatGPT / Claude / Chat Memo JSON 或 Markdown 对话归档").
@@ -797,6 +944,17 @@ func (a *App) memoryListPane() {
 						).
 						OnClick(func() { a.memScopeFilter.Set(scID) })
 				}
+				ui.Button("含过时/归档").
+					Style(
+						stGhostBtn,
+						s.Padding(2, 8),
+						s.When(a.memIncludeInactive,
+							s.Background(s.Palette.Surface),
+							s.TextColor(s.Palette.Warning),
+							s.FontWeight(s.Semibold),
+						),
+					).
+					OnClick(func() { a.memIncludeInactive.Set(!a.memIncludeInactive.Peek()) })
 			})
 			ui.Text(func() string {
 				st := a.memStats.Get()
@@ -822,6 +980,8 @@ func (a *App) memoryListPane() {
 					if h.MCPVisible {
 						sb.WriteByte('M')
 					}
+					sb.WriteString(h.Status)
+					sb.WriteByte(':')
 					sb.WriteString(strconv.FormatInt(h.UpdatedAt, 10))
 					sb.WriteByte(':')
 					sb.WriteString(h.Title)
@@ -864,6 +1024,9 @@ func (a *App) memoryListPane() {
 											ui.Text("📌").Style(s.FontSize(10))
 										}
 										ui.Text(badge).Style(stSoftInfo)
+										if hit.Kind == "card" && hit.Status != "" && hit.Status != memory.StatusActive {
+											ui.Text(memory.StatusDisplayName(hit.Status)).Style(stSoftWarning)
+										}
 										if !hit.MCPVisible {
 											ui.Text("仅本地").Style(stSoftMuted)
 										}
@@ -891,7 +1054,7 @@ func (a *App) memoryDetailPane() {
 			conv := a.memSelectedConv.Get()
 			var flags string
 			if c != nil {
-				flags = fmt.Sprintf("%v-%v-%d-%s-%d", c.Pinned, c.MCPVisible, c.UpdatedAt, c.Title, len(c.Content))
+				flags = fmt.Sprintf("%v-%v-%s-%d-%d-%s-%d", c.Pinned, c.MCPVisible, c.Status, c.Revision, c.UpdatedAt, c.Title, len(c.Content))
 			} else if conv != nil {
 				flags = fmt.Sprintf("%v-%s-%d-%s-%d", conv.MCPVisible, conv.Workspace, conv.UpdatedAt, conv.ContentHash, len(conv.Turns))
 			}
@@ -922,6 +1085,13 @@ func (a *App) renderCardDetail(card *memory.MemoryCard) {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 				ui.Text(memory.CategoryDisplayName(c.Category)).Style(stSoftInfo)
+				statusStyle := stSoftSuccess
+				if memory.NormalizeCardStatus(c.Status) == memory.StatusPendingVerification {
+					statusStyle = stSoftWarning
+				} else if memory.IsInactiveStatus(c.Status) {
+					statusStyle = stSoftMuted
+				}
+				ui.Text(memory.StatusDisplayName(c.Status)).Style(statusStyle)
 				if c.Scope == memory.ScopeGlobal {
 					ui.Text("全局").Style(stSoftSuccess)
 				} else if c.Workspace != "" {
@@ -933,10 +1103,47 @@ func (a *App) renderCardDetail(card *memory.MemoryCard) {
 					ui.Text("仅本地可见").Style(stSoftMuted)
 				}
 			})
-			ui.Text("来源: " + c.CreatedBy + " · " + formatUnixShort(c.UpdatedAt)).Style(stMonoSmall)
+			meta := fmt.Sprintf("来源: %s · r%d · %s", c.CreatedBy, max(c.Revision, 1), formatUnixShort(c.UpdatedAt))
+			if len(c.ContentSHA256) >= 8 {
+				meta += " · #" + c.ContentSHA256[:8]
+			}
+			ui.Text(meta).Style(stMonoSmall)
 		})
 
 		ui.Text(c.Title).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+		if c.VaultPath != "" {
+			ui.Text("Markdown: memory-vault/" + c.VaultPath).Style(stMonoSmall)
+		}
+
+		// Lifecycle status quick switcher
+		ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(4)).Children(func() {
+			ui.Text("状态:").Style(stMonoSmall)
+			for _, stItem := range []struct{ id, label string }{
+				{memory.StatusActive, "生效中"},
+				{memory.StatusPendingVerification, "待验证"},
+				{memory.StatusOutdated, "已过时"},
+				{memory.StatusArchived, "已归档"},
+			} {
+				sid := stItem.id
+				isCur := memory.NormalizeCardStatus(c.Status) == sid
+				btnStyle := stGhostBtn
+				if isCur {
+					btnStyle = stNavActiveInk
+				}
+				ui.Button(stItem.label).
+					Style(btnStyle, s.Padding(2, 8)).
+					OnClick(func() {
+						if updated, err := a.memEngine.SetCardStatus(c.ID, sid); err == nil {
+							cp := updated
+							a.memSelectedCard.Set(&cp)
+							a.refreshMemoryView()
+							a.toast("状态已切换为: " + memory.StatusDisplayName(sid))
+						} else {
+							a.toast("更新状态失败: " + err.Error())
+						}
+					})
+			}
+		})
 
 		// Action toolbar
 		ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {

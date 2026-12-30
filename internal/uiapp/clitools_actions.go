@@ -12,6 +12,7 @@ import (
 	"mcore/internal/climesh"
 	"mcore/internal/clitools"
 	"mcore/internal/config"
+	"mcore/internal/memory"
 )
 
 // SetCLIUserHome overrides the home directory used for CLI detection/configuration (for tests).
@@ -33,6 +34,7 @@ func (a *App) SetCLIUserHome(dir string) {
 		old.Close()
 	}
 	a.startCLIMeshDaemon()
+	a.memHooksStatus.Set(memory.DetectMemoryHooks(dir))
 	a.refreshCLITools()
 	a.refreshCLIMesh()
 }
@@ -52,10 +54,57 @@ func (a *App) refreshCLITools() {
 	home, _ := a.getMeshState()
 	go func() {
 		statuses := clitools.DetectAll(home)
+		teleOn := clitools.DetectTelemetryOptOut(home)
 		a.post(func() {
 			a.cliStatuses.Set(statuses)
+			a.cliTelemetryApplied.Set(teleOn)
 		})
 	}()
+}
+
+func (a *App) cliDisableTelemetryEnabled() bool {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return config.BoolOr(a.cfg.CLIDisableTelemetry, true)
+}
+
+// ApplyCLITelemetryOptOut updates ~/.claude/settings.json, its ownership state file, and MCore config
+// inside a single serialized transaction; any failure rolls back memory, UI, and both disk files atomically.
+func (a *App) ApplyCLITelemetryOptOut(enabled bool) {
+	home, _ := a.getMeshState()
+	res, err := clitools.ApplyTelemetryOptOutWithCommit(home, enabled, func() error {
+		a.cfgMu.Lock()
+		defer a.cfgMu.Unlock()
+		prevPtr := a.cfg.CLIDisableTelemetry
+		a.cfg.CLIDisableTelemetry = config.BoolPtr(enabled)
+		if saveErr := config.Save(a.HomeDir, a.cfg); saveErr != nil {
+			a.cfg.CLIDisableTelemetry = prevPtr
+			return saveErr
+		}
+		return nil
+	})
+	if err != nil {
+		a.cliDisableTelemetry.Set(a.cliDisableTelemetryEnabled())
+		a.cliTelemetryApplied.Set(clitools.DetectTelemetryOptOut(home))
+		a.toast("更新 CLI 遥测配置失败: " + err.Error())
+		a.appendCLILog("更新 CLI 遥测配置失败: " + err.Error())
+		return
+	}
+
+	a.cliDisableTelemetry.Set(a.cliDisableTelemetryEnabled())
+	a.cliTelemetryApplied.Set(clitools.DetectTelemetryOptOut(home))
+	if enabled {
+		for _, p := range res.FilePaths {
+			a.appendCLILog("已写入遥测屏蔽配置到 " + p + "（CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC / DISABLE_TELEMETRY / DISABLE_ERROR_REPORTING / DO_NOT_TRACK）")
+		}
+		a.toast("已一键写入 CLI 遥测屏蔽配置（配置文件与新开内置终端立即生效）")
+	} else {
+		for _, p := range res.FilePaths {
+			a.appendCLILog("已从 " + p + " 撤销 MCore 写入的遥测屏蔽变量（保留用户原有隐私配置）")
+		}
+		a.toast("已撤销 MCore 写入的遥测配置（新开内置终端生效）")
+	}
+	a.refreshCLITools()
 }
 
 func (a *App) missingCLICount() int {
@@ -71,9 +120,11 @@ func (a *App) missingCLICount() int {
 func (a *App) buildCLISyncConfig() clitools.SyncConfig {
 	a.cfgMu.Lock()
 	sc := clitools.SyncConfig{
-		BaseURL: a.cfg.BaseURL,
-		APIKey:  a.cfg.APIKey,
-		Model:   a.cfg.Model,
+		BaseURL:              a.cfg.BaseURL,
+		APIKey:               a.cfg.APIKey,
+		Model:                a.cfg.Model,
+		DisableTelemetry:     config.BoolOr(a.cfg.CLIDisableTelemetry, true),
+		DisableTelemetryFunc: a.cliDisableTelemetryEnabled,
 	}
 	useProxy := a.cfg.LLMUseProxy
 	a.cfgMu.Unlock()
@@ -272,7 +323,7 @@ func (a *App) InstallAndConfigureCLITool(id clitools.ToolID) {
 		proxyEnv = a.proxyMgr.EnvVars()
 	}
 	sc := a.buildCLISyncConfig()
-	userHome := a.cliUserHome
+	userHome, _ := a.getMeshState()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
@@ -343,7 +394,7 @@ func (a *App) InstallAllMissingCLITools() {
 		proxyEnv = a.proxyMgr.EnvVars()
 	}
 	sc := a.buildCLISyncConfig()
-	userHome := a.cliUserHome
+	userHome, _ := a.getMeshState()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
@@ -401,7 +452,8 @@ func (a *App) LaunchEgoLite() {
 			proxyHTTP = "http://" + snap.HTTPAddr
 		}
 	}
-	if err := clitools.LaunchEgoBrowser(a.cliUserHome, proxyHTTP); err != nil {
+	userHome, _ := a.getMeshState()
+	if err := clitools.LaunchEgoBrowser(userHome, proxyHTTP); err != nil {
 		a.toast("未找到 Ego Lite，正在打开官方下载页…")
 		_ = mygo.Shell.OpenExternal(clitools.EgoDownloadURL)
 		return
@@ -416,12 +468,17 @@ func (a *App) LaunchEgoLite() {
 // LaunchCLIToolInTerminal opens the Terminal tab and executes the requested CLI command
 // inside the active terminal session (creating one in the current workspace if needed).
 func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
-	if id == clitools.ToolEgo && clitools.FindEgoBrowserApp(a.cliUserHome) != "" {
+	userHome, _ := a.getMeshState()
+	if id == clitools.ToolEgo && clitools.FindEgoBrowserApp(userHome) != "" {
 		a.LaunchEgoLite()
 		return
 	}
-	if (id == clitools.ToolAgy || id == clitools.ToolClaude || id == clitools.ToolCodex) && a.resolveCLIBinary(id) == "" {
-		a.toast(fmt.Sprintf("未检测到 %s 可执行文件，请先在设置页安装或点击重新检测", id))
+	if isAICLITool(id) && a.resolveCLIBinary(clitools.BaseTool(id)) == "" {
+		a.toast(fmt.Sprintf("未检测到 %s 可执行文件，请先在设置页安装或点击重新检测", clitools.BaseTool(id)))
+		return
+	}
+	if clitools.IsExtraAccount(id) && !clitools.AccountInitialized(a.HomeDir, id) {
+		a.LoginExtraAccount(id)
 		return
 	}
 	a.activeNav.Set(NavTerminal)
@@ -434,7 +491,7 @@ func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 		return
 	}
 	cmd := a.buildCLICommand(id, false)
-	if id == clitools.ToolAgy || id == clitools.ToolClaude || id == clitools.ToolCodex {
+	if isAICLITool(id) {
 		tab.CLITool.Set(string(id))
 		a.syncRememberedTab(tab)
 		a.syncTerminalShadow()
@@ -442,7 +499,7 @@ func (a *App) LaunchCLIToolInTerminal(id clitools.ToolID) {
 	t.Send([]byte(cmd + "\r"))
 	a.focusActiveTerminal()
 	autoApprove := a.cliAutoApprove.Peek()
-	if autoApprove && len(clitools.LaunchArgs(id, true)) > 0 {
+	if autoApprove && len(clitools.LaunchArgs(clitools.BaseTool(id), true)) > 0 {
 		a.toast("已以最高权限（免确认）在终端 [" + tab.Title.Peek() + "] 启动 " + string(id))
 		return
 	}

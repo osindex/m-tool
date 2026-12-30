@@ -72,7 +72,7 @@ func (c LimiterConfig) Normalize() LimiterConfig {
 
 // RunRequest describes one CLI delegation request (sync or async).
 type RunRequest struct {
-	Agent          string `json:"agent"`                     // agy | claude | codex
+	Agent          string `json:"agent"`                     // agy | agy2 | claude | codex
 	Prompt         string `json:"prompt"`                    // task prompt
 	Cwd            string `json:"cwd,omitempty"`             // workspace directory
 	Caller         string `json:"caller,omitempty"`          // optional caller label (e.g. codex / claude / agy / user)
@@ -97,6 +97,8 @@ type RunRequest struct {
 type TaskRecord struct {
 	ID               string     `json:"id"`
 	Agent            string     `json:"agent"`
+	Account          string     `json:"account,omitempty"`       // Antigravity account that actually ran the task (agy | agy2), set once agy2 is enabled
+	FailoverFrom     string     `json:"failover_from,omitempty"` // account that ran out of quota before Account took over
 	Caller           string     `json:"caller,omitempty"`
 	Chain            string     `json:"chain,omitempty"`
 	Hop              int        `json:"hop"`

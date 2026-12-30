@@ -9,20 +9,24 @@ import (
 )
 
 type indexDoc struct {
-	key        string // "card:<id>" or "conv:<id>"
-	kind       string // "card" | "conversation"
-	id         string
-	source     string
-	category   string
-	scope      string
-	title      string
-	body       string
-	workspace  string
-	sourceURL  string
-	tags       []string
-	pinned     bool
-	mcpVisible bool
-	updatedAt  int64
+	key           string // "card:<id>" or "conv:<id>"
+	kind          string // "card" | "conversation"
+	id            string
+	source        string
+	category      string
+	status        string
+	scope         string
+	title         string
+	body          string
+	workspace     string
+	sourceURL     string
+	vaultPath     string
+	contentSHA256 string
+	tags          []string
+	pinned        bool
+	mcpVisible    bool
+	analogyOnly   bool
+	updatedAt     int64
 
 	titleTF map[string]int
 	bodyTF  map[string]int
@@ -168,8 +172,9 @@ func buildIndexDoc(d indexDoc) indexDoc {
 	return d
 }
 
-// searchDocs executes pure-Go BM25 scoring with title/card/pinned/recency boosts across candidate docs.
-func searchDocs(cands []indexDoc, query string, limit int) []SearchHit {
+// searchDocs executes pure-Go BM25 scoring with title/card/pinned/recency boosts across candidate docs,
+// optionally applying a relative relevance floor (e.g. 0.5 drops weak tail hits below 50% of topScore).
+func searchDocs(cands []indexDoc, query string, limit int, floorRatio float64) []SearchHit {
 	if limit <= 0 {
 		limit = 12
 	}
@@ -294,6 +299,16 @@ func searchDocs(cands []indexDoc, query string, limit int) []SearchHit {
 		}
 		return results[i].doc.id < results[j].doc.id
 	})
+	if floorRatio > 0 && floorRatio < 1.0 && len(results) > 1 {
+		minScore := results[0].score * floorRatio
+		filtered := results[:0]
+		for _, r := range results {
+			if r.score >= minScore {
+				filtered = append(filtered, r)
+			}
+		}
+		results = filtered
+	}
 	if len(results) > limit {
 		results = results[:limit]
 	}
@@ -321,21 +336,31 @@ func uniqueTokens(in []string) []string {
 }
 
 func docToHit(d indexDoc, query string, score float64) SearchHit {
+	status := d.status
+	if d.kind == "card" {
+		status = NormalizeCardStatus(status)
+	}
+	canAuthorize := !d.analogyOnly && (d.kind != "card" || status == StatusActive)
 	return SearchHit{
-		Kind:       d.kind,
-		ID:         d.id,
-		Source:     d.source,
-		Category:   d.category,
-		Scope:      d.scope,
-		Title:      d.title,
-		Snippet:    makeSnippet(d.body, query, 160),
-		Workspace:  d.workspace,
-		SourceURL:  d.sourceURL,
-		Tags:       append([]string(nil), d.tags...),
-		Pinned:     d.pinned,
-		MCPVisible: d.mcpVisible,
-		Score:      score,
-		UpdatedAt:  d.updatedAt,
+		Kind:               d.kind,
+		ID:                 d.id,
+		Source:             d.source,
+		Category:           d.category,
+		Status:             status,
+		Scope:              d.scope,
+		Title:              d.title,
+		Snippet:            makeSnippet(d.body, query, 160),
+		Workspace:          d.workspace,
+		SourceURL:          d.sourceURL,
+		VaultPath:          d.vaultPath,
+		ContentSHA256:      d.contentSHA256,
+		Tags:               append([]string(nil), d.tags...),
+		Pinned:             d.pinned,
+		MCPVisible:         d.mcpVisible,
+		CanAuthorizeAction: canAuthorize,
+		AnalogyOnly:        d.analogyOnly,
+		Score:              score,
+		UpdatedAt:          d.updatedAt,
 	}
 }
 

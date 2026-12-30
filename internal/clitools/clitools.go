@@ -98,11 +98,13 @@ type ToolStatus struct {
 
 // SyncConfig carries user LLM & proxy settings applied during one-click configuration.
 type SyncConfig struct {
-	BaseURL     string
-	APIKey      string
-	Model       string
-	ProxyHTTP   string // e.g. "http://127.0.0.1:10809" when proxy should be written
-	ForceInject bool   // when true, explicitly injects relay config even if OAuth exists (always backs up first)
+	BaseURL              string
+	APIKey               string
+	Model                string
+	ProxyHTTP            string // e.g. "http://127.0.0.1:10809" when proxy should be written
+	ForceInject          bool   // when true, explicitly injects relay config even if OAuth exists (always backs up first)
+	DisableTelemetry     bool
+	DisableTelemetryFunc func() bool // optional live reader evaluated inside claudeConfigMu to prevent stale races
 }
 
 // DetectAll probes local installation & config status for codex, agy, and claude.
@@ -569,7 +571,7 @@ func Configure(id ToolID, userHome string, cfg SyncConfig) (string, error) {
 	case ToolCodex:
 		return configureCodex(userHome, baseURL, apiKey, model, cfg.ForceInject)
 	case ToolClaude:
-		return configureClaude(userHome, baseURL, apiKey, model, strings.TrimSpace(cfg.ProxyHTTP), cfg.ForceInject)
+		return configureClaude(userHome, baseURL, apiKey, model, strings.TrimSpace(cfg.ProxyHTTP), cfg.ForceInject, cfg.DisableTelemetry, cfg.DisableTelemetryFunc)
 	case ToolAgy:
 		return configureAgy(userHome)
 	case ToolEgo:
@@ -1060,21 +1062,34 @@ func restoreCodexOAuth(userHome string) (string, string, error) {
 	return cfgPath, restoredDesc, nil
 }
 
-func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string, forceInject bool) (string, error) {
-	dir := filepath.Join(userHome, ".claude")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string, forceInject, disableTelemetry bool, liveDisableFn func() bool) (string, error) {
+	claudeConfigMu.Lock()
+	defer claudeConfigMu.Unlock()
+
+	if liveDisableFn != nil {
+		disableTelemetry = liveDisableFn()
+	}
+
+	rootFS, dir, dirExisted, err := openSafeClaudeRoot(userHome, true)
+	if err != nil {
 		return "", err
 	}
-	cfgPath := filepath.Join(dir, "settings.json")
+	defer rootFS.Close()
+
+	snap, err := captureClaudeSnapshot(rootFS, dir, dirExisted)
+	if err != nil {
+		return "", err
+	}
+	cfgPath := filepath.Join(dir, claudeSettingsFile)
 	root := map[string]any{}
-	if raw, err := os.ReadFile(cfgPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if uerr := json.Unmarshal(raw, &root); uerr != nil || root == nil {
+	if snap.SettingsExisted && len(strings.TrimSpace(string(snap.SettingsBytes))) > 0 {
+		if uerr := json.Unmarshal(snap.SettingsBytes, &root); uerr != nil || root == nil {
 			return "", fmt.Errorf("解析现有 %s 失败，已中止写入以防覆盖原配置: %w", cfgPath, uerr)
 		}
 	}
-	envMap, ok := root["env"].(map[string]any)
-	if !ok || envMap == nil {
-		envMap = map[string]any{}
+	envMap, err := extractStrictEnvMap(root, cfgPath, true)
+	if err != nil {
+		return "", err
 	}
 	// Protect native Claude OAuth unless user explicitly clicks "注入中转".
 	if forceInject || !hasClaudeOAuth(userHome) {
@@ -1105,7 +1120,7 @@ func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string, forceIn
 				}
 			}
 			if bData, berr := json.MarshalIndent(origEnv, "", "  "); berr == nil {
-				_ = writeFileAtomic(bakPath, bData, 0o600)
+				_ = rootWriteFileAtomic(rootFS, ".mcore-claude-env.bak.json", bakPath, bData)
 			}
 		}
 		if baseURL != "" {
@@ -1132,26 +1147,64 @@ func configureClaude(userHome, baseURL, apiKey, model, proxyHTTP string, forceIn
 		envMap["HTTP_PROXY"] = safeProxy
 		envMap["HTTPS_PROXY"] = safeProxy
 	}
+	var state telemetryOwnershipState
+	if disableTelemetry {
+		state, err = loadTelemetryStateFromRoot(rootFS, dir)
+		if err != nil {
+			return "", err
+		}
+		// During gateway config re-sync, preserve any subsequent manual user override on telemetry keys.
+		applyManagedClaudeTelemetry(envMap, &state, true, true)
+	}
 	root["env"] = envMap
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	if err := writeFileAtomic(cfgPath, out, 0o600); err != nil {
+	out = append(out, '\n')
+	if len(out) > maxClaudeConfigBytes {
+		return "", fmt.Errorf("待写入配置文件 %s 超过 4 MiB 安全上限", cfgPath)
+	}
+	if disableTelemetry {
+		if _, err := encodeTelemetryState(state); err != nil {
+			return "", err
+		}
+	}
+	if err := rootWriteFileAtomic(rootFS, claudeSettingsFile, cfgPath, out); err != nil {
 		return "", err
+	}
+	if disableTelemetry {
+		if _, err := saveTelemetryStateInRoot(rootFS, dir, snap, state); err != nil {
+			if rbErr := restoreSnapshotInRoot(rootFS, dir, snap); rbErr != nil {
+				return "", fmt.Errorf("写入遥测归属状态失败 (%v)，且回滚原配置失败 (%w)", err, rbErr)
+			}
+			return "", fmt.Errorf("写入遥测归属状态失败（已回滚 %s）: %w", cfgPath, err)
+		}
 	}
 	return cfgPath, nil
 }
 
 func restoreClaudeOAuth(userHome string) (string, string, error) {
-	dir := filepath.Join(userHome, ".claude")
-	cfgPath := filepath.Join(dir, "settings.json")
-	raw, err := os.ReadFile(cfgPath)
+	claudeConfigMu.Lock()
+	defer claudeConfigMu.Unlock()
+
+	rootFS, dir, _, err := openSafeClaudeRoot(userHome, false)
+	cfgPath := filepath.Join(userHome, ".claude", claudeSettingsFile)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return cfgPath, "Claude 当前无中转覆盖，保持原生 OAuth 登录", nil
-		}
 		return cfgPath, "", err
+	}
+	if rootFS == nil {
+		return cfgPath, "Claude 当前无中转覆盖，保持原生 OAuth 登录", nil
+	}
+	defer rootFS.Close()
+
+	cfgPath = filepath.Join(dir, claudeSettingsFile)
+	exists, raw, err := rootReadRegularFile(rootFS, claudeSettingsFile, cfgPath)
+	if err != nil {
+		return cfgPath, "", err
+	}
+	if !exists {
+		return cfgPath, "Claude 当前无中转覆盖，保持原生 OAuth 登录", nil
 	}
 	root := map[string]any{}
 	if len(strings.TrimSpace(string(raw))) > 0 {
@@ -1159,12 +1212,15 @@ func restoreClaudeOAuth(userHome string) (string, string, error) {
 			return cfgPath, "", fmt.Errorf("解析 %s 失败: %w", cfgPath, uerr)
 		}
 	}
-	if envMap, ok := root["env"].(map[string]any); ok && envMap != nil {
-		// Restore user's preexisting non-MCore ANTHROPIC_* env keys if a pre-injection snapshot exists;
-		// otherwise remove only the MCore-injected override keys.
-		bakPath := filepath.Join(dir, ".mcore-claude-env.bak.json")
+	envMap, eerr := extractStrictEnvMap(root, cfgPath, false)
+	if eerr != nil {
+		return cfgPath, "", eerr
+	}
+	if envMap != nil {
+		const bakName = ".mcore-claude-env.bak.json"
+		bakPath := filepath.Join(dir, bakName)
 		var origEnv map[string]any
-		if bakRaw, berr := os.ReadFile(bakPath); berr == nil && len(bakRaw) > 0 {
+		if bakExists, bakRaw, berr := rootReadRegularFile(rootFS, bakName, bakPath); berr == nil && bakExists && len(bakRaw) > 0 {
 			_ = json.Unmarshal(bakRaw, &origEnv)
 		}
 		for _, k := range []string{
@@ -1184,14 +1240,17 @@ func restoreClaudeOAuth(userHome string) (string, string, error) {
 			}
 			delete(envMap, k)
 		}
-		_ = os.Remove(bakPath)
+		if ok, rerr := rootEnsureRegularIfExists(rootFS, bakName, bakPath); rerr == nil && ok {
+			_ = rootFS.Remove(bakName)
+		}
 		root["env"] = envMap
 	}
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return cfgPath, "", err
 	}
-	if err := writeFileAtomic(cfgPath, out, 0o600); err != nil {
+	out = append(out, '\n')
+	if err := rootWriteFileAtomic(rootFS, claudeSettingsFile, cfgPath, out); err != nil {
 		return cfgPath, "", err
 	}
 	return cfgPath, "已清除 Claude 的 ANTHROPIC_BASE_URL / TOKEN / MODEL 覆盖，恢复原生 OAuth 登录", nil

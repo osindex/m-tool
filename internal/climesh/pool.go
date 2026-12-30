@@ -86,6 +86,7 @@ func makeSessionBucketKey(agent, cwd, sessionKey, model string, autoApprove bool
 // atomic.Bool for dead/exited state, and sync.Once for idempotent teardown without PID-reuse kills.
 type warmWorker struct {
 	key        sessionBucketKey
+	gen        uint64
 	toolID     clitools.ToolID
 	binPath    string
 	cmd        *exec.Cmd
@@ -159,24 +160,15 @@ func (w *warmWorker) drainStderr() string {
 }
 
 // supportsWarmStreamJSON reports whether toolID supports persistent bidirectional NDJSON stdin/stdout turns.
+// Antigravity is excluded: its stream-json input takes a different message envelope and its -p flag
+// requires an inline prompt, so a warm agy worker exits before the first turn. agy keeps context
+// across calls by resuming the cached conversation ID on the regular one-shot path instead.
 func supportsWarmStreamJSON(toolID clitools.ToolID) bool {
-	return toolID == clitools.ToolClaude || toolID == clitools.ToolAgy
+	return toolID == clitools.ToolClaude
 }
 
 func buildWarmStreamArgs(id clitools.ToolID, req RunRequest, autoApprove bool) []string {
 	switch id {
-	case clitools.ToolAgy:
-		args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json"}
-		if autoApprove {
-			args = append(args, "--dangerously-skip-permissions")
-		}
-		if cid := strings.TrimSpace(req.ConversationID); cid != "" {
-			args = append(args, "--conversation", cid)
-		}
-		if model := strings.TrimSpace(req.Model); model != "" {
-			args = append(args, "--model", model)
-		}
-		return args
 	case clitools.ToolClaude:
 		args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"}
 		if autoApprove {
@@ -223,6 +215,7 @@ func isTerminalStreamJSONResult(line string) (terminal bool, isErr bool, resultT
 	if err := json.Unmarshal([]byte(line), &obj); err != nil {
 		return false, false, "", ""
 	}
+	flattenStreamEvent(obj)
 	convID = firstString(obj, "session_id", "conversation_id", "thread_id")
 	typ := strings.TrimSpace(firstString(obj, "type"))
 	status := strings.TrimSpace(firstString(obj, "status"))

@@ -258,84 +258,141 @@ func isTomlKeyLine(trimmedLower, key string) bool {
 }
 
 func cleanClaudeConfig(userHome string, res *CleanResult) error {
-	claudeDir := filepath.Join(userHome, ".claude")
-	cfgPath := filepath.Join(claudeDir, "settings.json")
-	exists, err := ensureRegularIfExists(cfgPath)
+	claudeConfigMu.Lock()
+	defer claudeConfigMu.Unlock()
+
+	rootFS, claudeDir, dirExisted, err := openSafeClaudeRoot(userHome, false)
 	if err != nil {
 		return err
 	}
-	if exists {
-		raw, err := os.ReadFile(cfgPath)
-		if err != nil {
-			return err
+	if rootFS == nil {
+		return nil
+	}
+	defer rootFS.Close()
+
+	snap, err := captureClaudeSnapshot(rootFS, claudeDir, dirExisted)
+	if err != nil {
+		return err
+	}
+	cfgPath := filepath.Join(claudeDir, claudeSettingsFile)
+	teleState, err := loadTelemetryStateFromRoot(rootFS, claudeDir)
+	if err != nil {
+		return err
+	}
+
+	cleanupBakMarker := func() {
+		bakMarker := filepath.Join(claudeDir, ".mcore-claude-env.bak.json")
+		if ok, berr := rootEnsureRegularIfExists(rootFS, ".mcore-claude-env.bak.json", bakMarker); berr == nil && ok {
+			_ = rootFS.Remove(".mcore-claude-env.bak.json")
 		}
-		if strings.TrimSpace(string(raw)) != "" {
-			var root map[string]any
-			if err := json.Unmarshal(raw, &root); err != nil || root == nil {
-				return fmt.Errorf("现有 %s JSON 格式损坏或非对象，已中止清理以防覆盖原配置", cfgPath)
-			}
+	}
 
-			changed := false
-			if _, ok := root["model"]; ok {
-				delete(root, "model")
-				changed = true
+	if !snap.SettingsExisted || strings.TrimSpace(string(snap.SettingsBytes)) == "" {
+		if snap.StateExisted {
+			teleState.Managed = map[string]managedEnvRecord{}
+			stateChanged, serr := saveTelemetryStateInRoot(rootFS, claudeDir, snap, teleState)
+			if serr != nil {
+				return serr
 			}
-			if envRaw, ok := root["env"]; ok {
-				if envMap, ok := envRaw.(map[string]any); ok && envMap != nil {
-					for _, k := range []string{
-						"ANTHROPIC_BASE_URL",
-						"ANTHROPIC_AUTH_TOKEN",
-						"ANTHROPIC_API_KEY",
-						"ANTHROPIC_MODEL",
-						"ANTHROPIC_DEFAULT_SONNET_MODEL",
-						"ANTHROPIC_DEFAULT_OPUS_MODEL",
-						"ANTHROPIC_DEFAULT_HAIKU_MODEL",
-						"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-					} {
-						if _, exists := envMap[k]; exists {
-							delete(envMap, k)
-							changed = true
-						}
-					}
-					if len(envMap) == 0 {
-						delete(root, "env")
-					} else {
-						root["env"] = envMap
-					}
-				}
-			}
-
-			if changed {
-				bak, err := writeCleanBackup(cfgPath, raw)
-				if err != nil {
-					return err
-				}
-				res.Backups = append(res.Backups, bak)
-				if len(root) == 0 {
-					if err := os.Remove(cfgPath); err != nil {
-						return err
-					}
-					res.Cleaned = append(res.Cleaned, cfgPath+"（已移除）")
-				} else {
-					out, err := json.MarshalIndent(root, "", "  ")
-					if err != nil {
-						return err
-					}
-					if err := writeFileAtomic(cfgPath, append(out, '\n'), 0o600); err != nil {
-						return err
-					}
-					res.Cleaned = append(res.Cleaned, cfgPath+"（已清理网关与模型字段，保留 hooks/plugins/代理等配置）")
-				}
+			if stateChanged {
 				res.Changed = true
 			}
 		}
+		cleanupBakMarker()
+		return nil
 	}
 
-	// Also clean MCore's temporary pre-injection backup marker if present and regular.
-	bakMarker := filepath.Join(claudeDir, ".mcore-claude-env.bak.json")
-	if ok, err := ensureRegularIfExists(bakMarker); err == nil && ok {
-		_ = os.Remove(bakMarker)
+	raw := snap.SettingsBytes
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+		return fmt.Errorf("现有 %s JSON 格式损坏或非对象，已中止清理以防覆盖原配置", cfgPath)
 	}
+
+	changed := false
+	if _, ok := root["model"]; ok {
+		delete(root, "model")
+		changed = true
+	}
+	envMap, err := extractStrictEnvMap(root, cfgPath, false)
+	if err != nil {
+		return err
+	}
+	if envMap != nil {
+		for _, k := range []string{
+			"ANTHROPIC_BASE_URL",
+			"ANTHROPIC_AUTH_TOKEN",
+			"ANTHROPIC_API_KEY",
+			"ANTHROPIC_MODEL",
+			"ANTHROPIC_DEFAULT_SONNET_MODEL",
+			"ANTHROPIC_DEFAULT_OPUS_MODEL",
+			"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		} {
+			if _, exists := envMap[k]; exists {
+				delete(envMap, k)
+				changed = true
+			}
+		}
+		// Revert only unmodified MCore-owned telemetry keys (preserving pre-existing user privacy settings).
+		if applyManagedClaudeTelemetry(envMap, &teleState, false, false) {
+			changed = true
+		}
+		if len(envMap) == 0 {
+			delete(root, "env")
+		} else {
+			root["env"] = envMap
+		}
+	} else if len(teleState.Managed) > 0 {
+		applyManagedClaudeTelemetry(nil, &teleState, false, false)
+	}
+
+	var settingsOut []byte
+	if changed && len(root) > 0 {
+		out, err := json.MarshalIndent(root, "", "  ")
+		if err != nil {
+			return err
+		}
+		settingsOut = append(out, '\n')
+		if len(settingsOut) > maxClaudeConfigBytes {
+			return fmt.Errorf("待写入配置文件 %s 超过 4 MiB 安全上限", cfgPath)
+		}
+	}
+	if _, err := encodeTelemetryState(teleState); err != nil {
+		return err
+	}
+
+	if changed {
+		bak, err := writeCleanBackup(cfgPath, raw)
+		if err != nil {
+			return err
+		}
+		res.Backups = append(res.Backups, bak)
+		if len(root) == 0 {
+			if err := rootFS.Remove(claudeSettingsFile); err != nil {
+				return err
+			}
+			res.Cleaned = append(res.Cleaned, cfgPath+"（已移除）")
+		} else {
+			if err := rootWriteFileAtomic(rootFS, claudeSettingsFile, cfgPath, settingsOut); err != nil {
+				return err
+			}
+			res.Cleaned = append(res.Cleaned, cfgPath+"（已清理网关与模型字段，保留 hooks/plugins/代理等配置）")
+		}
+	}
+
+	stateChanged, err := saveTelemetryStateInRoot(rootFS, claudeDir, snap, teleState)
+	if err != nil {
+		if changed {
+			if rbErr := restoreSnapshotInRoot(rootFS, claudeDir, snap); rbErr != nil {
+				return fmt.Errorf("更新遥测归属状态失败 (%v)，且回滚原配置失败 (%w)", err, rbErr)
+			}
+			return fmt.Errorf("更新遥测归属状态失败（已回滚 %s）: %w", cfgPath, err)
+		}
+		return err
+	}
+	if changed || stateChanged {
+		res.Changed = true
+	}
+	cleanupBakMarker()
 	return nil
 }
 

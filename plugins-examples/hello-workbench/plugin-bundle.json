@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "community-hello-workbench",
+  "name": "公共插件示例工作台",
+  "version": "1.0.0",
+  "author": "MCore Community",
+  "category": "社区扩展",
+  "description": "纯前端零依赖的 MCore 动态插件示例：演示 /host/info、隔离本地 KV 存储、打开数据目录与免密钥 AI 代理调用。",
+  "homepage": "https://github.com/osindex/m-tool",
+  "workspace_entry": true,
+  "entry_html": "web/index.html"
+}

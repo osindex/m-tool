@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MCore 公共插件示例工作台</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f7f5;
+      --surface: #ffffff;
+      --border: #e5e7eb;
+      --text: #18181b;
+      --muted: #71717a;
+      --accent: #2563eb;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141417;
+        --surface: #1c1c21;
+        --border: #2e2e36;
+        --text: #f4f4f5;
+        --muted: #a1a1aa;
+        --accent: #60a5fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+    }
+    h2 { margin: 0 0 8px; font-size: 16px; }
+    p { margin: 4px 0; color: var(--muted); font-size: 13px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    input {
+      flex: 1;
+      min-width: 180px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+    }
+    button {
+      padding: 7px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    pre {
+      margin: 10px 0 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(127,127,127,0.1);
+      font-size: 12px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>MCore 动态插件宿主机桥接信息 (/host/info)</h2>
+    <p>本插件通过隔离的 127.0.0.1 网关运行（零 Cookie、零 URL Query Token，严格 X-MCORE-Plugin-Token 鉴权），可直接托管在任意 GitHub 公共仓库。</p>
+    <pre id="info">正在读取宿主机信息…</pre>
+    <div class="row">
+      <button class="primary" id="btnRefresh">刷新宿主机信息</button>
+      <button id="btnOpenData">打开插件数据目录</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>隔离持久化 KV 存储 (/host/kv/note)</h2>
+    <p>数据独立保存在 &lt;HomeDir&gt;/app-plugins/packages/&lt;id&gt;/data/kv.json，重启与升级不丢失。</p>
+    <div class="row">
+      <input id="kvInput" placeholder="输入任意便签内容…" />
+      <button class="primary" id="btnSaveKV">保存</button>
+      <button id="btnLoadKV">读取</button>
+    </div>
+    <pre id="kvStatus">等待操作</pre>
+  </div>
+
+  <script>
+    // Extract per-instance token from URL fragment (#mcore_token=...) and scrub hash immediately.
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const pluginToken = hashParams.get('mcore_token') || '';
+    if (pluginToken && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+
+    function hostFetch(path, opts = {}) {
+      const headers = Object.assign({ 'X-MCORE-Plugin-Token': pluginToken }, opts.headers || {});
+      return fetch(path, Object.assign({}, opts, { headers }));
+    }
+
+    let hostInfo = null;
+    async function loadInfo() {
+      const res = await hostFetch('/host/info');
+      hostInfo = await res.json();
+      document.getElementById('info').textContent = JSON.stringify(hostInfo, null, 2);
+    }
+    async function loadKV() {
+      const res = await hostFetch('/host/kv/note');
+      if (res.status === 404) {
+        document.getElementById('kvStatus').textContent = '暂无已保存记录';
+        return;
+      }
+      const data = await res.json();
+      document.getElementById('kvInput').value = data.text || '';
+      document.getElementById('kvStatus').textContent = '已读取: ' + JSON.stringify(data);
+    }
+    async function saveKV() {
+      const text = document.getElementById('kvInput').value;
+      const res = await hostFetch('/host/kv/note', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, updated_at: new Date().toISOString() })
+      });
+      document.getElementById('kvStatus').textContent = res.ok ? '保存成功' : ('保存失败: HTTP ' + res.status);
+    }
+    async function openDataDir() {
+      if (!hostInfo || !hostInfo.data_dir) return;
+      await hostFetch('/host/shell/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: hostInfo.data_dir })
+      });
+    }
+    document.getElementById('btnRefresh').onclick = loadInfo;
+    document.getElementById('btnSaveKV').onclick = saveKV;
+    document.getElementById('btnLoadKV').onclick = loadKV;
+    document.getElementById('btnOpenData').onclick = openDataDir;
+    loadInfo().then(loadKV);
+  </script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "market_name": "MCore 公共插件市场",
+  "updated_at": "2026-12-28T00:00:00Z",
+  "plugins": [
+    {
+      "id": "mcore-git-workbench",
+      "name": "Git 工作台",
+      "version": "1.0.0",
+      "author": "MCore",
+      "category": "开发工具",
+      "description": "查看当前工作区 Git 分支、未提交文件改动、最新提交记录并一键让 AI 审查改动。",
+      "runtime": "native-port",
+      "capabilities": ["ui_panel"],
+      "permissions": ["fs:read", "exec:cmd"],
+      "workspace_entry": true,
+      "homepage": "https://github.com/osindex/m-tool"
+    },
+    {
+      "id": "mcore-workspace-audit",
+      "name": "工作区审计",
+      "version": "1.0.0",
+      "author": "MCore",
+      "category": "开发工具",
+      "description": "扫描当前工作区文件类型分布、体积统计并自动检测潜在的 .env / .pem / .key 敏感密钥文件。",
+      "runtime": "native-port",
+      "capabilities": ["ui_panel"],
+      "permissions": ["fs:read"],
+      "workspace_entry": true,
+      "homepage": "https://github.com/osindex/m-tool"
+    },
+    {
+      "id": "skill-code-review",
+      "name": "代码审查 Skill",
+      "version": "1.0.0",
+      "author": "MCore",
+      "category": "工作流",
+      "description": "启用后自动向 AI 对话注入边界条件、安全风险与单测验证规范。",
+      "runtime": "skill",
+      "capabilities": ["skill_prompt"],
+      "permissions": ["ai:chat"],
+      "skill_prompt": "【代码审查 Skill】在修改或审查代码时，先核查边界条件、空值处理、路径安全与并发竞争，改动后运行对应单元测试验证并通过后再汇报。",
+      "homepage": "https://github.com/osindex/m-tool"
+    },
+    {
+      "id": "skill-concise-ops",
+      "name": "排障速查 Skill",
+      "version": "1.0.0",
+      "author": "MCore",
+      "category": "工作流",
+      "description": "启用后让 AI 在排障时优先给出根因定位、最小复现命令与可回滚修复方案。",
+      "runtime": "skill",
+      "capabilities": ["skill_prompt"],
+      "permissions": ["ai:chat"],
+      "skill_prompt": "【排障速查 Skill】分析报错或线上故障时，按「现象 → 根因 → 最小验证命令 → 可回滚修复方案」的结构简洁输出，不输出冗长背景。",
+      "homepage": "https://github.com/osindex/m-tool"
+    }
+  ]
+}

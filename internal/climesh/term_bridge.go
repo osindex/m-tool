@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"unicode"
+
+	"mcore/internal/clitools"
 )
 
 const (
@@ -361,8 +363,8 @@ func ambiguousTargetErr(target string, cands []LiveTerminalInfo) error {
 // IMPORTANT: Never used to grant write/read permissions (authorization is strictly explicit opt-in).
 func DetectCLIHintFromTerminal(explicitCLI, tabTitle, liveTitle, screenTail string) string {
 	lowExplicit := strings.ToLower(strings.TrimSpace(explicitCLI))
-	if lowExplicit == "claude" || lowExplicit == "codex" || lowExplicit == "agy" {
-		return lowExplicit
+	if base, slot, ok := clitools.ParseAccountID(clitools.ToolID(lowExplicit)); ok {
+		return string(clitools.FormatAccountID(base, slot))
 	}
 	lowLive := strings.ToLower(strings.TrimSpace(liveTitle))
 	switch {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"mcore/internal/clitools"
 	"mcore/internal/fsutil"
 )
 
@@ -46,18 +47,20 @@ description: Cross-CLI agent collaboration powered by MCore CLI Mesh MCP (mcore-
 ## 后台派单模式：独立无界面子任务 / Worktree 并行（v2 守护协调器 + 常驻流式池）
 当目标 CLI 尚未在终端打开，或需要并行隔离改码时，使用后台派单工具：
 1. **短任务同步直调（10 秒 ~ 3 分钟）**：调用 ` + "`cli_run`" + `
-   - 参数：` + "`agent` (agy|claude|codex)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`reuse_session`" + `（**非 worktree 模式默认 ` + "`true`" + `**：agy/claude 自动复用 30 分钟常驻双向 stream-json 进程池（最多 4 槽），codex 自动续聊，且会话 ID 持久化落盘 ` + "`sessions.json`" + ` 跨重启保留上下文缓存；需全新无缓存会话时显式传 ` + "`reuse_session: false`" + `）、` + "`session_key`" + `（逻辑会话桶，如 ` + "`review`" + `）、` + "`conversation_id`" + ` 与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
+   - 参数：` + "`agent` (agy|claude|codex 或多账号槽位如 agy2/agy3/claude2/codex2)" + `、` + "`prompt`" + `、` + "`cwd`" + `、可选 ` + "`reuse_session`" + `（**非 worktree 模式默认 ` + "`true`" + `**：claude 自动复用 30 分钟常驻双向 stream-json 进程池（最多 4 槽），agy/codex 自动续聊，且会话 ID 持久化落盘 ` + "`sessions.json`" + ` 跨重启保留上下文缓存；需全新无缓存会话时显式传 ` + "`reuse_session: false`" + `）、` + "`session_key`" + `（逻辑会话桶，如 ` + "`review`" + `）、` + "`conversation_id`" + ` 与 ` + "`worktree: true`" + `（独立 git 分支隔离改动）。
    - 返回精简 JSON：` + "`{id, status, execution_path, summary, conversation_id, changed_files, duration_ms}`" + `。
+   - **多账号隔离与额度自动切换（agy / claude / codex）**：用户为某个 CLI 新增隔离账号（如 ` + "`agy2`/`agy3`/`claude2`/`codex2`" + `）后，传主名（如 ` + "`agent: \"agy\"`" + ` / ` + "`\"claude\"`" + ` / ` + "`\"codex\"`" + `）表示自动选号——当前账号额度用尽时由同 CLI 的下一个可用账号带着交接摘要继续执行，返回的 ` + "`account`" + ` 为实际执行账号、` + "`failover_from`" + ` 为耗尽账号；传具体槽位名（如 ` + "`\"agy2\"`" + ` / ` + "`\"claude2\"`" + `）可显式指定该账号。换号后是全新会话，需要更早上下文时用 ` + "`memory_search`" + ` 检索。
 2. **长任务 / 多 Agent 并行编排（3 ~ 30 分钟）**：
    - 先用 ` + "`cli_dispatch`" + ` 派单（MCore 协调器自动按「单端限流 + 全局并发上限」排队调度，并行改码请传 ` + "`worktree: true`" + `）；
    - 用 ` + "`cli_status`" + ` 查看实时状态与协调器常驻池健康度；
    - 用 ` + "`cli_wait`" + ` 等待结果汇总；失控或超时用 ` + "`cli_cancel`" + ` 秒级中止（走协调器进程内取消，杜绝 PID 误杀）。
 
-## 跨工具共享记忆库（MCore Unified Memory）
-所有本地 CLI（` + "`claude`" + ` / ` + "`codex`" + ` / ` + "`agy`" + `）与 MCore 桌面端共享同一套纯本地记忆库（严格按当前工作区自动隔离）：
+## 跨工具共享记忆库（MCore Unified Memory · Markdown 真相源）
+所有本地 CLI（` + "`claude`" + ` / ` + "`codex`" + ` / ` + "`agy`" + `）与 MCore 桌面端共享同一套纯本地 Markdown 记忆库（严格按当前工作区自动隔离）：
 1. ` + "`memory_timeline`" + `：新开会话或接手其他工具的进度时，先查看当前工作区的置顶规则卡片与最近跨工具对话摘要。
-2. ` + "`memory_search`" + `：按中文或英文符号检索项目记忆卡片、Claude/Codex/AGY 历史讨论、MCore 对话与速记（网页同步对话需用户在 MCore 中显式开放才可被 MCP 召回）。
-3. ` + "`memory_save`" + `：把高价值结论沉淀为长期卡片（` + "`rule`" + ` / ` + "`decision`" + ` / ` + "`preference`" + ` / ` + "`bugfix`" + ` / ` + "`checkpoint`" + `），供后续任何 CLI 秒级复用。
+2. ` + "`memory_search`" + `：按中文或英文符号检索项目记忆卡片（自动按 ` + "`active`" + ` 状态与相关度门槛降噪，支持 ` + "`include_inactive`" + ` / ` + "`cross_project`" + `）及历史对话。
+3. ` + "`memory_get`" + `：两段式渐进读取长篇记忆卡片（先 ` + "`view=\"outline\"`" + ` 取标题树与 ` + "`content_sha256`" + `，再按 ` + "`view=\"section\"`" + ` + ` + "`section_id`" + ` 按需读取原文并校验新鲜度）。
+4. ` + "`memory_save`" + `：把高价值结论沉淀为长期 Markdown 卡片（支持 ` + "`status`" + ` 生命周期、写入前 ` + "`similar_cards`" + ` 查重提示与更新时 ` + "`expected_sha256`" + ` 乐观锁防并发覆盖）。
 
 ## 协作与账号安全纪律
 - 委派 prompt 必须写清：**目标、涉及文件路径、约束条件、期望输出格式**。
@@ -126,6 +129,9 @@ func RegisterAll(userHome, mcoreExe, homeDir string) (RegistrationStatus, error)
 	if strings.TrimSpace(homeDir) != "" {
 		args = append(args, "--home", homeDir)
 	}
+	if strings.TrimSpace(userHome) != "" {
+		args = append(args, "--user-home", userHome)
+	}
 
 	serverObj := map[string]any{
 		"command": mcoreExe,
@@ -155,7 +161,157 @@ func RegisterAll(userHome, mcoreExe, homeDir string) (RegistrationStatus, error)
 			return DetectRegistration(userHome), err
 		}
 	}
+	if err := registerAllExtraAccountProfiles(homeDir, mcoreExe, args, serverObj, skillContent); err != nil {
+		return DetectRegistration(userHome), fmt.Errorf("注册隔离账号 MCP 失败: %w", err)
+	}
 	return DetectRegistration(userHome), nil
+}
+
+func registerSingleExtraProfile(mcoreHome string, id clitools.ToolID, mcoreExe string, args []string, serverObj map[string]any, skillContent []byte) error {
+	if !clitools.IsExtraAccount(id) || !clitools.AccountInitialized(mcoreHome, id) {
+		return nil
+	}
+	profileHome := clitools.AccountHome(mcoreHome, id)
+	base := clitools.BaseTool(id)
+	var skillPath string
+	switch base {
+	case clitools.ToolAgy:
+		if err := upsertJSONMCPServer(agyMCPPath(profileHome), MCPServerName, serverObj); err != nil {
+			return err
+		}
+		skillPath, _, _ = skillPaths(profileHome)
+	case clitools.ToolClaude:
+		// When CLAUDE_CONFIG_DIR is set, Claude Code reads MCP servers from $CLAUDE_CONFIG_DIR/.claude.json.
+		if err := upsertJSONMCPServer(filepath.Join(profileHome, ".claude", ".claude.json"), MCPServerName, serverObj); err != nil {
+			return err
+		}
+		_, skillPath, _ = skillPaths(profileHome)
+	case clitools.ToolCodex:
+		if err := upsertCodexTOMLMCPServer(codexConfigPath(profileHome), MCPServerName, mcoreExe, args); err != nil {
+			return err
+		}
+		_, _, skillPath = skillPaths(profileHome)
+	default:
+		return nil
+	}
+	if raw, rerr := os.ReadFile(skillPath); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 && !isManagedSkillBytes(raw) {
+		return fmt.Errorf("检测到用户自定义 %s（非 MCore 托管），已中止覆盖", skillPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(skillPath, skillContent, 0o600)
+}
+
+func registerAllExtraAccountProfiles(mcoreHome, mcoreExe string, args []string, serverObj map[string]any, skillContent []byte) error {
+	if strings.TrimSpace(mcoreHome) == "" {
+		return nil
+	}
+	var errs []string
+	for _, id := range clitools.ListAllExtraAccounts(mcoreHome) {
+		if err := registerSingleExtraProfile(mcoreHome, id, mcoreExe, args, serverObj, skillContent); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", id, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// RegisterAccountProfile registers the mesh MCP server and shared skill in one isolated account profile
+// (works for agy2..N, claude2..N, codex2..N).
+func RegisterAccountProfile(mcoreHome, mcoreExe string, id clitools.ToolID) error {
+	if strings.TrimSpace(mcoreExe) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("无法定位 MCore 可执行文件: %w", err)
+		}
+		mcoreExe = exe
+	}
+	args := []string{"--mcp-cli-mesh"}
+	if strings.TrimSpace(mcoreHome) != "" {
+		args = append(args, "--home", mcoreHome)
+	}
+	if primaryHome, err := os.UserHomeDir(); err == nil && strings.TrimSpace(primaryHome) != "" {
+		args = append(args, "--user-home", primaryHome)
+	}
+	serverObj := map[string]any{
+		"command": mcoreExe,
+		"args":    args,
+	}
+	return registerSingleExtraProfile(mcoreHome, id, mcoreExe, args, serverObj, []byte(SharedSkillMarkdown()))
+}
+
+// RegisterAgy2Profile registers the mesh MCP server and shared skill in the agy2 profile home.
+func RegisterAgy2Profile(mcoreHome, mcoreExe string) error {
+	return RegisterAccountProfile(mcoreHome, mcoreExe, clitools.ToolAgy2)
+}
+
+func unregisterSingleExtraProfile(mcoreHome string, id clitools.ToolID) error {
+	if !clitools.IsExtraAccount(id) || !clitools.AccountInitialized(mcoreHome, id) {
+		return nil
+	}
+	profileHome := clitools.AccountHome(mcoreHome, id)
+	base := clitools.BaseTool(id)
+	var skillPath string
+	switch base {
+	case clitools.ToolAgy:
+		if err := removeJSONMCPServer(agyMCPPath(profileHome), MCPServerName); err != nil {
+			return err
+		}
+		skillPath, _, _ = skillPaths(profileHome)
+	case clitools.ToolClaude:
+		if err := removeJSONMCPServer(filepath.Join(profileHome, ".claude", ".claude.json"), MCPServerName); err != nil {
+			return err
+		}
+		_ = removeJSONMCPServer(claudeMCPPath(profileHome), MCPServerName)
+		_, skillPath, _ = skillPaths(profileHome)
+	case clitools.ToolCodex:
+		if err := removeCodexTOMLMCPServer(codexConfigPath(profileHome)); err != nil {
+			return err
+		}
+		_, _, skillPath = skillPaths(profileHome)
+	default:
+		return nil
+	}
+	raw, err := os.ReadFile(skillPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !isManagedSkillBytes(raw) {
+		return nil
+	}
+	if err := os.Remove(skillPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(skillPath))
+	return nil
+}
+
+// UnregisterAllExtraProfiles removes the mesh MCP server and MCore-managed skill from all isolated extra account profiles.
+func UnregisterAllExtraProfiles(mcoreHome string) error {
+	if strings.TrimSpace(mcoreHome) == "" {
+		return nil
+	}
+	var errs []string
+	for _, id := range clitools.ListAllExtraAccounts(mcoreHome) {
+		if err := unregisterSingleExtraProfile(mcoreHome, id); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", id, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// UnregisterAgy2Profile removes the mesh MCP server and the MCore-managed skill from the agy2 profile home.
+func UnregisterAgy2Profile(mcoreHome string) error {
+	return unregisterSingleExtraProfile(mcoreHome, clitools.ToolAgy2)
 }
 
 func isManagedSkillBytes(raw []byte) bool {

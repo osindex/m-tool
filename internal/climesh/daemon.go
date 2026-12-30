@@ -119,6 +119,7 @@ func StartCoordinatorDaemon(mgr *Manager) (*CoordinatorDaemon, error) {
 	mux.HandleFunc("/v1/terminals/read", d.withAuth(d.handleReadTerminal))
 	mux.HandleFunc("/v1/terminals/send", d.withAuth(d.handleSendTerminal))
 	mux.HandleFunc("/v1/memory/search", d.withAuth(d.handleMemorySearch))
+	mux.HandleFunc("/v1/memory/get", d.withAuth(d.handleMemoryGet))
 	mux.HandleFunc("/v1/memory/save", d.withAuth(d.handleMemorySave))
 	mux.HandleFunc("/v1/memory/timeline", d.withAuth(d.handleMemoryTimeline))
 
@@ -733,6 +734,34 @@ func (d *CoordinatorDaemon) handleMemorySearch(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, map[string]any{"hits": hits})
 }
 
+func (d *CoordinatorDaemon) handleMemoryGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b := d.getMemoryBridge()
+	if b == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "MCore 记忆库未就绪"})
+		return
+	}
+	caller, herr := d.parseMemoryCaller(r)
+	if herr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": herr.Error()})
+		return
+	}
+	var in MemoryGetRequest
+	if err := decodeBodyStrict(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := b.GetMemory(caller, in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (d *CoordinatorDaemon) handleMemorySave(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -753,12 +782,12 @@ func (d *CoordinatorDaemon) handleMemorySave(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	card, err := b.SaveMemory(caller, in)
+	out, err := b.SaveMemory(caller, in)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"card": card})
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (d *CoordinatorDaemon) handleMemoryTimeline(w http.ResponseWriter, r *http.Request) {
@@ -1049,12 +1078,16 @@ func (c *DaemonClient) SearchMemory(ctx context.Context, hp HopPropagation, req 
 	return resp.Hits, err
 }
 
-func (c *DaemonClient) SaveMemory(ctx context.Context, hp HopPropagation, req MemorySaveRequest) (memory.MemoryCard, error) {
-	var resp struct {
-		Card memory.MemoryCard `json:"card"`
-	}
-	err := c.doJSON(ctx, http.MethodPost, "/v1/memory/save", hopHeadersFromProp(hp), req, &resp)
-	return resp.Card, err
+func (c *DaemonClient) GetMemory(ctx context.Context, hp HopPropagation, req MemoryGetRequest) (memory.CardReadResult, error) {
+	var res memory.CardReadResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memory/get", hopHeadersFromProp(hp), req, &res)
+	return res, err
+}
+
+func (c *DaemonClient) SaveMemory(ctx context.Context, hp HopPropagation, req MemorySaveRequest) (memory.SaveCardOutcome, error) {
+	var out memory.SaveCardOutcome
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memory/save", hopHeadersFromProp(hp), req, &out)
+	return out, err
 }
 
 func (c *DaemonClient) MemoryTimeline(ctx context.Context, hp HopPropagation, req MemoryTimelineRequest) (memory.TimelineResult, error) {
